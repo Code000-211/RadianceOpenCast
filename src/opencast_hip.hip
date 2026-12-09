@@ -864,21 +864,17 @@ ocast_token_gate_add_kernel(uint16_t* __restrict__ h,
 
     for (int g = 0; g < n_gates; ++g) {
         if (gate_mask >= 0 && ((gate_mask & (1 << g)) == 0)) continue;
+        if (gsteer && gsteer[g * 4 + 0] == 0.0f) continue;
         const float eff = rg[g] * tscale;
         if (!isfinite(eff) || fabsf(eff) <= 1e-7f) continue;
         const float* vg = tv + (long)g * hn + (long)s * n;
-        int gmode = 0;
-        float gtarget = 0.0f;
-        if (gsteer) {
-            gmode = (int)gsteer[g * 4 + 0];
-            if (gmode == 1)      gtarget = gsteer[g * 4 + 1];
-            else if (gmode == 2 || gmode == 3) gtarget = gsteer[g * 4 + 2];
-        }
+        const int gmode     = gsteer ? (int)gsteer[g * 4 + 1] : 0;
+        const float gtarget = gsteer ? gsteer[g * 4 + 2] : 0.0f;
+        const int is_cos    = gsteer ? (int)gsteer[g * 4 + 3] : 0;
         if (gmode == 0) {
             for (long i = threadIdx.x; i < n; i += kThreads)
                 hp[i] = f2bf(bf2f(hp[i]) + eff * vg[i]);
         } else {
-            const int is_cos = (gmode == 2 || gmode == 3) ? 1 : 0;
             hc_steer_mem(hp, n, vg, eff, gmode, gtarget, is_cos, s_red);
         }
     }

@@ -262,6 +262,96 @@ void test_host_mp_tgate_k4_stream_mean_cos() {
     CHECK_NEAR(row_gates[0], 1.0f, 1e-5);
 }
 
+void test_host_mp_tgate_multigate_layout() {
+    /* Regression test for [mu (G, hn), c_mp (G, K, hn)] layout with G=6, K=4.
+     * Ensures gate g=5 proto k=3 is indexed at (G + g*K + k)*hn without cross-gate scrambling. */
+    const int64_t n = 8, hc = 2, G = 6, K = 4, hn = hc * n;
+    std::vector<float> h((size_t)hn, 0.0f);
+    h[0] = 1.0f;
+    h[n + 2] = 1.0f;
+
+    std::vector<float> gtbl((size_t)(1 + K) * (size_t)G * (size_t)hn, 0.0f);
+    /* Only gate 5, proto 3 matches h; all other gates/protos are orthogonal (dim 7). */
+    for (int64_t g = 0; g < G; ++g) {
+        for (int64_t k = 0; k < K; ++k) {
+            float* dst = gtbl.data() + (size_t)(G + g * K + k) * (size_t)hn;
+            dst[7] = 1.0f;
+            dst[n + 7] = 1.0f;
+        }
+    }
+    float* g5k3 = gtbl.data() + (size_t)(G + 5 * K + 3) * (size_t)hn;
+    std::fill(g5k3, g5k3 + hn, 0.0f);
+    g5k3[0] = 1.0f;
+    g5k3[n + 2] = 1.0f;
+
+    std::vector<float> gcfg((size_t)G * 5, 0.0f);
+    for (int64_t g = 0; g < G; ++g) {
+        gcfg[(size_t)g * 5 + 0] = 0.2f; /* low */
+        gcfg[(size_t)g * 5 + 1] = 0.8f; /* high */
+        gcfg[(size_t)g * 5 + 2] = 1.0f; /* weight */
+        gcfg[(size_t)g * 5 + 3] = 1.0f; /* norm_cos */
+        gcfg[(size_t)g * 5 + 4] = 7.0f; /* phase_mask */
+    }
+    std::vector<int32_t> on = { (1 << 20) | 4 };
+    std::vector<float> row_gates((size_t)G, -1.0f);
+
+    RadTensor ins[5] = {
+        make_t(h.data(),         RAD_F32, 1, hn),
+        make_t(gtbl.data(),      RAD_F32, (1 + K) * G * hn),
+        make_t(gcfg.data(),      RAD_F32, G * 5),
+        make_t(on.data(),        RAD_I32, 1),
+        make_t(row_gates.data(), RAD_F32, 1, G),
+    };
+    RadParam params[7] = {
+        pi("M", 1), pi("n", n), pi("hc", hc), pi("n_gates", G),
+        ps("dtype", "f32"), pi("k_protos", K), pi("stream_mean_cos", 1),
+    };
+    RadArgs a{};
+    a.t = ins; a.n_t = 5;
+    a.p = params; a.n_p = 7;
+    CHECK(ocast_hc_token_gate_eval_host(&a, nullptr) == RAD_OK);
+    for (int64_t g = 0; g < G - 1; ++g) CHECK_NEAR(row_gates[(size_t)g], 0.0f, 1e-5);
+    CHECK_NEAR(row_gates[5], 1.0f, 1e-5);
+}
+
+void test_host_tgate_add_gsteer_and_nonnull() {
+    /* Regression test for gsteer layout [active, mode, target, is_cos] and non-null modified
+     * pointer in ocast_hc_token_gate_add_host (mode=0 additive + mode=3 geodesic + active=0). */
+    const int64_t n = 8, hc = 1, G = 3, hn = hc * n;
+    std::vector<float> h((size_t)hn, 0.0f);
+    h[0] = 1.0f;
+
+    std::vector<float> tv((size_t)G * (size_t)hn, 0.0f);
+    tv[0 * hn + 1] = 1.0f; /* gate 0: additive along dim 1 */
+    tv[1 * hn + 2] = 1.0f; /* gate 1: geodesic cosine clamp along dim 2 */
+    tv[2 * hn + 3] = 1.0f; /* gate 2: inactive (active=0) along dim 3 */
+
+    std::vector<float> row_gates = { 0.25f, 1.0f, 1.0f };
+    /* gsteer = [active, mode, target, is_cos] per gate */
+    std::vector<float> gsteer = {
+        1.0f, 0.0f, 0.0f, 0.0f,  /* g=0: active, mode=0 additive */
+        1.0f, 3.0f, 0.5f, 1.0f,  /* g=1: active, mode=3 geodesic target_cos=0.5 */
+        0.0f, 0.0f, 0.0f, 0.0f,  /* g=2: inactive -> must not touch dim 3 */
+    };
+
+    RadTensor ins[4] = {
+        make_t(h.data(),         RAD_F32, 1, hn),
+        make_t(tv.data(),        RAD_F32, G * hn),
+        make_t(row_gates.data(), RAD_F32, 1, G),
+        make_t(gsteer.data(),    RAD_F32, G * 4),
+    };
+    RadParam params[5] = {
+        pi("M", 1), pi("n", n), pi("hc", hc), pi("n_gates", G), pf("scale", 1.0),
+    };
+    RadArgs a{};
+    a.t = ins; a.n_t = 4;
+    a.p = params; a.n_p = 5;
+    CHECK(ocast_hc_token_gate_add_host(&a, nullptr) == RAD_OK);
+    CHECK(h[1] > 0.1f);           /* gate 0 additive fired without nullptr crash */
+    CHECK(h[2] > 0.3f);           /* gate 1 geodesic cosine clamp fired */
+    CHECK_NEAR(h[3], 0.0f, 1e-6); /* gate 2 skipped because active=0 */
+}
+
 void test_dlopen_plugin_abi49() {
 #ifdef OPENCAST_PLUGIN_SO
     void* dl = dlopen(OPENCAST_PLUGIN_SO, RTLD_NOW | RTLD_LOCAL);
@@ -294,6 +384,8 @@ int main(int argc, char** argv) {
     test_ocast_format_and_security();
     test_host_lowrank_mode4_scale_invariance();
     test_host_mp_tgate_k4_stream_mean_cos();
+    test_host_mp_tgate_multigate_layout();
+    test_host_tgate_add_gsteer_and_nonnull();
     test_dlopen_plugin_abi49();
 
     if (argc > 1 && argv[1] && argv[1][0]) {

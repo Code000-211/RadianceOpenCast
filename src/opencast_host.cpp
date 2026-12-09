@@ -161,7 +161,7 @@ static void steer_stream_f64(double* hv, const float* vs, int64_t n, double scal
                              int mode, double target, int is_cos, bool* modified) {
     if (mode == 0) {
         for (int64_t i = 0; i < n; ++i) hv[i] += scale * (double)vs[i];
-        *modified = true;
+        if (modified) *modified = true;
         return;
     }
     double ss_h = 0.0, ss_d = 0.0, dot_hd = 0.0;
@@ -647,21 +647,20 @@ extern "C" int ocast_hc_token_gate_add_host(const RadArgs* a, RadStream) {
     for (int64_t r = 0; r < rows; ++r) {
         for (int64_t g = 0; g < n_gates; ++g) {
             if (gate_mask >= 0 && ((gate_mask & (1ll << g)) == 0)) continue;
+            if (gs && gs[g * 4 + 0] == 0.0f) continue;
             const double eff = (double)rg[r * rgrow + g] * tscale;
             if (!std::isfinite(eff) || std::fabs(eff) <= 1e-7) continue;
-            int gmode = 0;
-            double gtarget = 0.0;
-            if (gs) {
-                gmode = (int)gs[g * 4 + 0];
-                if (gmode == 1)      gtarget = (double)gs[g * 4 + 1];
-                else if (gmode == 2 || gmode == 3) gtarget = (double)gs[g * 4 + 2];
-            }
+            const int gmode      = gs ? (int)gs[g * 4 + 1] : 0;
+            const double gtarget = gs ? (double)gs[g * 4 + 2] : 0.0;
+            const int is_cos     = gs ? (int)gs[g * 4 + 3] : 0;
             for (int64_t s = 0; s < hc; ++s) {
                 const float* vg = tvp + g * hn + s * n;
                 for (int64_t i = 0; i < n; ++i) hv[(size_t)i] = (double)ld_act(h, r * hrow + s * n + i);
-                const int is_cos = (gmode == 2 || gmode == 3) ? 1 : 0;
-                steer_stream_f64(hv.data(), vg, n, eff, gmode, gtarget, is_cos, nullptr);
-                for (int64_t i = 0; i < n; ++i) st_act(h, r * hrow + s * n + i, (float)hv[(size_t)i]);
+                bool modified = false;
+                steer_stream_f64(hv.data(), vg, n, eff, gmode, gtarget, is_cos, &modified);
+                if (modified) {
+                    for (int64_t i = 0; i < n; ++i) st_act(h, r * hrow + s * n + i, (float)hv[(size_t)i]);
+                }
             }
         }
     }

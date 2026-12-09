@@ -412,9 +412,9 @@ DeviceBundle* get_or_upload_device_bundle(int dev) {
             std::vector<float> tmu_v, cmp_v;
             if (ocast::read_tensor_f32(bf, *tmu_t, &tmu_v, &err) == 0 &&
                 ocast::read_tensor_f32(bf, *cmp_t, &cmp_v, &err) == 0) {
-                /* tgate.c_mp in .ocast is stored [G, K, hc, n]; kernel expects [1+K, G, hc, n]:
-                 *   mu at slot 0: [G, hn]
-                 *   proto k at slot (1+k): [G, hn] */
+                /* tgate.c_mp in .ocast is stored [G, K, hc, n]; kernel indexes:
+                 *   mu[g]       at gtbl + g * hn
+                 *   proto[g,kp] at gtbl + (G + g * K + kp) * hn  (i.e. [mu (G, hn), c_mp (G, K, hn)]). */
                 const int32_t G = db->n_gates;
                 const int32_t K = db->k_protos;
                 std::vector<float> gtbl((size_t)(1 + K) * (size_t)G * (size_t)hn, 0.0f);
@@ -422,13 +422,8 @@ DeviceBundle* get_or_upload_device_bundle(int dev) {
                     std::memcpy(gtbl.data(), tmu_v.data(), (size_t)G * (size_t)hn * sizeof(float));
                 }
                 if (cmp_v.size() == (size_t)G * (size_t)K * (size_t)hn) {
-                    for (int32_t g = 0; g < G; ++g) {
-                        for (int32_t k = 0; k < K; ++k) {
-                            const float* src = cmp_v.data() + ((size_t)g * (size_t)K + (size_t)k) * (size_t)hn;
-                            float* dst = gtbl.data() + ((size_t)(1 + k) * (size_t)G + (size_t)g) * (size_t)hn;
-                            std::memcpy(dst, src, (size_t)hn * sizeof(float));
-                        }
-                    }
+                    std::memcpy(gtbl.data() + (size_t)G * (size_t)hn, cmp_v.data(),
+                                cmp_v.size() * sizeof(float));
                 }
                 db->d_gtbl = hip_upload_f32(gtbl);
             }
@@ -480,10 +475,14 @@ DeviceBundle* get_or_upload_device_bundle(int dev) {
                     tcos = (li < (int32_t)row.size()) ? row[li] : row[0];
                 }
                 const float ealpha = (e < (int32_t)pol.expert_alpha.size()) ? pol.expert_alpha[e] : 0.06f;
+                /* Kernel ecfg layout: [mode, target (alpha_eff for mode==4, target_cos for mode==2/3), is_cos, active]. */
+                const float target = (mode == 4) ? (ealpha * g_rt_bundle.profile.alpha_scale)
+                                                 : ((mode == 2 || mode == 3) ? tcos : 0.0f);
+                const float is_cos = (mode == 2 || mode == 3) ? 1.0f : 0.0f;
                 ecfg[e * 4 + 0] = (float)mode;
-                ecfg[e * 4 + 1] = 0.0f;
-                ecfg[e * 4 + 2] = tcos;
-                ecfg[e * 4 + 3] = ealpha * g_rt_bundle.profile.alpha_scale;
+                ecfg[e * 4 + 1] = target;
+                ecfg[e * 4 + 2] = is_cos;
+                ecfg[e * 4 + 3] = 1.0f;
             }
             lb.d_ecfg = hip_upload_f32(ecfg);
         }
@@ -499,10 +498,13 @@ DeviceBundle* get_or_upload_device_bundle(int dev) {
                         std::memcpy(tv.data() + (size_t)g * (size_t)hn, dv.data(), (size_t)hn * sizeof(float));
                     }
                 }
-                gsteer[g * 4 + 0] = (float)parse_inject_mode_code(gp.inject_mode);
-                gsteer[g * 4 + 1] = gp.target_proj;
-                gsteer[g * 4 + 2] = gp.target_cos;
-                gsteer[g * 4 + 3] = 0.0f;
+                /* Kernel gsteer layout: [active, mode, target, is_cos]. */
+                const int gmode = parse_inject_mode_code(gp.inject_mode);
+                const bool g_is_cos = (gmode == 2 || gmode == 3);
+                gsteer[g * 4 + 0] = 1.0f;
+                gsteer[g * 4 + 1] = (float)gmode;
+                gsteer[g * 4 + 2] = g_is_cos ? gp.target_cos : gp.target_proj;
+                gsteer[g * 4 + 3] = g_is_cos ? 1.0f : 0.0f;
             }
             lb.d_tv     = hip_upload_f32(tv);
             lb.d_gsteer = hip_upload_f32(gsteer);
