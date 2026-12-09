@@ -528,51 +528,74 @@ def cmd_emit_shim(args: argparse.Namespace) -> int:
             raise ValueError(f"emit-shim currently expects F32 tensors, got {t.dtype_name} for {t.name}")
         return raw_in[t.data_offset : t.data_offset + t.byte_size]
 
+    def _gguf_ne_2d(dims: tuple[int, ...]) -> tuple[int, ...]:
+        """Flatten C-order [outer..., E] to GGUF 1D (E,) or 2D (E, prod(outer...)).
+        Stock Radiance expects <= 2D tensors with ne[0] = n_embd and identical byte payload."""
+        if len(dims) <= 1:
+            return tuple(int(d) for d in dims)
+        outer = 1
+        for d in dims[:-1]:
+            outer *= int(d)
+        return (int(dims[-1]), outer)
+
     # Router & OOD tensors
     for tname in ("router.mu", "router.w", "router.ood_basis", "router.ood_inv_std"):
         if tname in tmap:
             t = tmap[tname]
-            gguf_tensors.append((tname, tuple(reversed(t.dims)), _raw_f32(t)))
+            gguf_tensors.append((tname, _gguf_ne_2d(t.dims), _raw_f32(t)))
 
     # Per-layer expert directions
     for t in parsed.tensors:
         if t.name.startswith("direction."):
-            gguf_tensors.append((t.name, tuple(reversed(t.dims)), _raw_f32(t)))
+            gguf_tensors.append((t.name, _gguf_ne_2d(t.dims), _raw_f32(t)))
 
-    # Token-gate tensors: tgate.mu, tgate.c (prototype 0 slice of tgate.c_mp), tgate.dir.g<g>.<l>
+    # Token-gate tensors: tgate.mu, tgate.c (prototype 0 slice of tgate.c_mp, unit-normalized), tgate.dir.g<g>.<l>
     if "tgate.mu" in tmap:
         t = tmap["tgate.mu"]
-        gguf_tensors.append(("tgate.mu", tuple(reversed(t.dims)), _raw_f32(t)))
+        gguf_tensors.append(("tgate.mu", _gguf_ne_2d(t.dims), _raw_f32(t)))
     if "tgate.c_mp" in tmap:
         t = tmap["tgate.c_mp"]  # shape [G, K, hc, E]
         G, K, thc, E = t.dims
         raw_mp = _raw_f32(t)
         proto0 = bytearray()
-        stride_g = K * thc * E * 4
-        slice_len = thc * E * 4
+        hn = thc * E
+        stride_g = K * hn * 4
+        slice_len = hn * 4
         for g in range(G):
             off = g * stride_g
-            proto0 += raw_mp[off : off + slice_len]
-        gguf_tensors.append(("tgate.c", (E, thc, G), bytes(proto0)))
+            vals = struct.unpack(f"<{hn}f", raw_mp[off : off + slice_len])
+            norm = math.sqrt(sum(v * v for v in vals))
+            if norm > 1e-12 and abs(norm - 1.0) > 1e-6:
+                inv = 1.0 / norm
+                proto0 += struct.pack(f"<{hn}f", *(v * inv for v in vals))
+            else:
+                proto0 += raw_mp[off : off + slice_len]
+        gguf_tensors.append(("tgate.c", (E, thc * G), bytes(proto0)))
     elif "tgate.c" in tmap:
         t = tmap["tgate.c"]
-        gguf_tensors.append(("tgate.c", tuple(reversed(t.dims)), _raw_f32(t)))
+        gguf_tensors.append(("tgate.c", _gguf_ne_2d(t.dims), _raw_f32(t)))
 
     for t in parsed.tensors:
         if t.name.startswith("tgate.dir.g"):
-            gguf_tensors.append((t.name, tuple(reversed(t.dims)), _raw_f32(t)))
+            gguf_tensors.append((t.name, _gguf_ne_2d(t.dims), _raw_f32(t)))
 
-    # Minimal GGUF v3 header + 2 metadata KV pairs (general.architecture, controlvector.model_hint)
+    # Minimal GGUF v3 header + metadata KVs matching Stock Radiance 2.7.0 conventions
     arch = str(pol.get("arch_hint") or "qwen4exp")
-    kvs = [
-        ("general.architecture", arch),
+    per_stream_val = 1 if hc > 1 else 0
+    str_kvs = [
+        ("general.architecture", "controlvector"),
         ("controlvector.model_hint", arch),
+    ]
+    u32_kvs = [
+        ("controlvector.per_stream", per_stream_val),
     ]
     buf = bytearray()
     buf += b"GGUF"
-    buf += struct.pack("<IQQ", 3, len(gguf_tensors), len(kvs))
-    for k, v in kvs:
+    buf += struct.pack("<IQQ", 3, len(gguf_tensors), len(str_kvs) + len(u32_kvs))
+    for k, v in str_kvs:
         buf += _gguf_str(k) + struct.pack("<I", 8) + _gguf_str(v)  # 8 = GGUF_TYPE_STRING
+    for k, v in u32_kvs:
+        buf += _gguf_str(k) + struct.pack("<II", 4, int(v))  # 4 = GGUF_TYPE_UINT32
 
     rel_off = 0
     for name, ne_dims, payload in gguf_tensors:
