@@ -3,6 +3,7 @@
  * cosine, and dlopen ABI-49 verification of opencast.so). */
 #include "ocast_format.h"
 #include "opencast_kernels.h"
+#include "opencast_plugin.h"
 #include "rad_abi.h"
 
 #include <cmath>
@@ -378,6 +379,145 @@ void test_dlopen_plugin_abi49() {
 #endif
 }
 
+void test_multiband_bundle_and_device_schedule(const char* path) {
+    ocast::BundleFile bf;
+    std::string err;
+    const int rc = ocast::load_file(path, &bf, &err);
+    if (rc != 0) std::fprintf(stderr, "real .ocast load err: %s\n", err.c_str());
+    CHECK(rc == 0);
+    CHECK(!bf.tensors.empty());
+    if (rc != 0) return;
+
+    const auto& pol = bf.policy;
+    if (pol.token_gates.size() == 8 && pol.tgate_layer_first == 14 && pol.tgate_layer_last == 34) {
+        CHECK(pol.layer_first == 23 && pol.layer_last == 28);
+        CHECK(pol.tgate_gate_layer == 14);
+        CHECK(pol.token_gates[3].gate_layer == 14 && pol.token_gates[3].layer_first == 14 && pol.token_gates[3].layer_last == 19);
+        CHECK(pol.token_gates[5].gate_layer == 29 && pol.token_gates[5].layer_first == 29 && pol.token_gates[5].layer_last == 34);
+
+        /* Regression checks for Multi-Band op scheduling (L14..34) independent of local GPU. */
+        const auto cast_only = pol.scheduled_layers_for_op(1);
+        const auto tg_only   = pol.scheduled_layers_for_op(3);
+        const auto fused     = pol.scheduled_layers_for_op(4);
+        const std::vector<int32_t> exp_tg_only = { 14, 15, 16, 17, 18, 19, 20, 21, 22, 29, 30, 31, 32, 33, 34 };
+        const std::vector<int32_t> exp_fused   = { 23, 24, 25, 26, 27, 28 };
+        CHECK(cast_only.empty());
+        CHECK(tg_only == exp_tg_only);
+        CHECK(fused == exp_fused);
+        /* Verify per-layer gate masks across bands. */
+        CHECK(pol.gate_mask_for_layer(14) == ((1 << 3) | (1 << 4)));
+        CHECK(pol.gate_mask_for_layer(18) == ((1 << 3) | (1 << 4) | (1 << 6)));
+        CHECK(pol.gate_mask_for_layer(20) == (1 << 6));
+        CHECK(pol.gate_mask_for_layer(23) == ((1 << 0) | (1 << 1) | (1 << 2) | (1 << 6)));
+        CHECK(pol.gate_mask_for_layer(27) == ((1 << 0) | (1 << 1) | (1 << 2) | (1 << 7)));
+        CHECK(pol.gate_mask_for_layer(29) == ((1 << 5) | (1 << 7)));
+        CHECK(pol.gate_mask_for_layer(33) == (1 << 5));
+        CHECK(pol.gate_mask_for_layer(13) == 0);
+        CHECK(pol.gate_mask_for_layer(35) == 0);
+
+#ifdef OPENCAST_PLUGIN_SO
+        setenv("OPENCAST_BUNDLE", path, 1);
+        void* dl = dlopen(OPENCAST_PLUGIN_SO, RTLD_NOW | RTLD_LOCAL);
+        CHECK(dl != nullptr);
+        if (dl) {
+            auto open_fn = reinterpret_cast<int(*)()>(dlsym(dl, "rad_plugin_open"));
+            auto kcnt_fn = reinterpret_cast<int(*)()>(dlsym(dl, "rad_kernel_count"));
+            auto kat_fn  = reinterpret_cast<const RadKernelInfo*(*)(int)>(dlsym(dl, "rad_kernel_at"));
+            if (open_fn) CHECK(open_fn() == RAD_OK);
+
+            const RadKernelInfo* k_eval = nullptr;
+            const RadKernelInfo* k_tadd = nullptr;
+            const RadKernelInfo* k_ctadd = nullptr;
+            const int nk = kcnt_fn ? kcnt_fn() : 0;
+            for (int i = 0; i < nk; ++i) {
+                const RadKernelInfo* k = kat_fn(i);
+                if (!k || k->domain != RAD_DOMAIN_DEVICE || !k->init) continue;
+                if (std::strcmp(k->op, "hc_token_gate_eval") == 0) k_eval = k;
+                if (std::strcmp(k->op, "hc_token_gate_add") == 0)  k_tadd = k;
+                if (std::strcmp(k->op, "hc_cast_tgate_add") == 0)  k_ctadd = k;
+            }
+
+            if (k_eval && k_tadd && k_ctadd) {
+                const auto* r_mu = bf.find("router.mu");
+                const int64_t n = r_mu ? (int64_t)r_mu->dims[r_mu->ndim - 1] : 2048;
+                const int64_t hc = pol.hc;
+
+                /* Verify hc_token_gate_eval binds L14 and L29 eval masks cleanly. */
+                {
+                    RadParam pe14[] = { pi("M", 1), pi("n", n), pi("hc", hc), pi("n_gates", 8),
+                                        ps("dtype", "bf16"), pi("eval_mask", (1 << 3) | (1 << 4)) };
+                    void* inst = nullptr;
+                    CHECK(k_eval->init(pe14, 6, 0, 1, &inst) == RAD_OK);
+                    if (inst) {
+                        const auto* bi = static_cast<const ocast::BoundOpInstance*>(inst);
+                        CHECK(bi->layer == 14);
+                        CHECK(bi->d_gtbl != nullptr && bi->d_gcfg != nullptr);
+                        k_eval->fini(inst);
+                    }
+                    RadParam pe29[] = { pi("M", 1), pi("n", n), pi("hc", hc), pi("n_gates", 8),
+                                        ps("dtype", "bf16"), pi("eval_mask", (1 << 5)) };
+                    inst = nullptr;
+                    CHECK(k_eval->init(pe29, 6, 0, 1, &inst) == RAD_OK);
+                    if (inst) {
+                        const auto* bi = static_cast<const ocast::BoundOpInstance*>(inst);
+                        CHECK(bi->layer == 29);
+                        k_eval->fini(inst);
+                    }
+                }
+
+                /* Verify hc_token_gate_add visits all 15 non-fused Multi-Band layers (14..22, 29..34) across M-bands. */
+                const int32_t expected_tadd[] = { 14, 15, 16, 17, 18, 19, 20, 21, 22, 29, 30, 31, 32, 33, 34 };
+                std::vector<void*> tadd_insts;
+                for (int32_t lid : expected_tadd) {
+                    int32_t gmask = 0;
+                    for (int g = 0; g < 8; ++g)
+                        if (lid >= pol.token_gates[g].layer_first && lid <= pol.token_gates[g].layer_last)
+                            gmask |= (1 << g);
+                    for (int64_t M : { 1, 16 }) {
+                        RadParam pt[] = { pi("M", M), pi("n", n), pi("hc", hc), pi("n_gates", 8),
+                                          pf("scale", 1.0), ps("dtype", "bf16"), pi("gate_mask", gmask) };
+                        void* inst = nullptr;
+                        CHECK(k_tadd->init(pt, 7, 0, 1, &inst) == RAD_OK);
+                        if (inst) {
+                            const auto* bi = static_cast<const ocast::BoundOpInstance*>(inst);
+                            CHECK(bi->layer == lid);
+                            CHECK(bi->d_tv != nullptr && bi->d_gsteer != nullptr);
+                            tadd_insts.push_back(inst);
+                        }
+                    }
+                }
+                for (void* inst : tadd_insts) k_tadd->fini(inst);
+
+                /* Verify hc_cast_tgate_add visits all 6 fused layers (23..28) across M-bands. */
+                std::vector<void*> ctadd_insts;
+                for (int32_t lid = 23; lid <= 28; ++lid) {
+                    int32_t gmask = 0;
+                    for (int g = 0; g < 8; ++g)
+                        if (lid >= pol.token_gates[g].layer_first && lid <= pol.token_gates[g].layer_last)
+                            gmask |= (1 << g);
+                    for (int64_t M : { 1, 16 }) {
+                        RadParam pc[] = { pi("M", M), pi("n", n), pi("hc", hc), pi("n_routes", 8),
+                                          pi("n_experts", 8), pi("max_slots", 16), pi("n_gates", 8),
+                                          pf("scale", 1.0), pf("tscale", 1.0), ps("dtype", "bf16"),
+                                          pi("gate_mask", gmask) };
+                        void* inst = nullptr;
+                        CHECK(k_ctadd->init(pc, 11, 0, 1, &inst) == RAD_OK);
+                        if (inst) {
+                            const auto* bi = static_cast<const ocast::BoundOpInstance*>(inst);
+                            CHECK(bi->layer == lid);
+                            CHECK(bi->d_v != nullptr && bi->d_lr_u != nullptr && bi->d_tv != nullptr && bi->d_gsteer != nullptr);
+                            ctadd_insts.push_back(inst);
+                        }
+                    }
+                }
+                for (void* inst : ctadd_insts) k_ctadd->fini(inst);
+            }
+            dlclose(dl);
+        }
+#endif
+    }
+}
+
 }  /* namespace */
 
 int main(int argc, char** argv) {
@@ -389,12 +529,7 @@ int main(int argc, char** argv) {
     test_dlopen_plugin_abi49();
 
     if (argc > 1 && argv[1] && argv[1][0]) {
-        ocast::BundleFile bf;
-        std::string err;
-        const int rc = ocast::load_file(argv[1], &bf, &err);
-        if (rc != 0) std::fprintf(stderr, "real .ocast load err: %s\n", err.c_str());
-        CHECK(rc == 0);
-        CHECK(!bf.tensors.empty());
+        test_multiband_bundle_and_device_schedule(argv[1]);
     }
 
     if (g_fails == 0) {

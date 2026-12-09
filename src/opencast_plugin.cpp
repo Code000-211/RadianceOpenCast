@@ -297,6 +297,8 @@ struct DeviceBundle {
     float*                          d_gtbl     = nullptr;
     float*                          d_gcfg     = nullptr;
     std::map<int32_t, LayerGpuBuffers> layers;
+    /* Ascending layer schedules per op kind (exact match to Radiance HcProject::declare). */
+    std::vector<int32_t>            op_layers[OPENCAST_N_OPS];
     /* Per-op layer cursor for ascending-layer declaration order across M-bands. */
     int32_t                         next_layer_idx[OPENCAST_N_OPS] = { 0, 0, 0, 0, 0 };
     int64_t                         last_M[OPENCAST_N_OPS]         = { -1, -1, -1, -1, -1 };
@@ -342,10 +344,11 @@ void free_device_bundle(DeviceBundle* db) {
 }
 
 int parse_inject_mode_code(const std::string& s) {
-    if (s == "lowrank_geodesic")      return 4;
-    if (s == "geodesic_cosine_clamp") return 3;
-    if (s == "cosine_clamp")          return 2;
-    if (s == "norm_preserving")       return 1;
+    if (s == "lowrank_geodesic")        return 4;
+    if (s == "geodesic_cosine_clamp")   return 3;
+    if (s == "clamped_norm_preserving") return 2;
+    if (s == "cosine_clamp")            return 2;
+    if (s == "norm_preserving")         return 1;
     return 0;
 }
 
@@ -420,6 +423,11 @@ DeviceBundle* get_or_upload_device_bundle(int dev) {
                 std::vector<float> gtbl((size_t)(1 + K) * (size_t)G * (size_t)hn, 0.0f);
                 if (tmu_v.size() >= (size_t)G * (size_t)hn) {
                     std::memcpy(gtbl.data(), tmu_v.data(), (size_t)G * (size_t)hn * sizeof(float));
+                } else if (tmu_v.size() == (size_t)hn) {
+                    for (int32_t g = 0; g < G; ++g) {
+                        std::memcpy(gtbl.data() + (size_t)g * (size_t)hn, tmu_v.data(),
+                                    (size_t)hn * sizeof(float));
+                    }
                 }
                 if (cmp_v.size() == (size_t)G * (size_t)K * (size_t)hn) {
                     std::memcpy(gtbl.data() + (size_t)G * (size_t)hn, cmp_v.data(),
@@ -440,68 +448,98 @@ DeviceBundle* get_or_upload_device_bundle(int dev) {
         db->d_gcfg = hip_upload_f32(gcfg);
     }
 
-    /* 3. Upload per-layer expert directions, low-rank U/V/b, ecfg, and token-gate steering dirs. */
-    const int32_t n_layers = (pol.layer_last >= pol.layer_first) ? (pol.layer_last - pol.layer_first + 1) : 0;
-    for (int32_t li = 0; li < n_layers; ++li) {
-        const int32_t lid = pol.layer_first + li;
+    /* 3. Upload per-layer expert directions, low-rank U/V/b, ecfg, and Multi-Band token-gate dirs
+     *    across the full union of CAST layers and per-gate layer ranges. */
+    int32_t min_lid = 0, max_lid = -1;
+    auto expand_range = [&](int32_t lo, int32_t hi) {
+        if (hi < lo) return;
+        if (max_lid < min_lid) { min_lid = lo; max_lid = hi; }
+        else { min_lid = std::min(min_lid, lo); max_lid = std::max(max_lid, hi); }
+    };
+    if (pol.n_routes > 0 && pol.n_experts > 0) expand_range(pol.layer_first, pol.layer_last);
+    int32_t tg_min = 0, tg_max = -1;
+    for (int32_t g = 0; g < db->n_gates; ++g) {
+        int32_t gf = 0, gl = -1;
+        pol.resolve_gate_bounds(g, &gf, &gl);
+        expand_range(gf, gl);
+        if (gl >= gf) {
+            if (tg_max < tg_min) { tg_min = gf; tg_max = gl; }
+            else { tg_min = std::min(tg_min, gf); tg_max = std::max(tg_max, gl); }
+        }
+    }
+
+    for (int32_t lid = min_lid; lid <= max_lid; ++lid) {
+        const bool has_cast = pol.cast_active_for_layer(lid);
+        const int32_t gmask = pol.gate_mask_for_layer(lid);
+        const bool has_tg   = (gmask != 0);
+        if (!has_cast && !has_tg) continue;
+
         LayerGpuBuffers lb;
-        if (const auto* vt = bf.find("direction." + std::to_string(lid))) {
-            std::vector<float> v;
-            if (ocast::read_tensor_f32(bf, *vt, &v, &err) == 0) lb.d_v = hip_upload_f32(v);
-        }
-        if (db->lr_rank > 0) {
-            if (const auto* ut = bf.find("lowrank.u." + std::to_string(lid))) {
+        if (has_cast) {
+            const int32_t cast_li = lid - pol.layer_first;
+            if (const auto* vt = bf.find("direction." + std::to_string(lid))) {
                 std::vector<float> v;
-                if (ocast::read_tensor_f32(bf, *ut, &v, &err) == 0) lb.d_lr_u = hip_upload_f32(v);
+                if (ocast::read_tensor_f32(bf, *vt, &v, &err) == 0) lb.d_v = hip_upload_f32(v);
             }
-            if (const auto* vt = bf.find("lowrank.v." + std::to_string(lid))) {
-                std::vector<float> v;
-                if (ocast::read_tensor_f32(bf, *vt, &v, &err) == 0) lb.d_lr_v = hip_upload_f32(v);
-            }
-            if (const auto* bt = bf.find("lowrank.b." + std::to_string(lid))) {
-                std::vector<float> v;
-                if (ocast::read_tensor_f32(bf, *bt, &v, &err) == 0) lb.d_lr_b = hip_upload_f32(v);
-            }
-        }
-        if (db->n_experts > 0) {
-            std::vector<float> ecfg((size_t)db->n_experts * 4, 0.0f);
-            for (int32_t e = 0; e < db->n_experts; ++e) {
-                const int mode = (e < (int32_t)pol.expert_inject_mode.size())
-                                     ? parse_inject_mode_code(pol.expert_inject_mode[e])
-                                     : 0;
-                float tcos = 0.0f;
-                if (e < (int32_t)pol.expert_target_cos.size() && !pol.expert_target_cos[e].empty()) {
-                    const auto& row = pol.expert_target_cos[e];
-                    tcos = (li < (int32_t)row.size()) ? row[li] : row[0];
+            if (db->lr_rank > 0) {
+                if (const auto* ut = bf.find("lowrank.u." + std::to_string(lid))) {
+                    std::vector<float> v;
+                    if (ocast::read_tensor_f32(bf, *ut, &v, &err) == 0) lb.d_lr_u = hip_upload_f32(v);
                 }
-                const float ealpha = (e < (int32_t)pol.expert_alpha.size()) ? pol.expert_alpha[e] : 0.06f;
-                /* Kernel ecfg layout: [mode, target (alpha_eff for mode==4, target_cos for mode==2/3), is_cos, active]. */
-                const float target = (mode == 4) ? (ealpha * g_rt_bundle.profile.alpha_scale)
-                                                 : ((mode == 2 || mode == 3) ? tcos : 0.0f);
-                const float is_cos = (mode == 2 || mode == 3) ? 1.0f : 0.0f;
-                ecfg[e * 4 + 0] = (float)mode;
-                ecfg[e * 4 + 1] = target;
-                ecfg[e * 4 + 2] = is_cos;
-                ecfg[e * 4 + 3] = 1.0f;
+                if (const auto* vt = bf.find("lowrank.v." + std::to_string(lid))) {
+                    std::vector<float> v;
+                    if (ocast::read_tensor_f32(bf, *vt, &v, &err) == 0) lb.d_lr_v = hip_upload_f32(v);
+                }
+                if (const auto* bt = bf.find("lowrank.b." + std::to_string(lid))) {
+                    std::vector<float> v;
+                    if (ocast::read_tensor_f32(bf, *bt, &v, &err) == 0) lb.d_lr_b = hip_upload_f32(v);
+                }
             }
-            lb.d_ecfg = hip_upload_f32(ecfg);
+            if (db->n_experts > 0) {
+                std::vector<float> ecfg((size_t)db->n_experts * 4, 0.0f);
+                for (int32_t e = 0; e < db->n_experts; ++e) {
+                    const int mode = (e < (int32_t)pol.expert_inject_mode.size())
+                                         ? parse_inject_mode_code(pol.expert_inject_mode[e])
+                                         : 0;
+                    float tcos = 0.0f;
+                    if (e < (int32_t)pol.expert_target_cos.size() && !pol.expert_target_cos[e].empty()) {
+                        const auto& row = pol.expert_target_cos[e];
+                        tcos = (cast_li >= 0 && cast_li < (int32_t)row.size()) ? row[cast_li] : row[0];
+                    }
+                    const float ealpha = (e < (int32_t)pol.expert_alpha.size()) ? pol.expert_alpha[e] : 0.06f;
+                    /* Kernel ecfg layout: [mode, target (alpha_eff for mode==4, target_cos for mode==2/3), is_cos, active]. */
+                    const float target = (mode == 4) ? (ealpha * g_rt_bundle.profile.alpha_scale)
+                                                     : ((mode == 2 || mode == 3) ? tcos : 0.0f);
+                    const float is_cos = (mode == 2 || mode == 3) ? 1.0f : 0.0f;
+                    ecfg[e * 4 + 0] = (float)mode;
+                    ecfg[e * 4 + 1] = target;
+                    ecfg[e * 4 + 2] = is_cos;
+                    ecfg[e * 4 + 3] = 1.0f;
+                }
+                lb.d_ecfg = hip_upload_f32(ecfg);
+            }
         }
-        if (db->n_gates > 0) {
+        if (has_tg && db->n_gates > 0) {
             std::vector<float> tv((size_t)db->n_gates * (size_t)hn, 0.0f);
             std::vector<float> gsteer((size_t)db->n_gates * 4, 0.0f);
             for (int32_t g = 0; g < db->n_gates; ++g) {
                 const auto& gp = pol.token_gates[g];
-                const auto* dt = bf.find("tgate.dir.g" + std::to_string(g) + "." + std::to_string(lid));
+                const bool in_band = ((gmask >> g) & 1) != 0;
+                const auto* dt = in_band
+                                     ? bf.find("tgate.dir.g" + std::to_string(g) + "." + std::to_string(lid))
+                                     : nullptr;
+                bool has_dir = false;
                 if (dt) {
                     std::vector<float> dv;
                     if (ocast::read_tensor_f32(bf, *dt, &dv, &err) == 0 && dv.size() == (size_t)hn) {
                         std::memcpy(tv.data() + (size_t)g * (size_t)hn, dv.data(), (size_t)hn * sizeof(float));
+                        has_dir = true;
                     }
                 }
                 /* Kernel gsteer layout: [active, mode, target, is_cos]. */
                 const int gmode = parse_inject_mode_code(gp.inject_mode);
-                const bool g_is_cos = (gmode == 2 || gmode == 3);
-                gsteer[g * 4 + 0] = 1.0f;
+                const bool g_is_cos = (gmode == 2 || gmode == 3) && (gp.has_target_cos || !gp.has_target_proj);
+                gsteer[g * 4 + 0] = (in_band && has_dir) ? 1.0f : 0.0f;
                 gsteer[g * 4 + 1] = (float)gmode;
                 gsteer[g * 4 + 2] = g_is_cos ? gp.target_cos : gp.target_proj;
                 gsteer[g * 4 + 3] = g_is_cos ? 1.0f : 0.0f;
@@ -510,14 +548,17 @@ DeviceBundle* get_or_upload_device_bundle(int dev) {
             lb.d_gsteer = hip_upload_f32(gsteer);
         }
         db->layers[lid] = lb;
+        if (has_cast && has_tg)      db->op_layers[4].push_back(lid);
+        else if (has_cast)           db->op_layers[1].push_back(lid);
+        else if (has_tg)             db->op_layers[3].push_back(lid);
     }
 
     g_dev_bundles[dev] = db;
     std::fprintf(stderr,
-                 "opencast: uploaded .ocast to GPU %d (n=%lld, hc=%lld, routes=%d, experts=%d, gates=%d, r=%d, K=%d, layers=%d..%d, profile=%s)\n",
+                 "opencast: uploaded .ocast to GPU %d (n=%lld, hc=%lld, routes=%d, experts=%d, gates=%d, r=%d, K=%d, cast=%d..%d, tgate=%d..%d, layers=%zu, profile=%s)\n",
                  dev, (long long)n, (long long)hc, db->n_routes, db->n_experts, db->n_gates,
-                 db->lr_rank, db->k_protos, pol.layer_first, pol.layer_last,
-                 g_rt_bundle.active_profile.c_str());
+                 db->lr_rank, db->k_protos, pol.layer_first, pol.layer_last, tg_min, tg_max,
+                 db->layers.size(), g_rt_bundle.active_profile.c_str());
     return db;
 }
 
@@ -560,19 +601,55 @@ int opencast_init_dev_op(const RadParam* p, int np, int /*rank*/, int /*world*/,
         bi->d_ood_basis   = db->d_ood_b;
         bi->d_ood_inv_std = db->d_ood_is;
     } else if (OP_KIND == 2) {
-        bi->layer  = pol.layer_first;
+        const int32_t all_mask = (db->n_gates > 0) ? ((1 << db->n_gates) - 1) : 0;
+        const int32_t emask    = (int32_t)param_i(p, np, "eval_mask", all_mask);
+        int32_t ev_lid = pol.tgate_gate_layer > 0 ? pol.tgate_gate_layer : pol.layer_first;
+        for (int32_t g = 0; g < db->n_gates; ++g) {
+            if (((emask >> g) & 1) != 0 && pol.token_gates[g].gate_layer > 0) {
+                ev_lid = pol.token_gates[g].gate_layer;
+                break;
+            }
+        }
+        bi->layer  = ev_lid;
         bi->d_gtbl = db->d_gtbl;
         bi->d_gcfg = db->d_gcfg;
     } else {
         /* Layer-wise ops (cast_add=1, tgate_add=3, cast_tgate_add=4):
-         * Builder initializes all M-bands of layer l before moving to layer l+1, so when M wraps
-         * back to <= last_M, advance layer cursor. */
-        const int32_t n_layers = std::max<int32_t>(1, pol.layer_last - pol.layer_first + 1);
-        if (db->last_M[OP_KIND] >= 0 && M <= db->last_M[OP_KIND]) {
-            db->next_layer_idx[OP_KIND] = (db->next_layer_idx[OP_KIND] + 1) % n_layers;
+         * Builder initializes all M-bands of layer l in ascending order before moving to the next
+         * scheduled layer for this op kind, so when M wraps back to <= last_M, advance the cursor.
+         * For tgate_add / cast_tgate_add, also reconcile against `gate_mask` if present. */
+        const auto& sched = db->op_layers[OP_KIND];
+        int32_t lid = pol.layer_first;
+        if (!sched.empty()) {
+            const int32_t n_sched = (int32_t)sched.size();
+            if (db->last_M[OP_KIND] >= 0 && M <= db->last_M[OP_KIND]) {
+                db->next_layer_idx[OP_KIND] = (db->next_layer_idx[OP_KIND] + 1) % n_sched;
+            }
+            db->last_M[OP_KIND] = M;
+            int32_t idx = db->next_layer_idx[OP_KIND];
+            if ((OP_KIND == 3 || OP_KIND == 4) && db->n_gates > 0) {
+                const int32_t all_mask = (1 << db->n_gates) - 1;
+                const int32_t req_mask = (int32_t)param_i(p, np, "gate_mask", all_mask);
+                if (req_mask > 0 && pol.gate_mask_for_layer(sched[idx]) != req_mask) {
+                    for (int32_t off = 1; off < n_sched; ++off) {
+                        const int32_t cand = (idx + off) % n_sched;
+                        if (pol.gate_mask_for_layer(sched[cand]) == req_mask) {
+                            idx = cand;
+                            db->next_layer_idx[OP_KIND] = idx;
+                            break;
+                        }
+                    }
+                }
+            }
+            lid = sched[idx];
+        } else {
+            const int32_t n_layers = std::max<int32_t>(1, pol.layer_last - pol.layer_first + 1);
+            if (db->last_M[OP_KIND] >= 0 && M <= db->last_M[OP_KIND]) {
+                db->next_layer_idx[OP_KIND] = (db->next_layer_idx[OP_KIND] + 1) % n_layers;
+            }
+            db->last_M[OP_KIND] = M;
+            lid = pol.layer_first + db->next_layer_idx[OP_KIND];
         }
-        db->last_M[OP_KIND] = M;
-        const int32_t lid = pol.layer_first + db->next_layer_idx[OP_KIND];
         bi->layer = lid;
         const auto lit = db->layers.find(lid);
         if (lit != db->layers.end()) {

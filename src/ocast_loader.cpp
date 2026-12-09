@@ -264,6 +264,12 @@ bool parse_policy_json(const std::string& text, BundlePolicy* out, std::string* 
             out->use_stream_mean_cos = smc->b;
         if (const JVal* sc = tg->get("scale"); sc && sc->type == JVal::Num)
             out->tgate_scale = (float)sc->num;
+        if (const JVal* gl = tg->get("gate_layer"); gl && gl->type == JVal::Num)
+            out->tgate_gate_layer = (int32_t)gl->num;
+        if (const JVal* tlr = tg->get("layer_range"); tlr && tlr->type == JVal::Arr && tlr->arr.size() == 2) {
+            if (tlr->arr[0].type == JVal::Num) out->tgate_layer_first = (int32_t)tlr->arr[0].num;
+            if (tlr->arr[1].type == JVal::Num) out->tgate_layer_last  = (int32_t)tlr->arr[1].num;
+        }
         if (const JVal* gs = tg->get("gates"); gs && gs->type == JVal::Arr) {
             for (const JVal& gx : gs->arr) {
                 if (gx.type != JVal::Obj) continue;
@@ -280,8 +286,14 @@ bool parse_policy_json(const std::string& text, BundlePolicy* out, std::string* 
                 if (const JVal* v = gx.get("sign"); v && v->type == JVal::Num) gp.sign = (float)v->num;
                 if (const JVal* v = gx.get("phase_mask"); v && v->type == JVal::Num) gp.phase_mask = (int32_t)v->num;
                 if (const JVal* v = gx.get("inject_mode"); v && v->type == JVal::Str) gp.inject_mode = v->str;
-                if (const JVal* v = gx.get("target_cos"); v && v->type == JVal::Num) gp.target_cos = (float)v->num;
-                if (const JVal* v = gx.get("target_proj"); v && v->type == JVal::Num) gp.target_proj = (float)v->num;
+                if (const JVal* v = gx.get("target_cos"); v && v->type == JVal::Num) {
+                    gp.target_cos = (float)v->num;
+                    gp.has_target_cos = true;
+                }
+                if (const JVal* v = gx.get("target_proj"); v && v->type == JVal::Num) {
+                    gp.target_proj = (float)v->num;
+                    gp.has_target_proj = true;
+                }
                 out->token_gates.push_back(std::move(gp));
             }
         }
@@ -355,6 +367,69 @@ const ProfilePolicy* BundlePolicy::resolve_profile(const std::string& explicit_n
     if (const auto it = profiles.find(to_lower(pick)); it != profiles.end()) return &it->second;
     if (const auto it = profiles.find(to_lower(default_profile)); it != profiles.end()) return &it->second;
     return nullptr;
+}
+
+void BundlePolicy::resolve_gate_bounds(int32_t gate_idx, int32_t* out_first, int32_t* out_last) const {
+    if (gate_idx < 0 || gate_idx >= (int32_t)token_gates.size()) {
+        *out_first = 0;
+        *out_last  = -1;
+        return;
+    }
+    const auto& gp = token_gates[(size_t)gate_idx];
+    int32_t gf = gp.layer_first;
+    int32_t gl = gp.layer_last;
+    if (gl < gf) {
+        if (tgate_layer_last >= tgate_layer_first) {
+            gf = tgate_layer_first;
+            gl = tgate_layer_last;
+        } else {
+            gf = layer_first;
+            gl = layer_last;
+        }
+    }
+    *out_first = gf;
+    *out_last  = gl;
+}
+
+int32_t BundlePolicy::gate_mask_for_layer(int32_t lid) const {
+    int32_t mask = 0;
+    const int32_t ng = (int32_t)token_gates.size();
+    for (int32_t g = 0; g < ng && g < 8; ++g) {
+        int32_t gf = 0, gl = -1;
+        resolve_gate_bounds(g, &gf, &gl);
+        if (gl >= gf && lid >= gf && lid <= gl) mask |= (1 << g);
+    }
+    return mask;
+}
+
+bool BundlePolicy::cast_active_for_layer(int32_t lid) const {
+    return n_routes > 0 && n_experts > 0 &&
+           layer_last >= layer_first &&
+           lid >= layer_first && lid <= layer_last;
+}
+
+std::vector<int32_t> BundlePolicy::scheduled_layers_for_op(int op_kind) const {
+    std::vector<int32_t> out;
+    int32_t min_lid = 0, max_lid = -1;
+    auto expand = [&](int32_t lo, int32_t hi) {
+        if (hi < lo) return;
+        if (max_lid < min_lid) { min_lid = lo; max_lid = hi; }
+        else { min_lid = std::min(min_lid, lo); max_lid = std::max(max_lid, hi); }
+    };
+    if (n_routes > 0 && n_experts > 0) expand(layer_first, layer_last);
+    for (int32_t g = 0; g < (int32_t)token_gates.size(); ++g) {
+        int32_t gf = 0, gl = -1;
+        resolve_gate_bounds(g, &gf, &gl);
+        expand(gf, gl);
+    }
+    for (int32_t lid = min_lid; lid <= max_lid; ++lid) {
+        const bool has_cast = cast_active_for_layer(lid);
+        const bool has_tg   = (gate_mask_for_layer(lid) != 0);
+        if (op_kind == 4 && has_cast && has_tg)       out.push_back(lid);
+        else if (op_kind == 1 && has_cast && !has_tg) out.push_back(lid);
+        else if (op_kind == 3 && !has_cast && has_tg) out.push_back(lid);
+    }
+    return out;
 }
 
 void sha256(const uint8_t* data, size_t len, uint8_t out[32]) {

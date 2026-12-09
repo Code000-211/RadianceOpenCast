@@ -74,17 +74,19 @@ struct ProfilePolicy {
 
 struct TokenGatePolicy {
     std::string name;
-    int32_t     gate_layer   = 0;
-    int32_t     layer_first  = 0;
-    int32_t     layer_last   = -1;
-    float       tau_lo       = 0.5f;
-    float       tau_hi       = 0.8f;
-    float       scale        = 1.0f;
-    float       sign         = 1.0f;
-    int32_t     phase_mask   = 7;
-    std::string inject_mode  = "geodesic_cosine_clamp";
-    float       target_cos   = 0.15f;
-    float       target_proj  = 0.0f;
+    int32_t     gate_layer      = 0;
+    int32_t     layer_first     = 0;
+    int32_t     layer_last      = -1;
+    float       tau_lo          = 0.5f;
+    float       tau_hi          = 0.8f;
+    float       scale           = 1.0f;
+    float       sign            = 1.0f;
+    int32_t     phase_mask      = 7;
+    std::string inject_mode     = "geodesic_cosine_clamp";
+    float       target_cos      = 0.15f;
+    float       target_proj     = 0.0f;
+    bool        has_target_cos  = false;
+    bool        has_target_proj = false;
 };
 
 struct BundlePolicy {
@@ -104,6 +106,9 @@ struct BundlePolicy {
     int32_t                          k_protos = 1;
     bool                             use_stream_mean_cos = false;
     float                            tgate_scale = 1.0f;
+    int32_t                          tgate_gate_layer  = 0;
+    int32_t                          tgate_layer_first = 0;
+    int32_t                          tgate_layer_last  = -1;
     std::vector<float>               router_bias;
     std::vector<int32_t>             route_map;           /* flat [n_routes * 3] */
     std::vector<float>               expert_alpha;
@@ -118,6 +123,13 @@ struct BundlePolicy {
     const ProfilePolicy* resolve_profile(const std::string& explicit_name,
                                          bool has_tools,
                                          const std::string& reasoning_effort) const;
+
+    /* Multi-Band layer scheduling helpers (exact parity with Radiance HcProject::declare). */
+    void resolve_gate_bounds(int32_t gate_idx, int32_t* out_first, int32_t* out_last) const;
+    int32_t gate_mask_for_layer(int32_t lid) const;
+    bool cast_active_for_layer(int32_t lid) const;
+    /* op_kind: 1=hc_cast_add, 3=hc_token_gate_add, 4=hc_cast_tgate_add. */
+    std::vector<int32_t> scheduled_layers_for_op(int op_kind) const;
 };
 
 struct BundleFile {

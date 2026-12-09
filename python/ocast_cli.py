@@ -550,9 +550,16 @@ def cmd_emit_shim(args: argparse.Namespace) -> int:
             gguf_tensors.append((t.name, _gguf_ne_2d(t.dims), _raw_f32(t)))
 
     # Token-gate tensors: tgate.mu, tgate.c (prototype 0 slice of tgate.c_mp, unit-normalized), tgate.dir.g<g>.<l>
+    n_gates = len(tg.get("gates") or [])
     if "tgate.mu" in tmap:
         t = tmap["tgate.mu"]
-        gguf_tensors.append(("tgate.mu", _gguf_ne_2d(t.dims), _raw_f32(t)))
+        raw_mu = _raw_f32(t)
+        if len(t.dims) == 2 and n_gates > 1:
+            # Broadcast shared [hc, E] mu to [E, hc * G] as required by Stock Radiance 2.7.0.
+            thc, E = int(t.dims[0]), int(t.dims[1])
+            gguf_tensors.append(("tgate.mu", (E, thc * n_gates), raw_mu * n_gates))
+        else:
+            gguf_tensors.append(("tgate.mu", _gguf_ne_2d(t.dims), raw_mu))
     if "tgate.c_mp" in tmap:
         t = tmap["tgate.c_mp"]  # shape [G, K, hc, E]
         G, K, thc, E = t.dims
@@ -579,9 +586,10 @@ def cmd_emit_shim(args: argparse.Namespace) -> int:
         if t.name.startswith("tgate.dir.g"):
             gguf_tensors.append((t.name, _gguf_ne_2d(t.dims), _raw_f32(t)))
 
-    # Minimal GGUF v3 header + metadata KVs matching Stock Radiance 2.7.0 conventions
+    # Minimal GGUF v3 header + metadata KVs matching Stock Radiance 2.7.0 conventions.
+    # Stock Radiance 2.7.0 requires controlvector.per_stream=1 for cast mode / token_gates (even when hc==1).
     arch = str(pol.get("arch_hint") or "qwen4exp")
-    per_stream_val = 1 if hc > 1 else 0
+    per_stream_val = 1 if (hc > 1 or pol.get("mode") == "cast" or bool(tg)) else 0
     str_kvs = [
         ("general.architecture", "controlvector"),
         ("controlvector.model_hint", arch),
@@ -623,13 +631,13 @@ def cmd_emit_shim(args: argparse.Namespace) -> int:
             "geodesic_cosine_clamp" if m == "lowrank_geodesic" else m
             for m in cast["expert_inject_mode"]
         ]
-    for k in ("low_rank_rank", "expert_lowrank_alpha"):
+    for k in ("low_rank_rank", "expert_lowrank_alpha", "expert_alpha"):
         cast.pop(k, None)
     for k in ("k_protos", "use_stream_mean_cos"):
         tg.pop(k, None)
     for k in ("profiles", "default_profile", "auto_select"):
         pol.pop(k, None)
-    pol["per_stream"] = 1 if hc > 1 else 0
+    pol["per_stream"] = per_stream_val
     out_json.write_text(json.dumps(pol, indent=2) + "\n", encoding="utf-8")
 
     print(f"OK: wrote Stock Radiance 2.7.0 shim {out_gguf} ({len(buf):,} bytes, {len(gguf_tensors)} tensors) + {out_json}")
