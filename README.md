@@ -1,0 +1,84 @@
+# RadianceOpenCast
+
+Standalone out-of-tree **CAST v4** kernel plugin (`opencast.so`) and `.ocast` v1 CLI for **Stock Radiance 2.7.0+** (ABI 49).
+
+RadianceOpenCast brings full CAST v4 activation steering—**Low-Rank (`r=4`) conditional geodesic steering**, **Multi-Prototype (`K=4`) per-token behavioral gates**, **stream-whitened OOD routing**, and **multi-profile auto-routing**—to unmodified Radiance 2.7.0+ installations as a drop-in kernel plugin.
+
+## Key Features
+
+- **Single-File `.ocast` v1 Binary Format**: Self-contained container with a 64-byte header, embedded UTF-8 Policy JSON, 256-byte aligned tensor payloads (`F32`/`F16`/`BF16`), and a mandatory 32-byte raw SHA-256 EOF trailer verified before trusting any field.
+- **Low-Rank `r=4` Conditional Geodesic Steering (`mode == 4`)**: Per-stream (`hc >= 1`, e.g. Qwen4 `hc=4`) conditional gate `z_k = tanh(dot(v_{s,k}, h_s) / ||h_s|| + b_{s,k})`, scale-invariant clamped step `alpha * ||h_s|| / max(1, ||delta||)`, and exact norm-preserving projection back to `||h_s||`.
+- **Multi-Prototype `K=4` Per-Token Gates (`stream_mean_cos`)**: Evaluates `score_g = max_k mean_s cos(h_s - mu_s, c_{g,k,s})` across valid Hyper-Connection streams, driving smooth ramp + leaky-PID loop braking without loud-stream dominance.
+- **Multi-Profile Auto-Routing**: Ships `quality`, `fast`, and `agentic-safe` (Safety-Only: unthrottled `<think>` + Answer with `think_exit` loop protection) inside one `.ocast` file.
+- **Zero-Sync HIP & Host Reference Kernels**: Self-contained HIP (`gfx11`/`gfx12`) and C++ host kernels with zero dependency on private `libr4d/` internals, registered at higher priority (`priority = 200`) than built-in kernels.
+
+## Building Against Stock Radiance 2.7.0+
+
+```bash
+# Option A: using an installed Radiance CMake package
+cmake -B build -DCMAKE_BUILD_TYPE=Release \
+  -Dradiance_DIR=/path/to/radiance/build/lib/cmake/radiance
+cmake --build build -j
+
+# Option B: pointing directly to a Radiance 2.7.0 source tree
+cmake -B build -DCMAKE_BUILD_TYPE=Release \
+  -DRADIANCE_SRC_DIR=/path/to/radiance
+cmake --build build -j
+
+# Run standalone unit tests
+ctest --test-dir build --output-on-failure
+```
+
+This produces `build/opencast.so` (and the standalone test binary `build/ocast_plugin_test`).
+
+## Drop-In Usage with Radiance
+
+1. Copy `build/opencast.so` into your Radiance `kernels/` directory (e.g., `$RADIANCE_HOME/kernels/opencast.so`).
+2. Add `opencast` first in your server YAML `kernels:` list so it takes priority over built-in CAST kernels:
+
+```yaml
+server:
+  host: 127.0.0.1
+  port: 8080
+  kernels: opencast,libr4d,spechub,libavx,libgeneric
+```
+
+3. Load an out-of-tree `.ocast` bundle and optional profile via environment variables:
+
+```bash
+export OPENCAST_BUNDLE=/path/to/control-vector.ocast
+export OPENCAST_PROFILE=quality   # quality | fast | agentic-safe
+radiance --config serve.yaml
+```
+
+## `.ocast` v1 CLI (`python/ocast_cli.py`)
+
+Zero external dependencies (Python 3.10+ stdlib only):
+
+```bash
+# Inspect header, flags, SHA-256, embedded policy, and tensor table
+python3 python/ocast_cli.py inspect control-vector.ocast
+
+# Machine-readable JSON inspection
+python3 python/ocast_cli.py inspect control-vector.ocast --json
+
+# Strict verification (magic, version, 256-B alignment, non-overlapping bounds, finite values, SHA-256)
+python3 python/ocast_cli.py verify control-vector.ocast
+
+# Change default profile and re-sign SHA-256 trailer
+python3 python/ocast_cli.py set-default-profile control-vector.ocast fast -o control-vector-fast.ocast
+```
+
+## `.ocast` v1 Binary Layout
+
+| Section | Offset | Size | Details |
+| --- | --- | --- | --- |
+| **Header** | `0` | `64 B` | `<8sIIQQQIIQQ`: `OCAST\0\0\0`, `version=1`, `flags`, `policy_offset=64`, `policy_size`, `tensor_table_offset`, `tensor_count`, `reserved=0`, `payload_offset`, `total_payload_bytes` |
+| **Policy JSON** | `64` | `policy_size` | Compact UTF-8 JSON (`profiles`, `auto_select`, `cast`, `token_gates`) |
+| **Tensor Directory** | `align256(64 + policy_size)` | `M * 64 B` | `<28sBBH4IQQ`: `name[28]`, `dtype`, `ndim`, `pad=0`, `dims[4]`, 256-B aligned absolute `data_offset`, `byte_size` |
+| **Payload** | `align256(table_end)` | `total_payload_bytes` | 256-B aligned C-contiguous tensor data |
+| **Trailer** | `EOF - 32` | `32 B` | Raw `SHA-256(file[0 : EOF - 32])` |
+
+## License
+
+Apache License 2.0 — see [LICENSE](LICENSE).

@@ -1,0 +1,314 @@
+/* ocast_plugin_test.cpp -- Standalone tests for RadianceOpenCast (.ocast v1 loader, SHA-256,
+ * Low-Rank mode==4 100x scale invariance & norm preservation, K=4 Multi-Prototype stream-mean
+ * cosine, and dlopen ABI-49 verification of opencast.so). */
+#include "ocast_format.h"
+#include "opencast_kernels.h"
+#include "rad_abi.h"
+
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <dlfcn.h>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace {
+
+int g_checks = 0;
+int g_fails  = 0;
+
+#define CHECK(cond) do { \
+    ++g_checks; \
+    if (!(cond)) { \
+        ++g_fails; \
+        std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+    } \
+} while (0)
+
+#define CHECK_NEAR(a, b, tol) do { \
+    ++g_checks; \
+    const double _a = (double)(a), _b = (double)(b); \
+    if (!std::isfinite(_a) || !std::isfinite(_b) || std::fabs(_a - _b) > (tol)) { \
+        ++g_fails; \
+        std::fprintf(stderr, "FAIL %s:%d: %s (%.6g) vs %s (%.6g), tol=%.3g\n", \
+                     __FILE__, __LINE__, #a, _a, #b, _b, (double)(tol)); \
+    } \
+} while (0)
+
+RadTensor make_t(void* data, uint32_t dt, int64_t d0, int64_t d1 = 0) {
+    RadTensor t{};
+    t.data  = data;
+    t.dtype = dt;
+    if (d1 > 0) {
+        t.rank = 2; t.shape[0] = d0; t.shape[1] = d1;
+        t.stride[0] = d1; t.stride[1] = 1;
+    } else {
+        t.rank = 1; t.shape[0] = d0; t.stride[0] = 1;
+    }
+    return t;
+}
+
+RadParam pi(const char* k, int64_t v)     { RadParam p{}; p.key = k; p.kind = RAD_P_INT; p.ival = v; return p; }
+RadParam pf(const char* k, double v)      { RadParam p{}; p.key = k; p.kind = RAD_P_F64; p.dval = v; return p; }
+RadParam ps(const char* k, const char* v) { RadParam p{}; p.key = k; p.kind = RAD_P_STR; p.sval = v; return p; }
+
+std::vector<uint8_t> build_ocast(
+    const std::string& policy_json,
+    const std::vector<std::pair<std::string, std::pair<std::vector<uint32_t>, std::vector<float>>>>& tensors) {
+    auto align256 = [](uint64_t v) { return (v + 255ull) & ~255ull; };
+    auto wr_u16 = [](uint8_t* p, uint16_t v) { p[0] = (uint8_t)(v & 0xFFu); p[1] = (uint8_t)(v >> 8); };
+    auto wr_u32 = [](uint8_t* p, uint32_t v) { for (int i = 0; i < 4; ++i) p[i] = (uint8_t)((v >> (i * 8)) & 0xFFu); };
+    auto wr_u64 = [](uint8_t* p, uint64_t v) { for (int i = 0; i < 8; ++i) p[i] = (uint8_t)((v >> (i * 8)) & 0xFFu); };
+
+    const uint64_t pol_off = 64ull;
+    const uint64_t pol_sz  = (uint64_t)policy_json.size();
+    const uint64_t tt_off  = align256(pol_off + pol_sz);
+    const uint32_t M       = (uint32_t)tensors.size();
+    const uint64_t pay_off = align256(tt_off + (uint64_t)M * 64ull);
+
+    std::vector<uint64_t> offs(M, 0);
+    uint64_t cur = pay_off;
+    for (uint32_t i = 0; i < M; ++i) {
+        offs[i] = cur;
+        cur = align256(cur + (uint64_t)tensors[i].second.second.size() * 4ull);
+    }
+    const uint64_t pay_bytes = cur - pay_off;
+    std::vector<uint8_t> buf((size_t)(pay_off + pay_bytes + 32ull), 0);
+
+    static constexpr uint8_t kMagic[8] = { 'O', 'C', 'A', 'S', 'T', 0, 0, 0 };
+    std::memcpy(buf.data(), kMagic, 8);
+    wr_u32(buf.data() + 8,  ocast::kFormatVersion);
+    wr_u32(buf.data() + 12, ocast::kFlagLowRank | ocast::kFlagMpGates | ocast::kFlagMultiProfile);
+    wr_u64(buf.data() + 16, pol_off);
+    wr_u64(buf.data() + 24, pol_sz);
+    wr_u64(buf.data() + 32, tt_off);
+    wr_u32(buf.data() + 40, M);
+    wr_u32(buf.data() + 44, 0u);
+    wr_u64(buf.data() + 48, pay_off);
+    wr_u64(buf.data() + 56, pay_bytes);
+    std::memcpy(buf.data() + pol_off, policy_json.data(), (size_t)pol_sz);
+
+    for (uint32_t i = 0; i < M; ++i) {
+        uint8_t* ent = buf.data() + tt_off + (uint64_t)i * 64ull;
+        const std::string& nm = tensors[i].first;
+        std::memcpy(ent, nm.data(), std::min<size_t>(nm.size(), 27));
+        ent[28] = 0;
+        const auto& dims = tensors[i].second.first;
+        ent[29] = (uint8_t)dims.size();
+        wr_u16(ent + 30, 0);
+        for (size_t d = 0; d < 4; ++d)
+            wr_u32(ent + 32 + d * 4, d < dims.size() ? dims[d] : 0u);
+        const uint64_t bsz = (uint64_t)tensors[i].second.second.size() * 4ull;
+        wr_u64(ent + 48, offs[i]);
+        wr_u64(ent + 56, bsz);
+        std::memcpy(buf.data() + offs[i], tensors[i].second.second.data(), (size_t)bsz);
+    }
+
+    uint8_t sha[32];
+    ocast::sha256(buf.data(), buf.size() - 32, sha);
+    std::memcpy(buf.data() + buf.size() - 32, sha, 32);
+    return buf;
+}
+
+void test_ocast_format_and_security() {
+    const std::string pol = R"({
+        "mode": "cast",
+        "arch_hint": "qwen4exp",
+        "hc": 4,
+        "scale": 1.0,
+        "layer_range": [23, 28],
+        "default_profile": "quality",
+        "auto_select": { "tools": "agentic-safe", "low_effort": "fast", "default": "quality" },
+        "profiles": {
+            "quality":      { "skip_answer": false, "skip_think_steering": false },
+            "fast":         { "skip_answer": false, "think_exit": { "min_think_tokens": 256, "max_think_tokens": 1024 } },
+            "agentic-safe": { "safety_only": true, "skip_answer": true, "skip_think_steering": true }
+        },
+        "cast": { "low_rank_rank": 4, "expert_alpha": [0.0, 0.08] },
+        "token_gates": { "k_protos": 4, "use_stream_mean_cos": true }
+    })";
+    std::vector<std::pair<std::string, std::pair<std::vector<uint32_t>, std::vector<float>>>> ts = {
+        { "router.mu", { { 4u, 8u }, std::vector<float>(32, 0.25f) } },
+    };
+    const auto valid = build_ocast(pol, ts);
+
+    ocast::BundleFile bf;
+    std::string err;
+    CHECK(ocast::parse_bytes(valid, "mem.ocast", &bf, &err) == 0);
+    CHECK(bf.version == 1);
+    CHECK(bf.policy.low_rank_rank == 4);
+    CHECK(bf.policy.k_protos == 4);
+    CHECK(bf.policy.use_stream_mean_cos);
+    CHECK(bf.policy.profiles.size() == 3);
+    const auto* pa = bf.policy.resolve_profile("", true, "high");
+    CHECK(pa && pa->name == "agentic-safe" && pa->safety_only && pa->skip_answer && pa->skip_think_steering);
+    const auto* pf_ = bf.policy.resolve_profile("", false, "low");
+    CHECK(pf_ && pf_->name == "fast" && pf_->has_think_exit && pf_->te_max_think_tokens == 1024);
+
+    /* Tamper 1 bit -> SHA-256 rejection. */
+    auto bad_sha = valid;
+    bad_sha[bad_sha.size() - 40] ^= 0x80u;
+    ocast::BundleFile bf2;
+    err.clear();
+    CHECK(ocast::parse_bytes(bad_sha, "tamper.ocast", &bf2, &err) != 0);
+    CHECK(err.find("SHA-256") != std::string::npos);
+
+    /* Truncated file -> rejection. */
+    std::vector<uint8_t> trunc(valid.begin(), valid.begin() + 72);
+    CHECK(ocast::parse_bytes(trunc, "trunc.ocast", &bf2, &err) != 0);
+
+    /* Hostile header (bad version, re-signed) -> rejection. */
+    auto bad_ver = valid;
+    bad_ver[8] = 77;
+    uint8_t sha[32];
+    ocast::sha256(bad_ver.data(), bad_ver.size() - 32, sha);
+    std::memcpy(bad_ver.data() + bad_ver.size() - 32, sha, 32);
+    CHECK(ocast::parse_bytes(bad_ver, "badver.ocast", &bf2, &err) != 0);
+}
+
+void test_host_lowrank_mode4_scale_invariance() {
+    const int64_t n = 16, hc = 2, r = 4, X = 1, R = 1, ms = 4;
+    std::vector<float> h(hc * n, 0.0f);
+    /* Stream 0 has norm 1.0, Stream 1 has norm 100.0 (100x disparity). */
+    h[0] = 1.0f;
+    h[n] = 100.0f;
+
+    std::vector<float> dir(X * hc * n, 0.0f);
+    std::vector<int32_t> on = { (1 << 20) | 4 }; /* slot 0, phase 4 */
+    std::vector<int32_t> seq_route(ms, 0);
+    std::vector<int32_t> rmap = { 0, 0, 0 };
+    std::vector<float> ecfg = { 4.0f, 0.25f, 0.0f, 1.0f }; /* mode=4, alpha=0.25 */
+    std::vector<float> lr_u(X * hc * r * n, 0.0f);
+    std::vector<float> lr_v(X * hc * r * n, 0.0f);
+    std::vector<float> lr_b(X * hc * r, 0.0f);
+    for (int s = 0; s < hc; ++s) {
+        /* k=0 activates along dim 0 and steers along dim 1. */
+        lr_v[(s * r + 0) * n + 0] = 2.0f;
+        lr_u[(s * r + 0) * n + 1] = 1.0f;
+        lr_b[s * r + 0] = 0.0f;
+    }
+
+    RadTensor ins[9] = {
+        make_t(h.data(),         RAD_F32, 1, hc * n),
+        make_t(dir.data(),       RAD_F32, X * hc * n),
+        make_t(on.data(),        RAD_I32, 1),
+        make_t(seq_route.data(), RAD_I32, ms),
+        make_t(rmap.data(),      RAD_I32, R * 3),
+        make_t(ecfg.data(),      RAD_F32, X * 4),
+        make_t(lr_u.data(),      RAD_F32, X * hc * r * n),
+        make_t(lr_v.data(),      RAD_F32, X * hc * r * n),
+        make_t(lr_b.data(),      RAD_F32, X * hc * r),
+    };
+    RadParam params[9] = {
+        pi("M", 1), pi("n", n), pi("hc", hc), pi("n_routes", R),
+        pi("n_experts", X), pi("max_slots", ms), pf("scale", 1.0),
+        ps("dtype", "f32"), pi("lr_rank", r),
+    };
+    RadArgs a{};
+    a.t = ins; a.n_t = 9;
+    a.p = params; a.n_p = 9;
+    CHECK(ocast_hc_cast_add_host(&a, nullptr) == RAD_OK);
+
+    /* Exact norm preservation on both streams. */
+    double n0 = 0.0, n1 = 0.0;
+    for (int i = 0; i < n; ++i) {
+        n0 += (double)h[i] * h[i];
+        n1 += (double)h[n + i] * h[n + i];
+    }
+    CHECK_NEAR(std::sqrt(n0), 1.0, 1e-5);
+    CHECK_NEAR(std::sqrt(n1), 100.0, 1e-3);
+    /* Exact 100x scale invariance: normalized directions match identically. */
+    CHECK(h[1] > 0.1f);
+    CHECK_NEAR(h[1] / 1.0, h[n + 1] / 100.0, 1e-5);
+}
+
+void test_host_mp_tgate_k4_stream_mean_cos() {
+    const int64_t n = 8, hc = 2, G = 1, K = 4;
+    std::vector<float> h(hc * n, 0.0f);
+    /* Stream 0 norm = 1.0 along dim 0; Stream 1 norm = 100.0 along dim 1. */
+    h[0] = 1.0f;
+    h[n + 1] = 100.0f;
+
+    /* gtbl = [mu (G, hc, n) | c (G, K, hc, n)] */
+    std::vector<float> gtbl((1 + K) * G * hc * n, 0.0f);
+    /* Prototype k=2 aligns perfectly with both streams -> stream-mean cosine = 1.0. */
+    const size_t c_base = (size_t)(G * hc * n);
+    gtbl[c_base + (2 * hc + 0) * n + 0] = 1.0f;
+    gtbl[c_base + (2 * hc + 1) * n + 1] = 1.0f;
+    /* Prototype k=0 only aligns with stream 1 -> stream-mean cosine = 0.5. */
+    gtbl[c_base + (0 * hc + 1) * n + 1] = 1.0f;
+
+    std::vector<float> gcfg = { 0.2f, 0.8f, 1.0f, 1.0f, 7.0f };
+    std::vector<int32_t> on = { (1 << 20) | 3 }; /* phase 3 */
+    std::vector<float> row_gates(G, -1.0f);
+
+    RadTensor ins[5] = {
+        make_t(h.data(),         RAD_F32, 1, hc * n),
+        make_t(gtbl.data(),      RAD_F32, (1 + K) * G * hc * n),
+        make_t(gcfg.data(),      RAD_F32, G * 5),
+        make_t(on.data(),        RAD_I32, 1),
+        make_t(row_gates.data(), RAD_F32, 1, G),
+    };
+    RadParam params[7] = {
+        pi("M", 1), pi("n", n), pi("hc", hc), pi("n_gates", G),
+        ps("dtype", "f32"), pi("k_protos", K), pi("stream_mean_cos", 1),
+    };
+    RadArgs a{};
+    a.t = ins; a.n_t = 5;
+    a.p = params; a.n_p = 7;
+    CHECK(ocast_hc_token_gate_eval_host(&a, nullptr) == RAD_OK);
+    CHECK_NEAR(row_gates[0], 1.0f, 1e-5);
+}
+
+void test_dlopen_plugin_abi49() {
+#ifdef OPENCAST_PLUGIN_SO
+    void* dl = dlopen(OPENCAST_PLUGIN_SO, RTLD_NOW | RTLD_LOCAL);
+    if (!dl) {
+        std::fprintf(stderr, "dlopen(%s) failed: %s\n", OPENCAST_PLUGIN_SO, dlerror());
+    }
+    CHECK(dl != nullptr);
+    if (!dl) return;
+
+    auto abi_fn    = reinterpret_cast<uint32_t(*)()>(dlsym(dl, "rad_plugin_abi_version"));
+    auto info_fn   = reinterpret_cast<const RadPluginInfo*(*)()>(dlsym(dl, "rad_plugin_info"));
+    auto scnt_fn   = reinterpret_cast<int(*)()>(dlsym(dl, "rad_kernel_schema_count"));
+    auto kcnt_fn   = reinterpret_cast<int(*)()>(dlsym(dl, "rad_kernel_count"));
+    auto kat_fn    = reinterpret_cast<const RadKernelInfo*(*)(int)>(dlsym(dl, "rad_kernel_at"));
+    auto bias_fn   = dlsym(dl, "ocast_think_exit_bias");
+    auto r4d_bias  = dlsym(dl, "r4d_cast_think_exit_bias");
+    CHECK(abi_fn != nullptr && abi_fn() == RAD_ABI_VERSION);
+    CHECK(info_fn != nullptr && std::strcmp(info_fn()->name, "opencast") == 0);
+    CHECK(scnt_fn != nullptr && scnt_fn() == 4);
+    CHECK(kcnt_fn != nullptr && kcnt_fn() >= 4);
+    CHECK(kat_fn != nullptr && kat_fn(0) != nullptr && kat_fn(0)->priority == 200);
+    CHECK(bias_fn != nullptr && r4d_bias != nullptr);
+    dlclose(dl);
+#endif
+}
+
+}  /* namespace */
+
+int main(int argc, char** argv) {
+    test_ocast_format_and_security();
+    test_host_lowrank_mode4_scale_invariance();
+    test_host_mp_tgate_k4_stream_mean_cos();
+    test_dlopen_plugin_abi49();
+
+    if (argc > 1 && argv[1] && argv[1][0]) {
+        ocast::BundleFile bf;
+        std::string err;
+        const int rc = ocast::load_file(argv[1], &bf, &err);
+        if (rc != 0) std::fprintf(stderr, "real .ocast load err: %s\n", err.c_str());
+        CHECK(rc == 0);
+        CHECK(!bf.tensors.empty());
+    }
+
+    if (g_fails == 0) {
+        std::printf("ocast_plugin_test: %d checks PASSED\n", g_checks);
+        return 0;
+    }
+    std::fprintf(stderr, "ocast_plugin_test: %d/%d checks FAILED\n", g_fails, g_checks);
+    return 1;
+}

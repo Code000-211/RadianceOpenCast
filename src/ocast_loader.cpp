@@ -1,0 +1,550 @@
+/* ocast_loader.cpp -- Standalone `.ocast` v1 single-file loader, FIPS 180-4 SHA-256 verifier,
+ * and zero-dependency embedded policy JSON parser. */
+#include "ocast_format.h"
+
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <limits>
+#include <sys/stat.h>
+
+namespace ocast {
+namespace {
+
+inline uint16_t rd_u16(const uint8_t* p) {
+    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
+inline uint32_t rd_u32(const uint8_t* p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+inline uint64_t rd_u64(const uint8_t* p) {
+    return (uint64_t)rd_u32(p) | ((uint64_t)rd_u32(p + 4) << 32);
+}
+inline uint64_t align256(uint64_t v) { return (v + 255ull) & ~255ull; }
+inline uint32_t rotr32(uint32_t x, uint32_t n) { return (x >> n) | (x << (32u - n)); }
+
+inline std::string to_lower(std::string s) {
+    for (char& c : s) c = (char)std::tolower((unsigned char)c);
+    return s;
+}
+
+inline float fp16_to_f32(uint16_t h) {
+    const uint32_t sign = (uint32_t)(h & 0x8000u) << 16;
+    const uint32_t exp  = (h >> 10) & 0x1Fu;
+    const uint32_t frac = h & 0x03FFu;
+    uint32_t bits = 0;
+    if (exp == 0) {
+        if (frac == 0) {
+            bits = sign;
+        } else {
+            uint32_t m = frac;
+            int32_t e = -14;
+            while ((m & 0x0400u) == 0) { m <<= 1; --e; }
+            m &= 0x03FFu;
+            bits = sign | ((uint32_t)(e + 127) << 23) | (m << 13);
+        }
+    } else if (exp == 31) {
+        bits = sign | 0x7F800000u | (frac << 13);
+    } else {
+        bits = sign | ((exp + 112u) << 23) | (frac << 13);
+    }
+    float f = 0.0f;
+    std::memcpy(&f, &bits, sizeof(f));
+    return f;
+}
+
+inline float bf16_to_f32(uint16_t b) {
+    const uint32_t bits = (uint32_t)b << 16;
+    float f = 0.0f;
+    std::memcpy(&f, &bits, sizeof(f));
+    return f;
+}
+
+/* Minimal zero-dependency JSON DOM for parsing embedded `.ocast` policy JSON. */
+struct JVal {
+    enum Type { Null, Bool, Num, Str, Arr, Obj } type = Null;
+    bool b = false;
+    double num = 0.0;
+    std::string str;
+    std::vector<JVal> arr;
+    std::map<std::string, JVal> obj;
+
+    const JVal* get(const std::string& k) const {
+        if (type != Obj) return nullptr;
+        auto it = obj.find(k);
+        return it == obj.end() ? nullptr : &it->second;
+    }
+};
+
+struct JParser {
+    const char* s = nullptr;
+    size_t n = 0;
+    size_t i = 0;
+    int depth = 0;
+
+    void ws() {
+        while (i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n')) ++i;
+    }
+    bool parse_str(std::string* out) {
+        if (i >= n || s[i] != '"') return false;
+        ++i;
+        out->clear();
+        while (i < n) {
+            char c = s[i++];
+            if (c == '"') return true;
+            if (c == '\\') {
+                if (i >= n) return false;
+                char e = s[i++];
+                switch (e) {
+                    case '"': case '\\': case '/': out->push_back(e); break;
+                    case 'b': out->push_back('\b'); break;
+                    case 'f': out->push_back('\f'); break;
+                    case 'n': out->push_back('\n'); break;
+                    case 'r': out->push_back('\r'); break;
+                    case 't': out->push_back('\t'); break;
+                    case 'u':
+                        if (i + 4 > n) return false;
+                        i += 4;
+                        out->push_back('?');
+                        break;
+                    default: return false;
+                }
+            } else {
+                out->push_back(c);
+            }
+        }
+        return false;
+    }
+    bool parse_val(JVal* out) {
+        ws();
+        if (i >= n || depth > 64) return false;
+        char c = s[i];
+        if (c == '"') {
+            out->type = JVal::Str;
+            return parse_str(&out->str);
+        }
+        if (c == '{') {
+            out->type = JVal::Obj;
+            ++i; ++depth;
+            ws();
+            if (i < n && s[i] == '}') { ++i; --depth; return true; }
+            while (true) {
+                ws();
+                std::string k;
+                if (!parse_str(&k)) return false;
+                ws();
+                if (i >= n || s[i] != ':') return false;
+                ++i;
+                JVal v;
+                if (!parse_val(&v)) return false;
+                out->obj[std::move(k)] = std::move(v);
+                ws();
+                if (i < n && s[i] == ',') { ++i; continue; }
+                if (i < n && s[i] == '}') { ++i; --depth; return true; }
+                return false;
+            }
+        }
+        if (c == '[') {
+            out->type = JVal::Arr;
+            ++i; ++depth;
+            ws();
+            if (i < n && s[i] == ']') { ++i; --depth; return true; }
+            while (true) {
+                JVal v;
+                if (!parse_val(&v)) return false;
+                out->arr.push_back(std::move(v));
+                ws();
+                if (i < n && s[i] == ',') { ++i; continue; }
+                if (i < n && s[i] == ']') { ++i; --depth; return true; }
+                return false;
+            }
+        }
+        if (i + 4 <= n && std::memcmp(s + i, "true", 4) == 0) {
+            out->type = JVal::Bool; out->b = true; i += 4; return true;
+        }
+        if (i + 5 <= n && std::memcmp(s + i, "false", 5) == 0) {
+            out->type = JVal::Bool; out->b = false; i += 5; return true;
+        }
+        if (i + 4 <= n && std::memcmp(s + i, "null", 4) == 0) {
+            out->type = JVal::Null; i += 4; return true;
+        }
+        if (c == '-' || (c >= '0' && c <= '9')) {
+            char* endp = nullptr;
+            double v = std::strtod(s + i, &endp);
+            if (!endp || endp == s + i || !std::isfinite(v)) return false;
+            out->type = JVal::Num;
+            out->num = v;
+            i = (size_t)(endp - s);
+            return true;
+        }
+        return false;
+    }
+};
+
+bool parse_policy_json(const std::string& text, BundlePolicy* out, std::string* err) {
+    JParser p{ text.data(), text.size(), 0, 0 };
+    JVal root;
+    if (!p.parse_val(&root) || root.type != JVal::Obj) {
+        if (err) *err = "ocast: invalid embedded policy JSON";
+        return false;
+    }
+    p.ws();
+    if (p.i != p.n) {
+        if (err) *err = "ocast: trailing characters after policy JSON";
+        return false;
+    }
+
+    if (const JVal* v = root.get("mode"); v && v->type == JVal::Str) out->mode = v->str;
+    if (const JVal* v = root.get("arch_hint"); v && v->type == JVal::Str) out->arch_hint = v->str;
+    if (const JVal* v = root.get("hc"); v && v->type == JVal::Num) out->hc = (int64_t)v->num;
+    if (const JVal* v = root.get("scale"); v && v->type == JVal::Num) out->scale = (float)v->num;
+    if (const JVal* lr = root.get("layer_range"); lr && lr->type == JVal::Arr && lr->arr.size() == 2 &&
+        lr->arr[0].type == JVal::Num && lr->arr[1].type == JVal::Num) {
+        out->layer_first = (int32_t)lr->arr[0].num;
+        out->layer_last  = (int32_t)lr->arr[1].num;
+    }
+    if (const JVal* cj = root.get("cast"); cj && cj->type == JVal::Obj) {
+        if (const JVal* r = cj->get("low_rank_rank"); r && r->type == JVal::Num)
+            out->low_rank_rank = (int32_t)r->num;
+        const JVal* ea = cj->get("expert_alpha");
+        if (!ea) ea = cj->get("expert_lowrank_alpha");
+        if (ea && ea->type == JVal::Arr) {
+            for (const JVal& x : ea->arr) {
+                if (x.type == JVal::Num) out->expert_alpha.push_back((float)x.num);
+            }
+        }
+    }
+    if (const JVal* tg = root.get("token_gates"); tg && tg->type == JVal::Obj) {
+        if (const JVal* kp = tg->get("k_protos"); kp && kp->type == JVal::Num)
+            out->k_protos = (int32_t)kp->num;
+        if (const JVal* smc = tg->get("use_stream_mean_cos"); smc && smc->type == JVal::Bool)
+            out->use_stream_mean_cos = smc->b;
+    }
+    if (const JVal* dp = root.get("default_profile"); dp && dp->type == JVal::Str)
+        out->default_profile = dp->str;
+    if (const JVal* as = root.get("auto_select"); as && as->type == JVal::Obj) {
+        if (const JVal* t = as->get("tools"); t && t->type == JVal::Str)
+            out->auto_tools_profile = t->str;
+        if (const JVal* l = as->get("low_effort"); l && l->type == JVal::Str)
+            out->auto_low_effort_profile = l->str;
+        if (const JVal* d = as->get("default"); d && d->type == JVal::Str)
+            out->default_profile = d->str;
+    }
+    if (const JVal* profs = root.get("profiles"); profs && profs->type == JVal::Obj) {
+        int32_t next_id = 1;
+        for (const auto& kv : profs->obj) {
+            if (kv.second.type != JVal::Obj) continue;
+            ProfilePolicy pp;
+            pp.name       = to_lower(kv.first);
+            pp.profile_id = next_id++;
+            if (const JVal* v = kv.second.get("skip_answer"); v && v->type == JVal::Bool)
+                pp.skip_answer = v->b;
+            if (const JVal* v = kv.second.get("answer_steering"); v && v->type == JVal::Bool)
+                pp.skip_answer = !v->b;
+            if (const JVal* v = kv.second.get("skip_think_steering"); v && v->type == JVal::Bool)
+                pp.skip_think_steering = v->b;
+            if (const JVal* v = kv.second.get("safety_only"); v && v->type == JVal::Bool && v->b) {
+                pp.safety_only         = true;
+                pp.skip_answer         = true;
+                pp.skip_think_steering = true;
+            }
+            if (const JVal* v = kv.second.get("alpha_scale"); v && v->type == JVal::Num)
+                pp.alpha_scale = (float)v->num;
+            if (const JVal* te = kv.second.get("think_exit"); te && te->type == JVal::Obj) {
+                pp.has_think_exit = true;
+                if (const JVal* v = te->get("min_think_tokens"); v && v->type == JVal::Num)
+                    pp.te_min_think_tokens = (int32_t)v->num;
+                if (const JVal* v = te->get("max_think_tokens"); v && v->type == JVal::Num)
+                    pp.te_max_think_tokens = (int32_t)v->num;
+            }
+            out->profiles[pp.name] = std::move(pp);
+        }
+    }
+    return true;
+}
+
+static constexpr uint64_t kMaxPolicyBytes = 16ull << 20;
+static constexpr uint32_t kMaxTensors     = 4096u;
+static constexpr uint64_t kMaxFileBytes   = 2ull << 30;
+
+}  /* namespace */
+
+const ProfilePolicy* BundlePolicy::resolve_profile(const std::string& explicit_name,
+                                                   bool has_tools,
+                                                   const std::string& reasoning_effort) const {
+    if (profiles.empty()) return nullptr;
+    if (!explicit_name.empty()) {
+        const auto it = profiles.find(to_lower(explicit_name));
+        if (it != profiles.end()) return &it->second;
+    }
+    std::string pick = default_profile;
+    if (has_tools) {
+        pick = auto_tools_profile;
+    } else {
+        const std::string lo = to_lower(reasoning_effort);
+        if (lo == "minimal" || lo == "low") pick = auto_low_effort_profile;
+    }
+    if (const auto it = profiles.find(to_lower(pick)); it != profiles.end()) return &it->second;
+    if (const auto it = profiles.find(to_lower(default_profile)); it != profiles.end()) return &it->second;
+    return nullptr;
+}
+
+void sha256(const uint8_t* data, size_t len, uint8_t out[32]) {
+    static constexpr uint32_t K[64] = {
+        0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+        0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+        0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+        0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+        0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+        0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+        0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+        0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u
+    };
+    uint32_t H[8] = {
+        0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+        0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u
+    };
+
+    auto compress = [&](const uint8_t blk[64]) {
+        uint32_t W[64];
+        for (int i = 0; i < 16; ++i) {
+            W[i] = ((uint32_t)blk[i * 4 + 0] << 24) | ((uint32_t)blk[i * 4 + 1] << 16) |
+                   ((uint32_t)blk[i * 4 + 2] << 8)  | ((uint32_t)blk[i * 4 + 3]);
+        }
+        for (int i = 16; i < 64; ++i) {
+            const uint32_t s0 = rotr32(W[i - 15], 7) ^ rotr32(W[i - 15], 18) ^ (W[i - 15] >> 3);
+            const uint32_t s1 = rotr32(W[i - 2], 17) ^ rotr32(W[i - 2], 19) ^ (W[i - 2] >> 10);
+            W[i] = W[i - 16] + s0 + W[i - 7] + s1;
+        }
+        uint32_t a = H[0], b = H[1], c = H[2], d = H[3];
+        uint32_t e = H[4], f = H[5], g = H[6], h = H[7];
+        for (int i = 0; i < 64; ++i) {
+            const uint32_t S1  = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25);
+            const uint32_t ch  = (e & f) ^ ((~e) & g);
+            const uint32_t t1  = h + S1 + ch + K[i] + W[i];
+            const uint32_t S0  = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22);
+            const uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+            const uint32_t t2  = S0 + maj;
+            h = g; g = f; f = e; e = d + t1;
+            d = c; c = b; b = a; a = t1 + t2;
+        }
+        H[0] += a; H[1] += b; H[2] += c; H[3] += d;
+        H[4] += e; H[5] += f; H[6] += g; H[7] += h;
+    };
+
+    size_t pos = 0;
+    while (pos + 64 <= len) {
+        compress(data + pos);
+        pos += 64;
+    }
+    uint8_t tail[128];
+    std::memset(tail, 0, sizeof(tail));
+    const size_t rem = len - pos;
+    if (rem > 0) std::memcpy(tail, data + pos, rem);
+    tail[rem] = 0x80u;
+    const size_t pad_len = (rem + 1 + 8 <= 64) ? 64 : 128;
+    const uint64_t bit_len = (uint64_t)len * 8ull;
+    for (int i = 0; i < 8; ++i)
+        tail[pad_len - 1 - i] = (uint8_t)((bit_len >> (i * 8)) & 0xFFu);
+    compress(tail);
+    if (pad_len == 128) compress(tail + 64);
+
+    for (int i = 0; i < 8; ++i) {
+        out[i * 4 + 0] = (uint8_t)((H[i] >> 24) & 0xFFu);
+        out[i * 4 + 1] = (uint8_t)((H[i] >> 16) & 0xFFu);
+        out[i * 4 + 2] = (uint8_t)((H[i] >> 8)  & 0xFFu);
+        out[i * 4 + 3] = (uint8_t)(H[i] & 0xFFu);
+    }
+}
+
+bool has_magic(const uint8_t* data, size_t len) {
+    static constexpr uint8_t kMagic[8] = { 'O', 'C', 'A', 'S', 'T', 0, 0, 0 };
+    return data && len >= 8 && std::memcmp(data, kMagic, 8) == 0;
+}
+
+int parse_bytes(std::vector<uint8_t> bytes, const std::string& label,
+                BundleFile* out, std::string* err) {
+    auto fail = [&](const std::string& msg) {
+        if (err) *err = msg;
+        return -1;
+    };
+    if (!out) return -1;
+    *out = BundleFile{};
+
+    const uint64_t fsz = (uint64_t)bytes.size();
+    if (fsz < 64ull + 32ull)
+        return fail("ocast " + label + ": file too small");
+    if (fsz > kMaxFileBytes)
+        return fail("ocast " + label + ": file exceeds 2 GiB limit");
+    if (!has_magic(bytes.data(), bytes.size()))
+        return fail("ocast " + label + ": invalid magic");
+
+    /* 1. Verify SHA-256 trailer BEFORE reading any header/payload field. */
+    uint8_t digest[32];
+    sha256(bytes.data(), bytes.size() - 32, digest);
+    const uint8_t* trailer = bytes.data() + (bytes.size() - 32);
+    uint8_t diff = 0;
+    for (int i = 0; i < 32; ++i) diff |= (uint8_t)(digest[i] ^ trailer[i]);
+    if (diff != 0)
+        return fail("ocast " + label + ": SHA-256 checksum mismatch");
+
+    /* 2. Parse & validate 64-byte header (<8sIIQQQIIQQ). */
+    const uint8_t* hdr = bytes.data();
+    const uint32_t version             = rd_u32(hdr + 8);
+    const uint32_t flags               = rd_u32(hdr + 12);
+    const uint64_t policy_offset       = rd_u64(hdr + 16);
+    const uint64_t policy_size         = rd_u64(hdr + 24);
+    const uint64_t tensor_table_offset = rd_u64(hdr + 32);
+    const uint32_t tensor_count        = rd_u32(hdr + 40);
+    const uint32_t reserved            = rd_u32(hdr + 44);
+    const uint64_t payload_offset      = rd_u64(hdr + 48);
+    const uint64_t total_payload_bytes = rd_u64(hdr + 56);
+
+    if (version != kFormatVersion)
+        return fail("ocast " + label + ": unsupported version " + std::to_string(version));
+    if (reserved != 0)
+        return fail("ocast " + label + ": non-zero reserved header field");
+    if (policy_offset != 64ull)
+        return fail("ocast " + label + ": policy_offset must be 64");
+    if (policy_size == 0 || policy_size > kMaxPolicyBytes)
+        return fail("ocast " + label + ": invalid policy_size");
+    if (tensor_count > kMaxTensors)
+        return fail("ocast " + label + ": tensor_count exceeds limit");
+
+    if (tensor_table_offset != align256(64ull + policy_size))
+        return fail("ocast " + label + ": tensor_table_offset mismatch");
+    const uint64_t tt_bytes = (uint64_t)tensor_count * 64ull;
+    if (tensor_table_offset > fsz - 32ull || tt_bytes > (fsz - 32ull) - tensor_table_offset)
+        return fail("ocast " + label + ": tensor directory exceeds file bounds");
+    if (payload_offset != align256(tensor_table_offset + tt_bytes))
+        return fail("ocast " + label + ": payload_offset mismatch");
+    if (payload_offset > fsz - 32ull || total_payload_bytes != (fsz - 32ull) - payload_offset)
+        return fail("ocast " + label + ": payload bounds do not match file size");
+
+    out->version             = version;
+    out->flags               = flags;
+    out->policy_offset       = policy_offset;
+    out->policy_size         = policy_size;
+    out->tensor_table_offset = tensor_table_offset;
+    out->payload_offset      = payload_offset;
+    out->total_payload_bytes = total_payload_bytes;
+    out->policy_json.assign(reinterpret_cast<const char*>(bytes.data() + policy_offset),
+                            (size_t)policy_size);
+    if (!parse_policy_json(out->policy_json, &out->policy, err))
+        return -1;
+
+    /* 3. Parse & validate M * 64-byte Tensor Directory (<28sBBH4IQQ). */
+    out->tensors.reserve(tensor_count);
+    const uint64_t payload_end = payload_offset + total_payload_bytes;
+    for (uint32_t i = 0; i < tensor_count; ++i) {
+        const uint8_t* ent = bytes.data() + tensor_table_offset + (uint64_t)i * 64ull;
+        size_t nlen = 0;
+        while (nlen < 28 && ent[nlen] != 0) {
+            if (ent[nlen] < 0x20 || ent[nlen] > 0x7E)
+                return fail("ocast " + label + ": non-ASCII tensor name");
+            ++nlen;
+        }
+        if (nlen == 0 || nlen == 28)
+            return fail("ocast " + label + ": empty or unterminated tensor name");
+        for (size_t z = nlen; z < 28; ++z) {
+            if (ent[z] != 0) return fail("ocast " + label + ": non-zero name padding");
+        }
+        const uint8_t  dt_u8 = ent[28];
+        const uint8_t  ndim  = ent[29];
+        const uint16_t pad   = rd_u16(ent + 30);
+        if (dt_u8 > 2 || ndim < 1 || ndim > 4 || pad != 0)
+            return fail("ocast " + label + ": invalid tensor entry metadata");
+
+        TensorEntry te;
+        te.name.assign(reinterpret_cast<const char*>(ent), nlen);
+        te.dtype = static_cast<Dtype>(dt_u8);
+        te.ndim  = ndim;
+        uint64_t numel = 1;
+        for (int d = 0; d < 4; ++d) {
+            te.dims[d] = rd_u32(ent + 32 + d * 4);
+            if (d < (int)ndim) {
+                if (te.dims[d] == 0 || numel > std::numeric_limits<uint64_t>::max() / te.dims[d])
+                    return fail("ocast " + label + ": invalid tensor dims in '" + te.name + "'");
+                numel *= te.dims[d];
+            } else if (te.dims[d] != 0) {
+                return fail("ocast " + label + ": non-zero unused dim in '" + te.name + "'");
+            }
+        }
+        te.data_offset = rd_u64(ent + 48);
+        te.byte_size   = rd_u64(ent + 56);
+        const uint64_t elem_bytes = (te.dtype == Dtype::F32) ? 4ull : 2ull;
+        if (numel > std::numeric_limits<uint64_t>::max() / elem_bytes ||
+            te.byte_size != numel * elem_bytes)
+            return fail("ocast " + label + ": byte_size mismatch in '" + te.name + "'");
+        if ((te.data_offset & 255ull) != 0)
+            return fail("ocast " + label + ": unaligned data_offset in '" + te.name + "'");
+        if (te.data_offset < payload_offset || te.data_offset > payload_end ||
+            te.byte_size > payload_end - te.data_offset)
+            return fail("ocast " + label + ": data_offset out of payload bounds in '" + te.name + "'");
+        if (out->index.count(te.name))
+            return fail("ocast " + label + ": duplicate tensor name '" + te.name + "'");
+
+        out->index[te.name] = out->tensors.size();
+        out->tensors.push_back(std::move(te));
+    }
+
+    out->raw = std::move(bytes);
+    return 0;
+}
+
+int load_file(const std::string& path, BundleFile* out, std::string* err) {
+    struct stat st{};
+    if (::stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
+        if (err) *err = "ocast " + path + ": file not found";
+        return -1;
+    }
+    if (st.st_size < 0 || (uint64_t)st.st_size > kMaxFileBytes) {
+        if (err) *err = "ocast " + path + ": file size out of bounds";
+        return -1;
+    }
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs) {
+        if (err) *err = "ocast " + path + ": failed to open file";
+        return -1;
+    }
+    std::vector<uint8_t> buf((size_t)st.st_size);
+    if (!buf.empty() && !ifs.read(reinterpret_cast<char*>(buf.data()), (std::streamsize)buf.size())) {
+        if (err) *err = "ocast " + path + ": failed to read file";
+        return -1;
+    }
+    return parse_bytes(std::move(buf), path, out, err);
+}
+
+int read_tensor_f32(const BundleFile& f, const TensorEntry& t,
+                    std::vector<float>* out, std::string* err) {
+    if (!out) return -1;
+    const uint64_t n = t.numel();
+    if (t.data_offset + t.byte_size > f.raw.size()) {
+        if (err) *err = "ocast: tensor '" + t.name + "' exceeds buffer bounds";
+        return -1;
+    }
+    out->resize((size_t)n);
+    const uint8_t* src = f.raw.data() + t.data_offset;
+    if (t.dtype == Dtype::F32) {
+        std::memcpy(out->data(), src, (size_t)t.byte_size);
+    } else if (t.dtype == Dtype::F16) {
+        for (uint64_t i = 0; i < n; ++i) (*out)[(size_t)i] = fp16_to_f32(rd_u16(src + i * 2));
+    } else if (t.dtype == Dtype::BF16) {
+        for (uint64_t i = 0; i < n; ++i) (*out)[(size_t)i] = bf16_to_f32(rd_u16(src + i * 2));
+    } else {
+        if (err) *err = "ocast: unsupported dtype in '" + t.name + "'";
+        return -1;
+    }
+    for (uint64_t i = 0; i < n; ++i) {
+        if (!std::isfinite((*out)[(size_t)i])) {
+            if (err) *err = "ocast: non-finite element in '" + t.name + "'";
+            return -1;
+        }
+    }
+    return 0;
+}
+
+}  /* namespace ocast */

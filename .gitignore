@@ -1,0 +1,10 @@
+build/
+build_*/
+*.so
+*.o
+*.a
+*.ocast
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.DS_Store

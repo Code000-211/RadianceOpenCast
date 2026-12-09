@@ -1,0 +1,512 @@
+#!/usr/bin/env python3
+"""RadianceOpenCast `.ocast` v1 CLI (zero external dependencies — Python stdlib only).
+
+Subcommands:
+  inspect <file.ocast> [--json]
+      Display header fields, flags, SHA-256 status, embedded policy summary, and tensor table.
+
+  verify <file.ocast>
+      Strictly validate magic, version, 256-B alignment, non-overlapping bounds, finite values,
+      and the 32-B raw SHA-256 EOF trailer (exit 0 if valid, 1 if corrupt/tampered).
+
+  set-default-profile <file.ocast> <profile> -o <out.ocast>
+      Update `default_profile` in the embedded Policy JSON, re-align tensor table & payloads
+      to 256 B, and recompute the 32-B SHA-256 trailer cleanly.
+"""
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass
+import hashlib
+import json
+import math
+from pathlib import Path
+import struct
+import sys
+from typing import Any
+
+OCAST_MAGIC = b"OCAST\x00\x00\x00"
+OCAST_VERSION = 1
+OCAST_ALIGN = 256
+OCAST_HEADER_FMT = "<8sIIQQQIIQQ"
+OCAST_HEADER_SIZE = struct.calcsize(OCAST_HEADER_FMT)  # 64
+OCAST_TENSOR_FMT = "<28sBBH4IQQ"
+OCAST_TENSOR_SIZE = struct.calcsize(OCAST_TENSOR_FMT)  # 64
+OCAST_TRAILER_SIZE = 32
+
+OCAST_FLAG_LOW_RANK = 1 << 0
+OCAST_FLAG_MP_GATES = 1 << 1
+OCAST_FLAG_MULTI_PROFILE = 1 << 2
+
+DTYPE_INFO: dict[int, tuple[str, int]] = {
+    0: ("F32", 4),
+    1: ("F16", 2),
+    2: ("BF16", 2),
+}
+
+
+def _align256(n: int) -> int:
+    return (int(n) + OCAST_ALIGN - 1) & ~(OCAST_ALIGN - 1)
+
+
+def _decode_flags(flags: int) -> list[str]:
+    names: list[str] = []
+    if flags & OCAST_FLAG_LOW_RANK:
+        names.append("low_rank")
+    if flags & OCAST_FLAG_MP_GATES:
+        names.append("mp_gates")
+    if flags & OCAST_FLAG_MULTI_PROFILE:
+        names.append("multi_profile")
+    unknown = flags & ~(OCAST_FLAG_LOW_RANK | OCAST_FLAG_MP_GATES | OCAST_FLAG_MULTI_PROFILE)
+    if unknown:
+        names.append(f"unknown(0x{unknown:x})")
+    return names
+
+
+@dataclass
+class TensorEntry:
+    name: str
+    dtype_code: int
+    dtype_name: str
+    ndim: int
+    dims: tuple[int, ...]
+    data_offset: int
+    byte_size: int
+
+
+@dataclass
+class ParsedOcast:
+    file_size: int
+    version: int
+    flags: int
+    policy_offset: int
+    policy_size: int
+    tensor_table_offset: int
+    tensor_count: int
+    reserved: int
+    payload_offset: int
+    total_payload_bytes: int
+    sha256_expected: str
+    sha256_actual: str
+    sha256_ok: bool
+    policy: dict[str, Any]
+    tensors: list[TensorEntry]
+    errors: list[str]
+
+
+def _check_finite_bytes(buf: memoryview, dtype_code: int, name: str) -> str | None:
+    if dtype_code == 0:  # F32
+        for (v,) in struct.iter_unpack("<f", buf):
+            if not math.isfinite(v):
+                return f"tensor '{name}' contains non-finite F32 value"
+    elif dtype_code == 1:  # F16 (exponent 0x1F == NaN/Inf)
+        for (u,) in struct.iter_unpack("<H", buf):
+            if (u & 0x7C00) == 0x7C00:
+                return f"tensor '{name}' contains non-finite F16 value"
+    elif dtype_code == 2:  # BF16 (exponent 0xFF == NaN/Inf)
+        for (u,) in struct.iter_unpack("<H", buf):
+            if (u & 0x7F80) == 0x7F80:
+                return f"tensor '{name}' contains non-finite BF16 value"
+    return None
+
+
+def parse_ocast_file(path: str | Path, *, check_finite: bool = True) -> ParsedOcast:
+    """Parse and strictly validate a `.ocast` v1 file using Python stdlib only."""
+    p = Path(path)
+    data = p.read_bytes()
+    file_size = len(data)
+    if file_size < OCAST_HEADER_SIZE + OCAST_TRAILER_SIZE:
+        raise ValueError(f"truncated .ocast file ({file_size} bytes < {OCAST_HEADER_SIZE + OCAST_TRAILER_SIZE})")
+
+    body = memoryview(data)[:-OCAST_TRAILER_SIZE]
+    trailer = bytes(memoryview(data)[-OCAST_TRAILER_SIZE:])
+    actual_digest = hashlib.sha256(body).digest()
+    sha_ok = (actual_digest == trailer)
+
+    errors: list[str] = []
+    if not sha_ok:
+        errors.append(
+            f"SHA-256 mismatch: expected {trailer.hex()}, actual {actual_digest.hex()}"
+        )
+
+    (
+        magic,
+        version,
+        flags,
+        policy_offset,
+        policy_size,
+        tensor_table_offset,
+        tensor_count,
+        reserved,
+        payload_offset,
+        total_payload_bytes,
+    ) = struct.unpack_from(OCAST_HEADER_FMT, body, 0)
+
+    if magic != OCAST_MAGIC:
+        errors.append(f"invalid magic {magic!r} (expected {OCAST_MAGIC!r})")
+    if version != OCAST_VERSION:
+        errors.append(f"unsupported version {version} (expected {OCAST_VERSION})")
+    if reserved != 0:
+        errors.append(f"non-zero reserved header field ({reserved})")
+    if policy_offset != OCAST_HEADER_SIZE:
+        errors.append(f"policy_offset ({policy_offset}) != {OCAST_HEADER_SIZE}")
+    if policy_offset + policy_size > len(body):
+        errors.append(f"policy bounds ({policy_offset} + {policy_size}) exceed body ({len(body)})")
+
+    expected_tbl_off = _align256(policy_offset + policy_size)
+    if (tensor_table_offset % OCAST_ALIGN) != 0 or tensor_table_offset < policy_offset + policy_size:
+        errors.append(f"invalid tensor_table_offset ({tensor_table_offset}, expected >= {expected_tbl_off} & 256-B aligned)")
+
+    table_end = tensor_table_offset + tensor_count * OCAST_TENSOR_SIZE
+    if (payload_offset % OCAST_ALIGN) != 0 or payload_offset < table_end or table_end > len(body):
+        errors.append(f"invalid payload_offset ({payload_offset}, table_end={table_end}, body={len(body)})")
+    if payload_offset + total_payload_bytes != len(body):
+        errors.append(
+            f"payload_offset({payload_offset}) + total_payload_bytes({total_payload_bytes}) != body({len(body)})"
+        )
+
+    policy: dict[str, Any] = {}
+    if policy_offset + policy_size <= len(body):
+        try:
+            policy = json.loads(bytes(body[policy_offset : policy_offset + policy_size]).decode("utf-8"))
+            if not isinstance(policy, dict):
+                errors.append("embedded policy JSON is not a JSON object")
+                policy = {}
+        except Exception as exc:
+            errors.append(f"invalid policy JSON: {exc}")
+
+    tensors: list[TensorEntry] = []
+    intervals: list[tuple[int, int, str]] = []
+    seen_names: set[str] = set()
+
+    if table_end <= len(body):
+        for i in range(tensor_count):
+            off = tensor_table_offset + i * OCAST_TENSOR_SIZE
+            raw_name, dtype_code, ndim, pad, d0, d1, d2, d3, data_off, byte_size = struct.unpack_from(
+                OCAST_TENSOR_FMT, body, off
+            )
+            try:
+                name = raw_name.split(b"\x00", 1)[0].decode("ascii")
+            except UnicodeDecodeError:
+                name = f"<non-ascii-{i}>"
+                errors.append(f"tensor entry {i}: non-ASCII name")
+
+            if not name:
+                errors.append(f"tensor entry {i}: empty name")
+            elif name in seen_names:
+                errors.append(f"duplicate tensor name '{name}'")
+            seen_names.add(name)
+
+            if pad != 0:
+                errors.append(f"tensor '{name}': non-zero pad ({pad})")
+            if dtype_code not in DTYPE_INFO:
+                errors.append(f"tensor '{name}': unknown dtype code {dtype_code}")
+                dtype_name, elem_size = f"UNK({dtype_code})", 0
+            else:
+                dtype_name, elem_size = DTYPE_INFO[dtype_code]
+
+            if not (1 <= ndim <= 4):
+                errors.append(f"tensor '{name}': invalid ndim {ndim}")
+                dims = (d0, d1, d2, d3)
+            else:
+                all_d = (d0, d1, d2, d3)
+                dims = all_d[:ndim]
+                if any(d != 0 for d in all_d[ndim:]):
+                    errors.append(f"tensor '{name}': unused dims {all_d[ndim:]} must be 0")
+                if any(d == 0 for d in dims):
+                    errors.append(f"tensor '{name}': zero dimension in {dims}")
+                numel = 1
+                for d in dims:
+                    numel *= d
+                if elem_size > 0 and byte_size != numel * elem_size:
+                    errors.append(f"tensor '{name}': byte_size {byte_size} != expected {numel * elem_size}")
+
+            if (data_off % OCAST_ALIGN) != 0:
+                errors.append(f"tensor '{name}': data_offset {data_off} is not 256-B aligned")
+            if data_off < payload_offset or data_off + byte_size > payload_offset + total_payload_bytes:
+                errors.append(f"tensor '{name}': data bounds [{data_off}, {data_off + byte_size}) outside payload")
+            else:
+                intervals.append((data_off, data_off + byte_size, name))
+                if check_finite and elem_size > 0 and byte_size > 0:
+                    ferr = _check_finite_bytes(body[data_off : data_off + byte_size], dtype_code, name)
+                    if ferr:
+                        errors.append(ferr)
+
+            tensors.append(TensorEntry(
+                name=name,
+                dtype_code=dtype_code,
+                dtype_name=dtype_name,
+                ndim=ndim,
+                dims=dims,
+                data_offset=data_off,
+                byte_size=byte_size,
+            ))
+
+    # Non-overlapping payload interval check
+    intervals.sort(key=lambda x: x[0])
+    for idx in range(1, len(intervals)):
+        prev_s, prev_e, prev_n = intervals[idx - 1]
+        cur_s, cur_e, cur_n = intervals[idx]
+        if cur_s < prev_e:
+            errors.append(
+                f"overlapping tensor payloads: '{prev_n}' [{prev_s}, {prev_e}) and '{cur_n}' [{cur_s}, {cur_e})"
+            )
+
+    return ParsedOcast(
+        file_size=file_size,
+        version=version,
+        flags=flags,
+        policy_offset=policy_offset,
+        policy_size=policy_size,
+        tensor_table_offset=tensor_table_offset,
+        tensor_count=tensor_count,
+        reserved=reserved,
+        payload_offset=payload_offset,
+        total_payload_bytes=total_payload_bytes,
+        sha256_expected=trailer.hex(),
+        sha256_actual=actual_digest.hex(),
+        sha256_ok=sha_ok,
+        policy=policy,
+        tensors=tensors,
+        errors=errors,
+    )
+
+
+def cmd_inspect(args: argparse.Namespace) -> int:
+    parsed = parse_ocast_file(args.file, check_finite=False)
+    flag_names = _decode_flags(parsed.flags)
+    pol = parsed.policy
+    cast_cfg = pol.get("cast") or {}
+    tg_cfg = pol.get("token_gates") or {}
+    profiles = pol.get("profiles") or {}
+
+    if args.json:
+        out = {
+            "file": str(args.file),
+            "file_size": parsed.file_size,
+            "version": parsed.version,
+            "flags": parsed.flags,
+            "flag_names": flag_names,
+            "sha256_ok": parsed.sha256_ok,
+            "sha256": parsed.sha256_actual,
+            "policy_offset": parsed.policy_offset,
+            "policy_size": parsed.policy_size,
+            "tensor_table_offset": parsed.tensor_table_offset,
+            "tensor_count": parsed.tensor_count,
+            "payload_offset": parsed.payload_offset,
+            "total_payload_bytes": parsed.total_payload_bytes,
+            "policy_summary": {
+                "arch_hint": pol.get("arch_hint"),
+                "hc": pol.get("hc"),
+                "layer_range": pol.get("layer_range"),
+                "default_profile": pol.get("default_profile"),
+                "profiles": list(profiles.keys()),
+                "auto_select": pol.get("auto_select"),
+                "n_routes": cast_cfg.get("n_routes"),
+                "n_experts": cast_cfg.get("n_experts"),
+                "ood_rank": cast_cfg.get("ood_rank"),
+                "ood_max_dist": cast_cfg.get("ood_max_dist"),
+                "min_margin": cast_cfg.get("min_margin"),
+                "low_rank_rank": cast_cfg.get("low_rank_rank"),
+                "k_protos": tg_cfg.get("k_protos"),
+                "use_stream_mean_cos": tg_cfg.get("use_stream_mean_cos"),
+                "n_gates": len(tg_cfg.get("gates") or []),
+            },
+            "tensors": [
+                {
+                    "name": t.name,
+                    "dtype": t.dtype_name,
+                    "dims": list(t.dims),
+                    "data_offset": t.data_offset,
+                    "byte_size": t.byte_size,
+                }
+                for t in parsed.tensors
+            ],
+            "errors": parsed.errors,
+        }
+        print(json.dumps(out, indent=2))
+        return 0 if not parsed.errors else 1
+
+    print(f"File:                {args.file} ({parsed.file_size:,} bytes)")
+    print(f"Header:              OCAST v{parsed.version} | flags=0x{parsed.flags:x} ({', '.join(flag_names) or 'none'})")
+    print(f"SHA-256:             {'OK' if parsed.sha256_ok else 'MISMATCH'} ({parsed.sha256_actual})")
+    print(
+        f"Layout:              policy=[{parsed.policy_offset}, +{parsed.policy_size}), "
+        f"table=@{parsed.tensor_table_offset} ({parsed.tensor_count} entries), "
+        f"payload=@{parsed.payload_offset} ({parsed.total_payload_bytes:,} B)"
+    )
+    print("Policy Summary:")
+    print(f"  arch_hint / hc:    {pol.get('arch_hint')} / hc={pol.get('hc')} | layers={pol.get('layer_range')}")
+    print(f"  default_profile:   {pol.get('default_profile')} | profiles={list(profiles.keys())}")
+    print(f"  auto_select:       {pol.get('auto_select')}")
+    print(
+        f"  routes / experts:  n_routes={cast_cfg.get('n_routes')}, n_experts={cast_cfg.get('n_experts')}, "
+        f"low_rank_rank={cast_cfg.get('low_rank_rank', 0)}"
+    )
+    print(
+        f"  OOD / margin:      ood_rank={cast_cfg.get('ood_rank', 0)}, "
+        f"ood_max_dist={cast_cfg.get('ood_max_dist', 0.0)}, min_margin={cast_cfg.get('min_margin', 0.0)}"
+    )
+    print(
+        f"  token_gates:       n_gates={len(tg_cfg.get('gates') or [])}, "
+        f"k_protos={tg_cfg.get('k_protos', 1)}, use_stream_mean_cos={tg_cfg.get('use_stream_mean_cos', False)}"
+    )
+    print(f"\nTensors ({len(parsed.tensors)}):")
+    print(f"  {'NAME':<26} {'DTYPE':<5} {'DIMS':<20} {'OFFSET':>12} {'BYTES':>12}")
+    for t in parsed.tensors:
+        dims_s = "x".join(str(d) for d in t.dims)
+        print(f"  {t.name:<26} {t.dtype_name:<5} {dims_s:<20} {t.data_offset:>12} {t.byte_size:>12}")
+    if parsed.errors:
+        print("\nValidation Errors:")
+        for e in parsed.errors:
+            print(f"  - {e}")
+        return 1
+    return 0
+
+
+def cmd_verify(args: argparse.Namespace) -> int:
+    try:
+        parsed = parse_ocast_file(args.file, check_finite=True)
+    except Exception as exc:
+        print(f"FAIL: {args.file}: {exc}", file=sys.stderr)
+        return 1
+    if parsed.errors:
+        print(f"FAIL: {args.file} ({len(parsed.errors)} error(s)):", file=sys.stderr)
+        for err in parsed.errors:
+            print(f"  - {err}", file=sys.stderr)
+        return 1
+    print(
+        f"OK: {args.file} (OCAST v{parsed.version}, {parsed.tensor_count} tensors, "
+        f"{parsed.file_size:,} bytes, sha256={parsed.sha256_actual[:16]}...)"
+    )
+    return 0
+
+
+def cmd_set_default_profile(args: argparse.Namespace) -> int:
+    in_p = Path(args.file)
+    out_p = Path(args.output)
+    parsed = parse_ocast_file(in_p, check_finite=False)
+    if parsed.errors:
+        print(f"FAIL: input {in_p} failed verification:", file=sys.stderr)
+        for err in parsed.errors:
+            print(f"  - {err}", file=sys.stderr)
+        return 1
+
+    profiles = parsed.policy.get("profiles") or {}
+    if not isinstance(profiles, dict) or args.profile not in profiles:
+        avail = sorted(profiles.keys()) if isinstance(profiles, dict) else []
+        print(
+            f"FAIL: profile '{args.profile}' not found in {in_p} (available: {avail})",
+            file=sys.stderr,
+        )
+        return 1
+
+    new_policy = dict(parsed.policy)
+    new_policy["default_profile"] = args.profile
+    if isinstance(new_policy.get("auto_select"), dict):
+        auto_sel = dict(new_policy["auto_select"])
+        auto_sel["default"] = args.profile
+        new_policy["auto_select"] = auto_sel
+
+    policy_bytes = json.dumps(new_policy, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    raw_in = in_p.read_bytes()
+
+    M = len(parsed.tensors)
+    policy_offset = OCAST_HEADER_SIZE
+    policy_size = len(policy_bytes)
+    tensor_table_offset = _align256(policy_offset + policy_size)
+    payload_offset = _align256(tensor_table_offset + M * OCAST_TENSOR_SIZE)
+
+    dir_entries = bytearray()
+    payload_chunks: list[bytes] = []
+    cur_rel = 0
+
+    for t in parsed.tensors:
+        raw_tensor = raw_in[t.data_offset : t.data_offset + t.byte_size]
+        new_data_off = payload_offset + cur_rel
+        padded_len = _align256(t.byte_size)
+        pad_bytes = padded_len - t.byte_size
+
+        dims4 = list(t.dims) + [0] * (4 - len(t.dims))
+        dir_entries += struct.pack(
+            OCAST_TENSOR_FMT,
+            t.name.encode("ascii").ljust(28, b"\x00"),
+            t.dtype_code,
+            t.ndim,
+            0,
+            dims4[0], dims4[1], dims4[2], dims4[3],
+            new_data_off,
+            t.byte_size,
+        )
+        payload_chunks.append(raw_tensor)
+        if pad_bytes > 0:
+            payload_chunks.append(b"\x00" * pad_bytes)
+        cur_rel += padded_len
+
+    total_payload_bytes = cur_rel
+    header = struct.pack(
+        OCAST_HEADER_FMT,
+        OCAST_MAGIC,
+        parsed.version,
+        parsed.flags,
+        policy_offset,
+        policy_size,
+        tensor_table_offset,
+        M,
+        0,
+        payload_offset,
+        total_payload_bytes,
+    )
+
+    body = bytearray()
+    body += header
+    body += policy_bytes
+    body += b"\x00" * (tensor_table_offset - len(body))
+    body += dir_entries
+    body += b"\x00" * (payload_offset - len(body))
+    for chunk in payload_chunks:
+        body += chunk
+
+    digest = hashlib.sha256(body).digest()
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    with out_p.open("wb") as fh:
+        fh.write(body)
+        fh.write(digest)
+
+    # Self-verify rewritten output
+    recheck = parse_ocast_file(out_p, check_finite=False)
+    if recheck.errors:
+        print(f"FAIL: rewritten {out_p} failed self-verification: {recheck.errors}", file=sys.stderr)
+        return 1
+    print(
+        f"OK: wrote {out_p} with default_profile='{args.profile}' "
+        f"({recheck.file_size:,} bytes, sha256={recheck.sha256_actual[:16]}...)"
+    )
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="ocast_cli.py", description="Inspect, verify, and configure .ocast v1 bundles.")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p_ins = sub.add_parser("inspect", help="Inspect header, flags, policy summary, and tensor table")
+    p_ins.add_argument("file", help="Path to .ocast file")
+    p_ins.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+    p_ins.set_defaults(func=cmd_inspect)
+
+    p_ver = sub.add_parser("verify", help="Strictly verify .ocast binary layout, alignment, finite values, and SHA-256")
+    p_ver.add_argument("file", help="Path to .ocast file")
+    p_ver.set_defaults(func=cmd_verify)
+
+    p_prof = sub.add_parser("set-default-profile", help="Update default_profile and re-sign .ocast bundle")
+    p_prof.add_argument("file", help="Input .ocast file")
+    p_prof.add_argument("profile", help="Target profile name (e.g. quality, fast, agentic-safe)")
+    p_prof.add_argument("-o", "--output", required=True, help="Output .ocast file path")
+    p_prof.set_defaults(func=cmd_set_default_profile)
+
+    args = ap.parse_args(argv)
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

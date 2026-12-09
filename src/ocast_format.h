@@ -1,0 +1,134 @@
+/* ocast_format.h -- Standalone `.ocast` v1 single-file binary format & policy loader.
+ *
+ * Binary layout (all integers little-endian):
+ *   Header (64 B, <8sIIQQQIIQQ):
+ *     magic[8]             = "OCAST\0\0\0"
+ *     version              = 1 (u32)
+ *     flags                = bit0: low_rank, bit1: mp_gates, bit2: multi_profile (u32)
+ *     policy_offset        = 64 (u64)
+ *     policy_size          = byte length of embedded UTF-8 policy JSON (u64)
+ *     tensor_table_offset  = align256(64 + policy_size) (u64)
+ *     tensor_count         = M (u32)
+ *     reserved             = 0 (u32)
+ *     payload_offset       = align256(tensor_table_offset + M * 64) (u64)
+ *     total_payload_bytes  = byte length of tensor payload region (u64)
+ *   Tensor Directory (M * 64 B, <28sBBH4IQQ):
+ *     name[28]             = NUL-padded ASCII tensor name (<= 27 chars)
+ *     dtype                = 0: F32, 1: F16, 2: BF16 (u8)
+ *     ndim                 = 1..4 (u8)
+ *     pad                  = 0 (u16)
+ *     dims[4]              = C-contiguous outer-to-inner shape, unused = 0 (u32[4])
+ *     data_offset          = absolute file offset, 256-B aligned, >= payload_offset (u64)
+ *     byte_size            = exact byte size of tensor data (u64)
+ *   Trailer (32 B at EOF):
+ *     raw SHA-256 of file[0 : file_size - 32]
+ */
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <map>
+#include <string>
+#include <vector>
+
+namespace ocast {
+
+inline constexpr uint32_t kFormatVersion    = 1;
+inline constexpr uint32_t kFlagLowRank      = 1u << 0;
+inline constexpr uint32_t kFlagMpGates      = 1u << 1;
+inline constexpr uint32_t kFlagMultiProfile = 1u << 2;
+
+enum class Dtype : uint8_t {
+    F32  = 0,
+    F16  = 1,
+    BF16 = 2,
+};
+
+struct TensorEntry {
+    std::string name;
+    Dtype       dtype       = Dtype::F32;
+    uint8_t     ndim        = 0;
+    uint32_t    dims[4]     = { 0, 0, 0, 0 };
+    uint64_t    data_offset = 0;
+    uint64_t    byte_size   = 0;
+
+    uint64_t numel() const {
+        if (ndim < 1 || ndim > 4) return 0;
+        uint64_t n = 1;
+        for (uint8_t i = 0; i < ndim; ++i) n *= dims[i];
+        return n;
+    }
+};
+
+struct ProfilePolicy {
+    std::string name;
+    int32_t     profile_id          = 0;
+    bool        skip_answer         = false;
+    bool        skip_think_steering = false;
+    bool        safety_only         = false;
+    float       alpha_scale         = 1.0f;
+    bool        has_think_exit      = false;
+    int32_t     te_min_think_tokens = 2048;
+    int32_t     te_max_think_tokens = 0;
+};
+
+struct BundlePolicy {
+    std::string                      mode = "cast";
+    std::string                      arch_hint;
+    int64_t                          hc = 1;
+    float                            scale = 1.0f;
+    int32_t                          layer_first = 0;
+    int32_t                          layer_last  = -1;
+    int32_t                          low_rank_rank = 0;
+    int32_t                          k_protos = 1;
+    bool                             use_stream_mean_cos = false;
+    std::vector<float>               expert_alpha;
+    std::string                      default_profile         = "quality";
+    std::string                      auto_tools_profile      = "agentic-safe";
+    std::string                      auto_low_effort_profile = "fast";
+    std::map<std::string, ProfilePolicy> profiles;
+
+    const ProfilePolicy* resolve_profile(const std::string& explicit_name,
+                                         bool has_tools,
+                                         const std::string& reasoning_effort) const;
+};
+
+struct BundleFile {
+    uint32_t                      version             = 0;
+    uint32_t                      flags               = 0;
+    uint64_t                      policy_offset       = 0;
+    uint64_t                      policy_size         = 0;
+    uint64_t                      tensor_table_offset = 0;
+    uint64_t                      payload_offset      = 0;
+    uint64_t                      total_payload_bytes = 0;
+    std::string                   policy_json;
+    BundlePolicy                  policy;
+    std::vector<TensorEntry>      tensors;
+    std::map<std::string, size_t> index;
+    std::vector<uint8_t>          raw;
+
+    const TensorEntry* find(const std::string& name) const {
+        const auto it = index.find(name);
+        return (it == index.end()) ? nullptr : &tensors[it->second];
+    }
+};
+
+/* Self-contained FIPS 180-4 SHA-256 (zero external library dependency). */
+void sha256(const uint8_t* data, size_t len, uint8_t out[32]);
+
+/* True when buffer starts with 8-byte "OCAST\0\0\0" magic. */
+bool has_magic(const uint8_t* data, size_t len);
+
+/* Validate SHA-256 trailer, header, alignments, tensor directory, and embedded policy JSON.
+ * Returns 0 on success, negative on error. */
+int parse_bytes(std::vector<uint8_t> bytes, const std::string& label,
+                BundleFile* out, std::string* err);
+
+/* Load `.ocast` file from disk and validate via parse_bytes. Returns 0 on success. */
+int load_file(const std::string& path, BundleFile* out, std::string* err);
+
+/* Decode tensor payload into contiguous F32 vector and check every element is finite. */
+int read_tensor_f32(const BundleFile& f, const TensorEntry& t,
+                    std::vector<float>* out, std::string* err);
+
+}  /* namespace ocast */
