@@ -243,7 +243,7 @@ static void steer_lowrank_f64(double* hv, int64_t n,
         for (int64_t i = 0; i < n; ++i) dot_r += (double)vr[i] * hv[i];
         const double br = (double)bs[r];
         const double zr = (std::isfinite(dot_r) && std::isfinite(br))
-                              ? std::tanh(dot_r / L_h + br)
+                              ? std::max(0.0, std::tanh(dot_r / L_h + br))
                               : 0.0;
         z[r] = std::isfinite(zr) ? zr : 0.0;
     }
@@ -608,6 +608,61 @@ extern "C" int ocast_hc_token_gate_eval_host(const RadArgs* a, RadStream) {
                 e_t = (v >= (double)tau_lo) ? 1.0 : 0.0;
             }
             rg[r * rgrow + g] = raw_mode ? (float)e_t : (float)(e_t * (double)gscale);
+        }
+    }
+    return RAD_OK;
+}
+
+extern "C" int ocast_hc_token_gate_add_host(const RadArgs* a, RadStream) {
+    if (!have_t(a, 3)) return RAD_E_INVAL;
+    const RadTensor* h         = &a->t[0];
+    const RadTensor* tv        = &a->t[1];
+    const RadTensor* row_gates = &a->t[2];
+    const RadTensor* gsteer    = opt_t(a, 3);
+    if ((h->dtype != RAD_BF16 && h->dtype != RAD_F32 && h->dtype != RAD_F16) ||
+        tv->dtype != RAD_F32 || row_gates->dtype != RAD_F32)
+        return RAD_E_DTYPE;
+    if (gsteer && gsteer->dtype != RAD_F32) return RAD_E_DTYPE;
+
+    const int64_t n         = p_int(a, "n", 0);
+    const int64_t hc        = p_int(a, "hc", 1);
+    const int64_t n_gates   = p_int(a, "n_gates", 0);
+    const int64_t gate_mask = p_int(a, "gate_mask", -1);
+    const double  tscale    = p_f64(a, "scale", 1.0);
+    if (n <= 0 || hc < 1 || n_gates < 1 || n_gates > RAD_CONTROL_VECTOR_MAX_TOKEN_GATES)
+        return RAD_E_INVAL;
+
+    const int64_t hn    = hc * n;
+    const int64_t rows  = rows_of(h, hn);
+    const int64_t hrow  = row_pitch(h, hn);
+    const int64_t rgrow = row_pitch(row_gates, n_gates);
+    if (rows <= 0 || rad_tensor_numel(tv) < n_gates * hn ||
+        rad_tensor_numel(row_gates) < rows * n_gates)
+        return RAD_E_STRIDE;
+
+    const float* tvp = static_cast<const float*>(tv->data);
+    const float* rg  = static_cast<const float*>(row_gates->data);
+    const float* gs  = gsteer ? static_cast<const float*>(gsteer->data) : nullptr;
+    std::vector<double> hv((size_t)n);
+    for (int64_t r = 0; r < rows; ++r) {
+        for (int64_t g = 0; g < n_gates; ++g) {
+            if (gate_mask >= 0 && ((gate_mask & (1ll << g)) == 0)) continue;
+            const double eff = (double)rg[r * rgrow + g] * tscale;
+            if (!std::isfinite(eff) || std::fabs(eff) <= 1e-7) continue;
+            int gmode = 0;
+            double gtarget = 0.0;
+            if (gs) {
+                gmode = (int)gs[g * 4 + 0];
+                if (gmode == 1)      gtarget = (double)gs[g * 4 + 1];
+                else if (gmode == 2 || gmode == 3) gtarget = (double)gs[g * 4 + 2];
+            }
+            for (int64_t s = 0; s < hc; ++s) {
+                const float* vg = tvp + g * hn + s * n;
+                for (int64_t i = 0; i < n; ++i) hv[(size_t)i] = (double)ld_act(h, r * hrow + s * n + i);
+                const int is_cos = (gmode == 2 || gmode == 3) ? 1 : 0;
+                steer_stream_f64(hv.data(), vg, n, eff, gmode, gtarget, is_cos, nullptr);
+                for (int64_t i = 0; i < n; ++i) st_act(h, r * hrow + s * n + i, (float)hv[(size_t)i]);
+            }
         }
     }
     return RAD_OK;

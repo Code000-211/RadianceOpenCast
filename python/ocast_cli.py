@@ -485,6 +485,134 @@ def cmd_set_default_profile(args: argparse.Namespace) -> int:
     return 0
 
 
+def _gguf_str(s: str) -> bytes:
+    b = s.encode("utf-8")
+    return struct.pack("<Q", len(b)) + b
+
+
+def _align32(x: int) -> int:
+    return (x + 31) & ~31
+
+
+def cmd_emit_shim(args: argparse.Namespace) -> int:
+    """Emit a Stock Radiance 2.7.0 compatible GGUF + JSON shim from a `.ocast` v1 bundle.
+
+    Stock Radiance 2.7.0 requires a GGUF sidecar to enable `--control-vector on` and schedule
+    `hc_cast_*` / `hc_token_gate_*` ops. At runtime, `opencast.so` overrides those ops on GPU
+    using the full CAST v4 tensors loaded from `OPENCAST_BUNDLE=<file.ocast>`.
+    """
+    in_p = Path(args.file)
+    out_gguf = Path(args.output)
+    out_json = out_gguf.with_suffix(".json")
+
+    parsed = parse_ocast_file(in_p, check_finite=False)
+    if parsed.errors:
+        print(f"FAIL: {in_p} is invalid:", file=sys.stderr)
+        for e in parsed.errors:
+            print(f"  - {e}", file=sys.stderr)
+        return 1
+
+    raw_in = in_p.read_bytes()
+    pol = json.loads(json.dumps(parsed.policy))
+    cast = pol.get("cast") or {}
+    tg = pol.get("token_gates") or {}
+    hc = int(pol.get("hc", 1))
+
+    # Build list of (gguf_name, gguf_dims_reversed_ne, f32_bytes)
+    # Note: GGUF stores dimensions inner-to-outer (ne[0] = E = innermost dim).
+    tmap = {t.name: t for t in parsed.tensors}
+    gguf_tensors: list[tuple[str, tuple[int, ...], bytes]] = []
+
+    def _raw_f32(t: TensorEntry) -> bytes:
+        if t.dtype_code != 0:
+            raise ValueError(f"emit-shim currently expects F32 tensors, got {t.dtype_name} for {t.name}")
+        return raw_in[t.data_offset : t.data_offset + t.byte_size]
+
+    # Router & OOD tensors
+    for tname in ("router.mu", "router.w", "router.ood_basis", "router.ood_inv_std"):
+        if tname in tmap:
+            t = tmap[tname]
+            gguf_tensors.append((tname, tuple(reversed(t.dims)), _raw_f32(t)))
+
+    # Per-layer expert directions
+    for t in parsed.tensors:
+        if t.name.startswith("direction."):
+            gguf_tensors.append((t.name, tuple(reversed(t.dims)), _raw_f32(t)))
+
+    # Token-gate tensors: tgate.mu, tgate.c (prototype 0 slice of tgate.c_mp), tgate.dir.g<g>.<l>
+    if "tgate.mu" in tmap:
+        t = tmap["tgate.mu"]
+        gguf_tensors.append(("tgate.mu", tuple(reversed(t.dims)), _raw_f32(t)))
+    if "tgate.c_mp" in tmap:
+        t = tmap["tgate.c_mp"]  # shape [G, K, hc, E]
+        G, K, thc, E = t.dims
+        raw_mp = _raw_f32(t)
+        proto0 = bytearray()
+        stride_g = K * thc * E * 4
+        slice_len = thc * E * 4
+        for g in range(G):
+            off = g * stride_g
+            proto0 += raw_mp[off : off + slice_len]
+        gguf_tensors.append(("tgate.c", (E, thc, G), bytes(proto0)))
+    elif "tgate.c" in tmap:
+        t = tmap["tgate.c"]
+        gguf_tensors.append(("tgate.c", tuple(reversed(t.dims)), _raw_f32(t)))
+
+    for t in parsed.tensors:
+        if t.name.startswith("tgate.dir.g"):
+            gguf_tensors.append((t.name, tuple(reversed(t.dims)), _raw_f32(t)))
+
+    # Minimal GGUF v3 header + 2 metadata KV pairs (general.architecture, controlvector.model_hint)
+    arch = str(pol.get("arch_hint") or "qwen4exp")
+    kvs = [
+        ("general.architecture", arch),
+        ("controlvector.model_hint", arch),
+    ]
+    buf = bytearray()
+    buf += b"GGUF"
+    buf += struct.pack("<IQQ", 3, len(gguf_tensors), len(kvs))
+    for k, v in kvs:
+        buf += _gguf_str(k) + struct.pack("<I", 8) + _gguf_str(v)  # 8 = GGUF_TYPE_STRING
+
+    rel_off = 0
+    for name, ne_dims, payload in gguf_tensors:
+        buf += _gguf_str(name)
+        buf += struct.pack("<I", len(ne_dims))
+        for d in ne_dims:
+            buf += struct.pack("<Q", int(d))
+        buf += struct.pack("<IQ", 0, rel_off)  # 0 = GGML_TYPE_F32
+        rel_off = _align32(rel_off + len(payload))
+
+    pad_hdr = _align32(len(buf)) - len(buf)
+    buf += b"\x00" * pad_hdr
+    for _, _, payload in gguf_tensors:
+        buf += payload
+        pad_t = _align32(len(payload)) - len(payload)
+        if pad_t:
+            buf += b"\x00" * pad_t
+
+    out_gguf.parent.mkdir(parents=True, exist_ok=True)
+    out_gguf.write_bytes(buf)
+
+    # Stock 2.7.0 compatible sidecar JSON (map lowrank_geodesic -> geodesic_cosine_clamp)
+    if "expert_inject_mode" in cast and isinstance(cast["expert_inject_mode"], list):
+        cast["expert_inject_mode"] = [
+            "geodesic_cosine_clamp" if m == "lowrank_geodesic" else m
+            for m in cast["expert_inject_mode"]
+        ]
+    for k in ("low_rank_rank", "expert_lowrank_alpha"):
+        cast.pop(k, None)
+    for k in ("k_protos", "use_stream_mean_cos"):
+        tg.pop(k, None)
+    for k in ("profiles", "default_profile", "auto_select"):
+        pol.pop(k, None)
+    pol["per_stream"] = 1 if hc > 1 else 0
+    out_json.write_text(json.dumps(pol, indent=2) + "\n", encoding="utf-8")
+
+    print(f"OK: wrote Stock Radiance 2.7.0 shim {out_gguf} ({len(buf):,} bytes, {len(gguf_tensors)} tensors) + {out_json}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="ocast_cli.py", description="Inspect, verify, and configure .ocast v1 bundles.")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -503,6 +631,11 @@ def main(argv: list[str] | None = None) -> int:
     p_prof.add_argument("profile", help="Target profile name (e.g. quality, fast, agentic-safe)")
     p_prof.add_argument("-o", "--output", required=True, help="Output .ocast file path")
     p_prof.set_defaults(func=cmd_set_default_profile)
+
+    p_shim = sub.add_parser("emit-shim", help="Generate Stock Radiance 2.7.0 GGUF+JSON shim for out-of-tree OPENCAST_BUNDLE execution")
+    p_shim.add_argument("file", help="Input .ocast file")
+    p_shim.add_argument("-o", "--output", required=True, help="Output .gguf shim path (also writes matching .json)")
+    p_shim.set_defaults(func=cmd_emit_shim)
 
     args = ap.parse_args(argv)
     return int(args.func(args))

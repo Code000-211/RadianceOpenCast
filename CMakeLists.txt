@@ -99,6 +99,9 @@ else()
     if(TARGET hip::host)
       target_link_libraries(opencast PRIVATE hip::host)
     endif()
+    # Stock Radiance 2.7.0 core/device/aql_code.cpp requires uncompressed HIP fat binaries.
+    target_compile_options(opencast PRIVATE $<$<COMPILE_LANGUAGE:HIP>:--no-offload-compress>)
+    target_link_options(opencast PRIVATE $<$<LINK_LANGUAGE:HIP>:--no-offload-compress>)
   else()
     add_library(opencast MODULE ${OPENCAST_COMMON_SOURCES})
     set_target_properties(opencast PROPERTIES

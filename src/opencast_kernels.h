@@ -22,6 +22,7 @@ extern "C" {
 int ocast_hc_cast_route_host(const RadArgs* a, RadStream stream);
 int ocast_hc_cast_add_host(const RadArgs* a, RadStream stream);
 int ocast_hc_token_gate_eval_host(const RadArgs* a, RadStream stream);
+int ocast_hc_token_gate_add_host(const RadArgs* a, RadStream stream);
 int ocast_hc_cast_tgate_add_host(const RadArgs* a, RadStream stream);
 int ocast_think_exit_bias_host(float* logits, int64_t width,
                                const int32_t* rows, const int32_t* cols,
@@ -48,6 +49,7 @@ int ocast_host_mp_tgate_eval_f32(const float* h, const float* mu, const float* c
 int ocast_hc_cast_route_hip(const RadArgs* a, RadStream stream);
 int ocast_hc_cast_add_hip(const RadArgs* a, RadStream stream);
 int ocast_hc_token_gate_eval_hip(const RadArgs* a, RadStream stream);
+int ocast_hc_token_gate_add_hip(const RadArgs* a, RadStream stream);
 int ocast_hc_cast_tgate_add_hip(const RadArgs* a, RadStream stream);
 int ocast_think_exit_bias_hip(float* logits, int64_t width,
                               const int32_t* rows, const int32_t* cols,

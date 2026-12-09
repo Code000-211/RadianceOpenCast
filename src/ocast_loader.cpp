@@ -207,13 +207,53 @@ bool parse_policy_json(const std::string& text, BundlePolicy* out, std::string* 
         out->layer_last  = (int32_t)lr->arr[1].num;
     }
     if (const JVal* cj = root.get("cast"); cj && cj->type == JVal::Obj) {
+        if (const JVal* v = cj->get("router_layer"); v && v->type == JVal::Num)
+            out->router_layer = (int32_t)v->num;
+        if (const JVal* v = cj->get("n_routes"); v && v->type == JVal::Num)
+            out->n_routes = (int32_t)v->num;
+        if (const JVal* v = cj->get("n_experts"); v && v->type == JVal::Num)
+            out->n_experts = (int32_t)v->num;
+        if (const JVal* v = cj->get("ood_rank"); v && v->type == JVal::Num)
+            out->ood_rank = (int32_t)v->num;
+        if (const JVal* v = cj->get("ood_max_dist"); v && v->type == JVal::Num)
+            out->ood_max_dist = (float)v->num;
+        if (const JVal* v = cj->get("min_margin"); v && v->type == JVal::Num)
+            out->min_margin = (float)v->num;
         if (const JVal* r = cj->get("low_rank_rank"); r && r->type == JVal::Num)
             out->low_rank_rank = (int32_t)r->num;
+        if (const JVal* rb = cj->get("router_bias"); rb && rb->type == JVal::Arr) {
+            for (const JVal& x : rb->arr)
+                if (x.type == JVal::Num) out->router_bias.push_back((float)x.num);
+        }
+        if (const JVal* rm = cj->get("route_map"); rm && rm->type == JVal::Arr) {
+            for (const JVal& row : rm->arr) {
+                if (row.type == JVal::Arr && row.arr.size() == 3) {
+                    for (size_t j = 0; j < 3; ++j)
+                        out->route_map.push_back(row.arr[j].type == JVal::Num ? (int32_t)row.arr[j].num : -1);
+                }
+            }
+        }
         const JVal* ea = cj->get("expert_alpha");
         if (!ea) ea = cj->get("expert_lowrank_alpha");
         if (ea && ea->type == JVal::Arr) {
             for (const JVal& x : ea->arr) {
                 if (x.type == JVal::Num) out->expert_alpha.push_back((float)x.num);
+            }
+        }
+        if (const JVal* em = cj->get("expert_inject_mode"); em && em->type == JVal::Arr) {
+            for (const JVal& x : em->arr)
+                if (x.type == JVal::Str) out->expert_inject_mode.push_back(x.str);
+        }
+        if (const JVal* tc = cj->get("expert_target_cos"); tc && tc->type == JVal::Arr) {
+            for (const JVal& x : tc->arr) {
+                std::vector<float> row;
+                if (x.type == JVal::Num) {
+                    row.push_back((float)x.num);
+                } else if (x.type == JVal::Arr) {
+                    for (const JVal& y : x.arr)
+                        if (y.type == JVal::Num) row.push_back((float)y.num);
+                }
+                out->expert_target_cos.push_back(std::move(row));
             }
         }
     }
@@ -222,6 +262,29 @@ bool parse_policy_json(const std::string& text, BundlePolicy* out, std::string* 
             out->k_protos = (int32_t)kp->num;
         if (const JVal* smc = tg->get("use_stream_mean_cos"); smc && smc->type == JVal::Bool)
             out->use_stream_mean_cos = smc->b;
+        if (const JVal* sc = tg->get("scale"); sc && sc->type == JVal::Num)
+            out->tgate_scale = (float)sc->num;
+        if (const JVal* gs = tg->get("gates"); gs && gs->type == JVal::Arr) {
+            for (const JVal& gx : gs->arr) {
+                if (gx.type != JVal::Obj) continue;
+                TokenGatePolicy gp;
+                if (const JVal* v = gx.get("name"); v && v->type == JVal::Str) gp.name = v->str;
+                if (const JVal* v = gx.get("gate_layer"); v && v->type == JVal::Num) gp.gate_layer = (int32_t)v->num;
+                if (const JVal* lr = gx.get("layer_range"); lr && lr->type == JVal::Arr && lr->arr.size() == 2) {
+                    if (lr->arr[0].type == JVal::Num) gp.layer_first = (int32_t)lr->arr[0].num;
+                    if (lr->arr[1].type == JVal::Num) gp.layer_last  = (int32_t)lr->arr[1].num;
+                }
+                if (const JVal* v = gx.get("tau_lo"); v && v->type == JVal::Num) gp.tau_lo = (float)v->num;
+                if (const JVal* v = gx.get("tau_hi"); v && v->type == JVal::Num) gp.tau_hi = (float)v->num;
+                if (const JVal* v = gx.get("scale"); v && v->type == JVal::Num) gp.scale = (float)v->num;
+                if (const JVal* v = gx.get("sign"); v && v->type == JVal::Num) gp.sign = (float)v->num;
+                if (const JVal* v = gx.get("phase_mask"); v && v->type == JVal::Num) gp.phase_mask = (int32_t)v->num;
+                if (const JVal* v = gx.get("inject_mode"); v && v->type == JVal::Str) gp.inject_mode = v->str;
+                if (const JVal* v = gx.get("target_cos"); v && v->type == JVal::Num) gp.target_cos = (float)v->num;
+                if (const JVal* v = gx.get("target_proj"); v && v->type == JVal::Num) gp.target_proj = (float)v->num;
+                out->token_gates.push_back(std::move(gp));
+            }
+        }
     }
     if (const JVal* dp = root.get("default_profile"); dp && dp->type == JVal::Str)
         out->default_profile = dp->str;
@@ -252,6 +315,8 @@ bool parse_policy_json(const std::string& text, BundlePolicy* out, std::string* 
                 pp.skip_think_steering = true;
             }
             if (const JVal* v = kv.second.get("alpha_scale"); v && v->type == JVal::Num)
+                pp.alpha_scale = (float)v->num;
+            else if (const JVal* v = kv.second.get("scale"); v && v->type == JVal::Num)
                 pp.alpha_scale = (float)v->num;
             if (const JVal* te = kv.second.get("think_exit"); te && te->type == JVal::Obj) {
                 pp.has_think_exit = true;

@@ -31,19 +31,30 @@ ctest --test-dir build --output-on-failure
 
 This produces `build/opencast.so` (and the standalone test binary `build/ocast_plugin_test`).
 
-## Drop-In Usage with Radiance
+## Drop-In Usage with Unmodified Stock Radiance 2.7.0+
 
 1. Copy `build/opencast.so` into your Radiance `kernels/` directory (e.g., `$RADIANCE_HOME/kernels/opencast.so`).
-2. Add `opencast` first in your server YAML `kernels:` list so it takes priority over built-in CAST kernels:
+2. Generate the lightweight Stock Radiance 2.7.0 GGUF+JSON shim from your `.ocast` bundle (this tells stock Radiance 2.7.0 to schedule the CAST/token-gate ops in the graph while `opencast.so` uploads and runs the full CAST v4 tensors on GPU):
+
+```bash
+python3 python/ocast_cli.py emit-shim control-vector.ocast -o control-vector.shim.gguf
+```
+
+3. Add `opencast` first in your server YAML `kernels:` list and enable `control-vector` pointing to the shim:
 
 ```yaml
 server:
   host: 127.0.0.1
   port: 8080
   kernels: opencast,libr4d,spechub,libavx,libgeneric
+models:
+  target:
+    model: /path/to/model.rad
+    control-vector: on
+    control-vector-file: /path/to/control-vector.shim.gguf
 ```
 
-3. Load an out-of-tree `.ocast` bundle and optional profile via environment variables:
+4. Point `OPENCAST_BUNDLE` to your `.ocast` file and launch Radiance:
 
 ```bash
 export OPENCAST_BUNDLE=/path/to/control-vector.ocast

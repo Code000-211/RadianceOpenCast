@@ -280,8 +280,8 @@ void test_dlopen_plugin_abi49() {
     auto r4d_bias  = dlsym(dl, "r4d_cast_think_exit_bias");
     CHECK(abi_fn != nullptr && abi_fn() == RAD_ABI_VERSION);
     CHECK(info_fn != nullptr && std::strcmp(info_fn()->name, "opencast") == 0);
-    CHECK(scnt_fn != nullptr && scnt_fn() == 4);
-    CHECK(kcnt_fn != nullptr && kcnt_fn() >= 4);
+    CHECK(scnt_fn != nullptr && scnt_fn() == 5);
+    CHECK(kcnt_fn != nullptr && kcnt_fn() >= 5);
     CHECK(kat_fn != nullptr && kat_fn(0) != nullptr && kat_fn(0)->priority == 200);
     CHECK(bias_fn != nullptr && r4d_bias != nullptr);
     dlclose(dl);

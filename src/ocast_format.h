@@ -72,6 +72,21 @@ struct ProfilePolicy {
     int32_t     te_max_think_tokens = 0;
 };
 
+struct TokenGatePolicy {
+    std::string name;
+    int32_t     gate_layer   = 0;
+    int32_t     layer_first  = 0;
+    int32_t     layer_last   = -1;
+    float       tau_lo       = 0.5f;
+    float       tau_hi       = 0.8f;
+    float       scale        = 1.0f;
+    float       sign         = 1.0f;
+    int32_t     phase_mask   = 7;
+    std::string inject_mode  = "geodesic_cosine_clamp";
+    float       target_cos   = 0.15f;
+    float       target_proj  = 0.0f;
+};
+
 struct BundlePolicy {
     std::string                      mode = "cast";
     std::string                      arch_hint;
@@ -79,10 +94,22 @@ struct BundlePolicy {
     float                            scale = 1.0f;
     int32_t                          layer_first = 0;
     int32_t                          layer_last  = -1;
+    int32_t                          router_layer = -1;
+    int32_t                          n_routes     = 0;
+    int32_t                          n_experts    = 0;
+    int32_t                          ood_rank     = 0;
+    float                            ood_max_dist = 0.0f;
+    float                            min_margin   = 0.0f;
     int32_t                          low_rank_rank = 0;
     int32_t                          k_protos = 1;
     bool                             use_stream_mean_cos = false;
+    float                            tgate_scale = 1.0f;
+    std::vector<float>               router_bias;
+    std::vector<int32_t>             route_map;           /* flat [n_routes * 3] */
     std::vector<float>               expert_alpha;
+    std::vector<std::string>         expert_inject_mode;  /* [n_experts] */
+    std::vector<std::vector<float>>  expert_target_cos;   /* [n_experts][n_layers] or [n_experts][1] */
+    std::vector<TokenGatePolicy>     token_gates;
     std::string                      default_profile         = "quality";
     std::string                      auto_tools_profile      = "agentic-safe";
     std::string                      auto_low_effort_profile = "fast";

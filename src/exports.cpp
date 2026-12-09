@@ -14,7 +14,7 @@ namespace {
 const RadPluginInfo kInfo = {
     RAD_PLUGIN_KERNEL,
     "opencast",
-    "4.0.0",
+    "4.1.0",
     "CAST v4 out-of-tree plugin: Low-Rank Geodesic Steering, Multi-Prototype Token Gates, .ocast v1",
     OPENCAST_BUILD_TARGET,
 };
@@ -29,8 +29,17 @@ RAD_PLUGIN_ABI_LAYOUT_EXPORT
 
 extern "C" __attribute__((visibility("default")))
 const RadPluginInfo* rad_plugin_info(void) {
-    (void)ocast::runtime_bundle();
     return &kInfo;
+}
+
+extern "C" __attribute__((visibility("default")))
+int rad_plugin_open(void) {
+    return ocast::plugin_open();
+}
+
+extern "C" __attribute__((visibility("default")))
+void rad_plugin_close(void) {
+    ocast::plugin_close();
 }
 
 /* Mixed device + host-reference plugin: 0 at plugin level, classified per row below. */
@@ -81,7 +90,8 @@ const RadKernelInfo* rad_kernel_at(int i) {
         opencast_make_row(0, ocast_hc_cast_route_hip,      RAD_DOMAIN_DEVICE, 200, "opencast_hc_cast_route_hip"),
         opencast_make_row(1, ocast_hc_cast_add_hip,        RAD_DOMAIN_DEVICE, 200, "opencast_hc_cast_add_hip"),
         opencast_make_row(2, ocast_hc_token_gate_eval_hip, RAD_DOMAIN_DEVICE, 200, "opencast_hc_token_gate_eval_hip"),
-        opencast_make_row(3, ocast_hc_cast_tgate_add_hip,  RAD_DOMAIN_DEVICE, 200, "opencast_hc_cast_tgate_add_hip"),
+        opencast_make_row(3, ocast_hc_token_gate_add_hip,  RAD_DOMAIN_DEVICE, 200, "opencast_hc_token_gate_add_hip"),
+        opencast_make_row(4, ocast_hc_cast_tgate_add_hip,  RAD_DOMAIN_DEVICE, 200, "opencast_hc_cast_tgate_add_hip"),
     };
     if (i >= 0 && i < OPENCAST_N_OPS) return &dev[i];
     i -= OPENCAST_N_OPS;
@@ -90,13 +100,13 @@ const RadKernelInfo* rad_kernel_at(int i) {
         opencast_make_row(0, ocast_hc_cast_route_host,      RAD_DOMAIN_HOST, 200, "opencast_hc_cast_route_host"),
         opencast_make_row(1, ocast_hc_cast_add_host,        RAD_DOMAIN_HOST, 200, "opencast_hc_cast_add_host"),
         opencast_make_row(2, ocast_hc_token_gate_eval_host, RAD_DOMAIN_HOST, 200, "opencast_hc_token_gate_eval_host"),
-        opencast_make_row(3, ocast_hc_cast_tgate_add_host,  RAD_DOMAIN_HOST, 200, "opencast_hc_cast_tgate_add_host"),
+        opencast_make_row(3, ocast_hc_token_gate_add_host,  RAD_DOMAIN_HOST, 200, "opencast_hc_token_gate_add_host"),
+        opencast_make_row(4, ocast_hc_cast_tgate_add_host,  RAD_DOMAIN_HOST, 200, "opencast_hc_cast_tgate_add_host"),
     };
     return (i >= 0 && i < OPENCAST_N_OPS) ? &host[i] : nullptr;
 }
 
-/* Re-export `r4d_cast_think_exit_bias` so Radiance core's `dlsym` lookup can also resolve it
- * directly from `opencast.so`. */
+/* Re-export `r4d_cast_think_exit_bias` for engines that resolve it via `dlsym`. */
 extern "C" __attribute__((visibility("default")))
 int r4d_cast_think_exit_bias(float* logits, int64_t width,
                              const int32_t* rows, const int32_t* cols,
