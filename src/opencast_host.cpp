@@ -224,12 +224,23 @@ static void steer_stream_f64(double* hv, const float* vs, int64_t n, double scal
     *modified = true;
 }
 
-/* Mode 4: Low-Rank Geodesic Steering (r <= 8). */
+/* Mode 4: Low-Rank Geodesic Steering (r <= 8) with optional v2 Angle-Norm `rho` & `stream_scale`. */
 static void steer_lowrank_f64(double* hv, int64_t n,
                               const float* us, const float* vs, const float* bs,
-                              int64_t lr_rank, double alpha_eff, bool* modified) {
+                              int64_t lr_rank, double alpha_eff, bool* modified,
+                              double rho = 1.0, double stream_scale = 1.0) {
     if (!us || !vs || !bs || lr_rank < 1 || lr_rank > kMaxLowRank) return;
-    if (!std::isfinite(alpha_eff) || alpha_eff == 0.0) return;
+    if (!std::isfinite(rho) || rho <= 0.0) rho = 1.0;
+    if (!std::isfinite(stream_scale)) stream_scale = 1.0;
+    const double eff_a = alpha_eff * stream_scale;
+    if (!std::isfinite(eff_a)) return;
+    if (eff_a == 0.0) {
+        if (rho != 1.0) {
+            for (int64_t i = 0; i < n; ++i) hv[i] *= rho;
+            *modified = true;
+        }
+        return;
+    }
     double ss_h = 0.0;
     for (int64_t i = 0; i < n; ++i) ss_h += hv[i] * hv[i];
     if (!std::isfinite(ss_h) || ss_h <= 1e-12) return;
@@ -256,11 +267,17 @@ static void steer_lowrank_f64(double* hv, int64_t n,
         dh[(size_t)i] = dv;
         ss_d += dv * dv;
     }
-    if (!std::isfinite(ss_d) || ss_d <= 1e-12) return;
+    if (!std::isfinite(ss_d) || ss_d <= 1e-12) {
+        if (rho != 1.0) {
+            for (int64_t i = 0; i < n; ++i) hv[i] *= rho;
+            *modified = true;
+        }
+        return;
+    }
     const double L_d = std::sqrt(ss_d);
     if (!std::isfinite(L_d) || L_d <= 1e-6) return;
 
-    const double step = alpha_eff * L_h / std::max(1.0, L_d);
+    const double step = eff_a * L_h / std::max(1.0, L_d);
     if (!std::isfinite(step) || step == 0.0) return;
 
     double ss_tmp = 0.0;
@@ -272,7 +289,7 @@ static void steer_lowrank_f64(double* hv, int64_t n,
     const double L_tmp = std::sqrt(ss_tmp);
     if (!std::isfinite(L_tmp) || L_tmp <= 1e-6) return;
 
-    const double g_scale = L_h / L_tmp;
+    const double g_scale = rho * (L_h / L_tmp);
     if (!std::isfinite(g_scale)) return;
     for (int64_t i = 0; i < n; ++i) hv[i] = (hv[i] + step * dh[(size_t)i]) * g_scale;
     *modified = true;
@@ -832,24 +849,34 @@ extern "C" int ocast_host_think_exit_bias(float* logits, int64_t width,
     return ocast_think_exit_bias_host(logits, width, rows, cols, boosts, count, nullptr);
 }
 
-extern "C" int ocast_host_lowrank_steer_f32(float* h, const float* lr_u, const float* lr_v,
-                                            const float* lr_b, int64_t n, int64_t hc,
-                                            int64_t lr_rank, float alpha_eff) {
+extern "C" int ocast_host_lowrank_steer_v2_f32(float* h, const float* lr_u, const float* lr_v,
+                                               const float* lr_b, const float* rho_per_stream,
+                                               const float* stream_scale, int64_t n, int64_t hc,
+                                               int64_t lr_rank, float alpha_eff) {
     if (!h || !lr_u || !lr_v || !lr_b || n <= 0 || hc < 1 ||
         lr_rank < 1 || lr_rank > kMaxLowRank)
         return RAD_E_INVAL;
     std::vector<double> hv((size_t)n);
     for (int64_t s = 0; s < hc; ++s) {
+        const double rho_s = rho_per_stream ? (double)rho_per_stream[s] : 1.0;
+        const double ss_s  = stream_scale   ? (double)stream_scale[s]   : 1.0;
+        if (ss_s == 0.0 && rho_s == 1.0) continue;
         for (int64_t i = 0; i < n; ++i) hv[(size_t)i] = (double)h[s * n + i];
         bool modified = false;
         const int64_t base_r = s * lr_rank;
         steer_lowrank_f64(hv.data(), n, lr_u + base_r * n, lr_v + base_r * n,
-                          lr_b + base_r, lr_rank, (double)alpha_eff, &modified);
+                          lr_b + base_r, lr_rank, (double)alpha_eff, &modified, rho_s, ss_s);
         if (modified) {
             for (int64_t i = 0; i < n; ++i) h[s * n + i] = (float)hv[(size_t)i];
         }
     }
     return RAD_OK;
+}
+
+extern "C" int ocast_host_lowrank_steer_f32(float* h, const float* lr_u, const float* lr_v,
+                                            const float* lr_b, int64_t n, int64_t hc,
+                                            int64_t lr_rank, float alpha_eff) {
+    return ocast_host_lowrank_steer_v2_f32(h, lr_u, lr_v, lr_b, nullptr, nullptr, n, hc, lr_rank, alpha_eff);
 }
 
 extern "C" int ocast_host_mp_tgate_eval_f32(const float* h, const float* mu, const float* c_mp,

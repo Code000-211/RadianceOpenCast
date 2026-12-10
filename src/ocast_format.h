@@ -34,9 +34,11 @@
 namespace ocast {
 
 inline constexpr uint32_t kFormatVersion    = 1;
+inline constexpr uint32_t kFormatVersionV2  = 2;
 inline constexpr uint32_t kFlagLowRank      = 1u << 0;
 inline constexpr uint32_t kFlagMpGates      = 1u << 1;
 inline constexpr uint32_t kFlagMultiProfile = 1u << 2;
+inline constexpr uint32_t kFlagV2Ext        = 1u << 3;
 
 enum class Dtype : uint8_t {
     F32  = 0,
@@ -71,6 +73,45 @@ struct ProfilePolicy {
     int32_t     te_min_think_tokens = 2048;
     int32_t     te_max_think_tokens = 0;
 };
+
+struct ThinkExitRoutePolicy {
+    int32_t max_think_tokens      = 0;
+    int32_t min_think_tokens      = 2048;
+    int32_t reserve_output_tokens = 1024;
+    float   pid_threshold         = 0.50f;
+    float   pid_full              = 0.98f;
+};
+
+struct TempAlphaScalingPolicy {
+    bool  enabled   = false;
+    float slope     = 0.42f;
+    float min_scale = 0.45f;
+
+    float compute(float req_temperature) const {
+        if (!enabled || req_temperature <= 0.0f) return 1.0f;
+        const float raw = 1.0f - slope * req_temperature;
+        return raw < min_scale ? min_scale : (raw > 1.0f ? 1.0f : raw);
+    }
+};
+
+struct EntropyBackoffPolicy {
+    bool  enabled   = false;
+    float h_lo      = 1.2f;
+    float h_hi      = 3.0f;
+    float min_scale = 0.35f;
+    float ema_decay = 0.7f;
+
+    float compute(float ema_h) const {
+        if (!enabled || ema_h <= h_lo) return 1.0f;
+        const float span = (h_hi - h_lo) > 1e-4f ? (h_hi - h_lo) : 1e-4f;
+        const float raw = 1.0f - (ema_h - h_lo) / span;
+        return raw < min_scale ? min_scale : (raw > 1.0f ? 1.0f : raw);
+    }
+};
+
+inline float ocast_compute_entropy_backoff(float ema_h, const EntropyBackoffPolicy& p) {
+    return p.compute(ema_h);
+}
 
 struct TokenGatePolicy {
     std::string name;
@@ -111,6 +152,7 @@ struct BundlePolicy {
     int32_t                          tgate_layer_last  = -1;
     std::vector<float>               router_bias;
     std::vector<int32_t>             route_map;           /* flat [n_routes * 3] */
+    std::vector<std::string>         route_names;
     std::vector<float>               expert_alpha;
     std::vector<std::string>         expert_inject_mode;  /* [n_experts] */
     std::vector<std::vector<float>>  expert_target_cos;   /* [n_experts][n_layers] or [n_experts][1] */
@@ -118,11 +160,19 @@ struct BundlePolicy {
     std::string                      default_profile         = "quality";
     std::string                      auto_tools_profile      = "agentic-safe";
     std::string                      auto_low_effort_profile = "fast";
-    std::map<std::string, ProfilePolicy> profiles;
+    std::map<std::string, ProfilePolicy>        profiles;
+    std::map<std::string, ThinkExitRoutePolicy> think_exit_by_route;
+    TempAlphaScalingPolicy                      temp_alpha_scaling;
+    EntropyBackoffPolicy                        entropy_backoff;
 
     const ProfilePolicy* resolve_profile(const std::string& explicit_name,
                                          bool has_tools,
                                          const std::string& reasoning_effort) const;
+
+    const ThinkExitRoutePolicy* resolve_think_exit_route(const std::string& route_name) const {
+        const auto it = think_exit_by_route.find(route_name);
+        return (it == think_exit_by_route.end()) ? nullptr : &it->second;
+    }
 
     /* Multi-Band layer scheduling helpers (exact parity with Radiance HcProject::declare). */
     void resolve_gate_bounds(int32_t gate_idx, int32_t* out_first, int32_t* out_last) const;

@@ -27,6 +27,8 @@ from typing import Any
 
 OCAST_MAGIC = b"OCAST\x00\x00\x00"
 OCAST_VERSION = 1
+OCAST_VERSION_V2 = 2
+OCAST_SUPPORTED_VERSIONS = (1, 2)
 OCAST_ALIGN = 256
 OCAST_HEADER_FMT = "<8sIIQQQIIQQ"
 OCAST_HEADER_SIZE = struct.calcsize(OCAST_HEADER_FMT)  # 64
@@ -144,8 +146,8 @@ def parse_ocast_file(path: str | Path, *, check_finite: bool = True) -> ParsedOc
 
     if magic != OCAST_MAGIC:
         errors.append(f"invalid magic {magic!r} (expected {OCAST_MAGIC!r})")
-    if version != OCAST_VERSION:
-        errors.append(f"unsupported version {version} (expected {OCAST_VERSION})")
+    if version not in OCAST_SUPPORTED_VERSIONS:
+        errors.append(f"unsupported version {version} (expected one of {OCAST_SUPPORTED_VERSIONS})")
     if reserved != 0:
         errors.append(f"non-zero reserved header field ({reserved})")
     if policy_offset != OCAST_HEADER_SIZE:

@@ -256,6 +256,71 @@ bool parse_policy_json(const std::string& text, BundlePolicy* out, std::string* 
                 out->expert_target_cos.push_back(std::move(row));
             }
         }
+        if (const JVal* rn = cj->get("route_names"); rn && rn->type == JVal::Arr) {
+            for (const JVal& x : rn->arr)
+                if (x.type == JVal::Str) out->route_names.push_back(x.str);
+        }
+        if (const JVal* tebr = cj->get("think_exit_by_route"); tebr && tebr->type == JVal::Obj) {
+            for (const auto& kv : tebr->obj) {
+                if (kv.second.type != JVal::Obj) continue;
+                ThinkExitRoutePolicy tp;
+                if (const JVal* v = kv.second.get("max_think_tokens"); v && v->type == JVal::Num)
+                    tp.max_think_tokens = (int32_t)v->num;
+                if (const JVal* v = kv.second.get("min_think_tokens"); v && v->type == JVal::Num)
+                    tp.min_think_tokens = (int32_t)v->num;
+                if (const JVal* v = kv.second.get("reserve_output_tokens"); v && v->type == JVal::Num)
+                    tp.reserve_output_tokens = (int32_t)v->num;
+                if (const JVal* v = kv.second.get("pid_threshold"); v && v->type == JVal::Num)
+                    tp.pid_threshold = (float)v->num;
+                if (const JVal* v = kv.second.get("pid_full"); v && v->type == JVal::Num)
+                    tp.pid_full = (float)v->num;
+                out->think_exit_by_route[kv.first] = tp;
+            }
+        }
+        auto parse_tas = [&](const JVal* tas) {
+            if (!tas || tas->type != JVal::Obj) return;
+            if (const JVal* v = tas->get("enabled"); v && v->type == JVal::Bool)
+                out->temp_alpha_scaling.enabled = v->b;
+            if (const JVal* v = tas->get("slope"); v && v->type == JVal::Num)
+                out->temp_alpha_scaling.slope = (float)v->num;
+            if (const JVal* v = tas->get("min_scale"); v && v->type == JVal::Num)
+                out->temp_alpha_scaling.min_scale = (float)v->num;
+        };
+        auto parse_eb = [&](const JVal* eb) {
+            if (!eb || eb->type != JVal::Obj) return;
+            if (const JVal* v = eb->get("enabled"); v && v->type == JVal::Bool)
+                out->entropy_backoff.enabled = v->b;
+            if (const JVal* v = eb->get("h_lo"); v && v->type == JVal::Num)
+                out->entropy_backoff.h_lo = (float)v->num;
+            if (const JVal* v = eb->get("h_hi"); v && v->type == JVal::Num)
+                out->entropy_backoff.h_hi = (float)v->num;
+            if (const JVal* v = eb->get("min_scale"); v && v->type == JVal::Num)
+                out->entropy_backoff.min_scale = (float)v->num;
+            if (const JVal* v = eb->get("ema_decay"); v && v->type == JVal::Num)
+                out->entropy_backoff.ema_decay = (float)v->num;
+        };
+        parse_tas(cj->get("temp_alpha_scaling"));
+        parse_eb(cj->get("entropy_backoff"));
+    }
+    if (const JVal* tas_top = root.get("temp_alpha_scaling"); tas_top && tas_top->type == JVal::Obj) {
+        if (const JVal* v = tas_top->get("enabled"); v && v->type == JVal::Bool)
+            out->temp_alpha_scaling.enabled = v->b;
+        if (const JVal* v = tas_top->get("slope"); v && v->type == JVal::Num)
+            out->temp_alpha_scaling.slope = (float)v->num;
+        if (const JVal* v = tas_top->get("min_scale"); v && v->type == JVal::Num)
+            out->temp_alpha_scaling.min_scale = (float)v->num;
+    }
+    if (const JVal* eb_top = root.get("entropy_backoff"); eb_top && eb_top->type == JVal::Obj) {
+        if (const JVal* v = eb_top->get("enabled"); v && v->type == JVal::Bool)
+            out->entropy_backoff.enabled = v->b;
+        if (const JVal* v = eb_top->get("h_lo"); v && v->type == JVal::Num)
+            out->entropy_backoff.h_lo = (float)v->num;
+        if (const JVal* v = eb_top->get("h_hi"); v && v->type == JVal::Num)
+            out->entropy_backoff.h_hi = (float)v->num;
+        if (const JVal* v = eb_top->get("min_scale"); v && v->type == JVal::Num)
+            out->entropy_backoff.min_scale = (float)v->num;
+        if (const JVal* v = eb_top->get("ema_decay"); v && v->type == JVal::Num)
+            out->entropy_backoff.ema_decay = (float)v->num;
     }
     if (const JVal* tg = root.get("token_gates"); tg && tg->type == JVal::Obj) {
         if (const JVal* kp = tg->get("k_protos"); kp && kp->type == JVal::Num)
@@ -543,7 +608,7 @@ int parse_bytes(std::vector<uint8_t> bytes, const std::string& label,
     const uint64_t payload_offset      = rd_u64(hdr + 48);
     const uint64_t total_payload_bytes = rd_u64(hdr + 56);
 
-    if (version != kFormatVersion)
+    if (version != kFormatVersion && version != kFormatVersionV2)
         return fail("ocast " + label + ": unsupported version " + std::to_string(version));
     if (reserved != 0)
         return fail("ocast " + label + ": non-zero reserved header field");

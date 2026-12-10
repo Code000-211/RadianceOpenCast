@@ -57,7 +57,9 @@ RadParam ps(const char* k, const char* v) { RadParam p{}; p.key = k; p.kind = RA
 
 std::vector<uint8_t> build_ocast(
     const std::string& policy_json,
-    const std::vector<std::pair<std::string, std::pair<std::vector<uint32_t>, std::vector<float>>>>& tensors) {
+    const std::vector<std::pair<std::string, std::pair<std::vector<uint32_t>, std::vector<float>>>>& tensors,
+    uint32_t version = 1,
+    uint32_t flags = 0x7u) {
     auto align256 = [](uint64_t v) { return (v + 255ull) & ~255ull; };
     auto wr_u16 = [](uint8_t* p, uint16_t v) { p[0] = (uint8_t)(v & 0xFFu); p[1] = (uint8_t)(v >> 8); };
     auto wr_u32 = [](uint8_t* p, uint32_t v) { for (int i = 0; i < 4; ++i) p[i] = (uint8_t)((v >> (i * 8)) & 0xFFu); };
@@ -80,8 +82,8 @@ std::vector<uint8_t> build_ocast(
 
     static constexpr uint8_t kMagic[8] = { 'O', 'C', 'A', 'S', 'T', 0, 0, 0 };
     std::memcpy(buf.data(), kMagic, 8);
-    wr_u32(buf.data() + 8,  ocast::kFormatVersion);
-    wr_u32(buf.data() + 12, ocast::kFlagLowRank | ocast::kFlagMpGates | ocast::kFlagMultiProfile);
+    wr_u32(buf.data() + 8,  version);
+    wr_u32(buf.data() + 12, flags);
     wr_u64(buf.data() + 16, pol_off);
     wr_u64(buf.data() + 24, pol_sz);
     wr_u64(buf.data() + 32, tt_off);
@@ -518,6 +520,105 @@ void test_multiband_bundle_and_device_schedule(const char* path) {
     }
 }
 
+void test_ocast_v2_extensions() {
+    /* 1. Parse `.ocast v2` with v2 tensors + think_exit_by_route + temp_alpha_scaling + entropy_backoff */
+    const std::string pol =
+        "{\"mode\":\"cast\",\"hc\":4,\"layer_range\":[23,24],\"cast\":{"
+        "\"router_layer\":15,\"n_routes\":2,\"n_experts\":2,\"low_rank_rank\":2,"
+        "\"route_names\":[\"anti_overthink\",\"python_backend\"],"
+        "\"think_exit_by_route\":{\"python_backend\":{\"max_think_tokens\":24576,\"min_think_tokens\":2048,"
+        "\"reserve_output_tokens\":4096,\"pid_threshold\":0.52,\"pid_full\":0.98}},"
+        "\"temp_alpha_scaling\":{\"enabled\":true,\"slope\":0.42,\"min_scale\":0.45},"
+        "\"entropy_backoff\":{\"enabled\":true,\"h_lo\":1.2,\"h_hi\":3.0,\"min_scale\":0.35,\"ema_decay\":0.7}"
+        "}}";
+    std::vector<float> exp_rho(2 * 2 * 4, 1.05f);
+    std::vector<float> exp_ss(2 * 2 * 4, 1.0f);
+    exp_ss[1] = 0.0f;
+    std::vector<float> gate_rho(2 * 4, 0.95f);
+    std::vector<float> gate_ss(2 * 4, 1.0f);
+    gate_ss[2] = 0.0f;
+
+    auto bytes = build_ocast(
+        pol,
+        {
+            {"exp.rho", {{2, 2, 4}, exp_rho}},
+            {"exp.stream_scale", {{2, 2, 4}, exp_ss}},
+            {"gate.rho", {{2, 4}, gate_rho}},
+            {"gate.stream_scale", {{2, 4}, gate_ss}},
+        },
+        ocast::kFormatVersionV2,
+        0xFu);
+    ocast::BundleFile bf;
+    std::string err;
+    CHECK(ocast::parse_bytes(bytes, "v2_test", &bf, &err) == 0);
+    CHECK(bf.version == ocast::kFormatVersionV2);
+    CHECK((bf.flags & ocast::kFlagV2Ext) != 0);
+    CHECK(bf.find("exp.rho") != nullptr && bf.find("exp.stream_scale") != nullptr);
+    CHECK(bf.find("gate.rho") != nullptr && bf.find("gate.stream_scale") != nullptr);
+
+    /* 2. Verify think_exit_by_route parsing */
+    const auto* te_py = bf.policy.resolve_think_exit_route("python_backend");
+    CHECK(te_py != nullptr);
+    if (te_py) {
+        CHECK(te_py->max_think_tokens == 24576);
+        CHECK(te_py->min_think_tokens == 2048);
+        CHECK(te_py->reserve_output_tokens == 4096);
+        CHECK_NEAR(te_py->pid_threshold, 0.52f, 1e-5);
+        CHECK_NEAR(te_py->pid_full, 0.98f, 1e-5);
+    }
+    CHECK(bf.policy.resolve_think_exit_route("unknown_route") == nullptr);
+
+    /* 3. Verify temp_alpha_scaling & entropy_backoff helpers */
+    CHECK(bf.policy.temp_alpha_scaling.enabled);
+    CHECK_NEAR(bf.policy.temp_alpha_scaling.compute(0.0f), 1.0f, 1e-5);
+    CHECK_NEAR(bf.policy.temp_alpha_scaling.compute(1.0f), 0.58f, 1e-5);
+    CHECK_NEAR(bf.policy.temp_alpha_scaling.compute(2.0f), 0.45f, 1e-5);
+
+    CHECK(bf.policy.entropy_backoff.enabled);
+    CHECK_NEAR(ocast::ocast_compute_entropy_backoff(0.8f, bf.policy.entropy_backoff), 1.0f, 1e-5);
+    CHECK_NEAR(ocast::ocast_compute_entropy_backoff(2.1f, bf.policy.entropy_backoff), 0.5f, 1e-5);
+    CHECK_NEAR(ocast::ocast_compute_entropy_backoff(4.0f, bf.policy.entropy_backoff), 0.35f, 1e-5);
+
+    /* 4. Verify v2 Angle-Norm `rho != 1.0` AND `stream_scale` masking 1 of 4 streams */
+    const int64_t n = 16, hc = 4, r = 2;
+    std::vector<float> h((size_t)(hc * n), 0.0f);
+    for (int64_t s = 0; s < hc; ++s)
+        for (int64_t i = 0; i < n; ++i)
+            h[(size_t)(s * n + i)] = 0.5f + 0.1f * (float)((i + s) % 5);
+    const std::vector<float> h_orig = h;
+
+    std::vector<float> lr_u((size_t)(hc * r * n), 0.0f);
+    std::vector<float> lr_v((size_t)(hc * r * n), 0.0f);
+    std::vector<float> lr_b((size_t)(hc * r), 1.5f);
+    for (int64_t s = 0; s < hc; ++s) {
+        for (int64_t k = 0; k < r; ++k) {
+            lr_u[(size_t)((s * r + k) * n + k)] = 1.0f;
+            lr_v[(size_t)((s * r + k) * n + k)] = 1.0f;
+        }
+    }
+    const float rho_s[4] = { 1.15f, 1.0f, 0.85f, 1.0f };
+    const float ss_s[4]  = { 1.0f,  0.0f, 1.0f,  1.0f };
+    CHECK(ocast_host_lowrank_steer_v2_f32(h.data(), lr_u.data(), lr_v.data(), lr_b.data(),
+                                          rho_s, ss_s, n, hc, r, 0.25f) == RAD_OK);
+
+    for (int64_t s = 0; s < hc; ++s) {
+        double n0 = 0.0, n1 = 0.0, max_diff = 0.0;
+        for (int64_t i = 0; i < n; ++i) {
+            const double a = h_orig[(size_t)(s * n + i)];
+            const double b = h[(size_t)(s * n + i)];
+            n0 += a * a; n1 += b * b;
+            max_diff = std::max(max_diff, std::fabs(a - b));
+        }
+        if (s == 1) {
+            /* Stream 1 has stream_scale=0, rho=1 -> MUST be bit-identical! */
+            CHECK(max_diff == 0.0);
+        } else {
+            CHECK(max_diff > 1e-3);
+            CHECK_NEAR(std::sqrt(n1) / std::sqrt(n0), rho_s[s], 1e-4);
+        }
+    }
+}
+
 }  /* namespace */
 
 int main(int argc, char** argv) {
@@ -527,6 +628,7 @@ int main(int argc, char** argv) {
     test_host_mp_tgate_multigate_layout();
     test_host_tgate_add_gsteer_and_nonnull();
     test_dlopen_plugin_abi49();
+    test_ocast_v2_extensions();
 
     if (argc > 1 && argv[1] && argv[1][0]) {
         test_multiband_bundle_and_device_schedule(argv[1]);

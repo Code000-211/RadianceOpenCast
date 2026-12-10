@@ -40,6 +40,10 @@ int ocast_host_think_exit_bias(float* logits, int64_t width,
 int ocast_host_lowrank_steer_f32(float* h, const float* lr_u, const float* lr_v,
                                  const float* lr_b, int64_t n, int64_t hc,
                                  int64_t lr_rank, float alpha_eff);
+int ocast_host_lowrank_steer_v2_f32(float* h, const float* lr_u, const float* lr_v,
+                                    const float* lr_b, const float* rho_per_stream,
+                                    const float* stream_scale, int64_t n, int64_t hc,
+                                    int64_t lr_rank, float alpha_eff);
 int ocast_host_mp_tgate_eval_f32(const float* h, const float* mu, const float* c_mp,
                                  int64_t n, int64_t hc, int64_t k_protos,
                                  int stream_mean_cos, float* out_score);

@@ -232,16 +232,27 @@ __device__ __forceinline__ void hc_steer_mem(uint16_t* __restrict__ hp, long n,
         hp[i] = f2bf((bf2f(hp[i]) + frac * eff_scale * vs[i]) * g_scale);
 }
 
-/* Low-Rank Geodesic Steering (mode == 4, r <= 8). */
+/* Low-Rank Geodesic Steering (mode == 4, r <= 8) with optional v2 Angle-Norm `rho` & `stream_scale`. */
 template <int kMaxReg>
 __device__ __forceinline__ void hc_steer_lowrank_reg(float hr[kMaxReg], int cnt, long n,
                                                      const float* __restrict__ us,
                                                      const float* __restrict__ vs,
                                                      const float* __restrict__ bs,
                                                      int lr_rank, float alpha_eff,
-                                                     float s_red[3][kMaxWaves], bool* modified) {
+                                                     float s_red[3][kMaxWaves], bool* modified,
+                                                     float rho = 1.0f, float stream_scale = 1.0f) {
     if (!us || !vs || !bs || lr_rank < 1 || lr_rank > kCastLowRankMax) return;
-    if (!isfinite(alpha_eff) || alpha_eff == 0.0f) return;
+    if (!isfinite(rho) || rho <= 0.0f) rho = 1.0f;
+    if (!isfinite(stream_scale)) stream_scale = 1.0f;
+    const float eff_a = alpha_eff * stream_scale;
+    if (!isfinite(eff_a)) return;
+    if (eff_a == 0.0f) {
+        if (rho != 1.0f) {
+            for (int k = 0; k < cnt; ++k) hr[k] *= rho;
+            *modified = true;
+        }
+        return;
+    }
     float ss_h = 0.0f;
     for (int k = 0; k < cnt; ++k) ss_h += hr[k] * hr[k];
     const float tot_h = hc_red1(ss_h, s_red[0]);
@@ -273,11 +284,17 @@ __device__ __forceinline__ void hc_steer_lowrank_reg(float hr[kMaxReg], int cnt,
         ss_d += dv * dv;
     }
     const float tot_d = hc_red1(ss_d, s_red[0]);
-    if (!isfinite(tot_d) || tot_d <= 1e-12f) return;
+    if (!isfinite(tot_d) || tot_d <= 1e-12f) {
+        if (rho != 1.0f) {
+            for (int k = 0; k < cnt; ++k) hr[k] *= rho;
+            *modified = true;
+        }
+        return;
+    }
     const float L_d = sqrtf(tot_d);
     if (!isfinite(L_d) || L_d <= 1e-6f) return;
 
-    const float step = alpha_eff * L_h / fmaxf(1.0f, L_d);
+    const float step = eff_a * L_h / fmaxf(1.0f, L_d);
     if (!isfinite(step) || step == 0.0f) return;
 
     float ss_tmp = 0.0f;
@@ -290,7 +307,7 @@ __device__ __forceinline__ void hc_steer_lowrank_reg(float hr[kMaxReg], int cnt,
     const float L_tmp = sqrtf(tot_tmp);
     if (!isfinite(L_tmp) || L_tmp <= 1e-6f) return;
 
-    const float g_scale = L_h / L_tmp;
+    const float g_scale = rho * (L_h / L_tmp);
     if (!isfinite(g_scale)) return;
     for (int k = 0; k < cnt; ++k) hr[k] = (hr[k] + step * dr[k]) * g_scale;
     *modified = true;
@@ -301,9 +318,19 @@ __device__ __forceinline__ void hc_steer_lowrank_mem(uint16_t* __restrict__ hp, 
                                                      const float* __restrict__ vs,
                                                      const float* __restrict__ bs,
                                                      int lr_rank, float alpha_eff,
-                                                     float s_red[3][kMaxWaves]) {
+                                                     float s_red[3][kMaxWaves],
+                                                     float rho = 1.0f, float stream_scale = 1.0f) {
     if (!us || !vs || !bs || lr_rank < 1 || lr_rank > kCastLowRankMax) return;
-    if (!isfinite(alpha_eff) || alpha_eff == 0.0f) return;
+    if (!isfinite(rho) || rho <= 0.0f) rho = 1.0f;
+    if (!isfinite(stream_scale)) stream_scale = 1.0f;
+    const float eff_a = alpha_eff * stream_scale;
+    if (!isfinite(eff_a)) return;
+    if (eff_a == 0.0f) {
+        if (rho != 1.0f) {
+            for (long i = threadIdx.x; i < n; i += kThreads) hp[i] = f2bf(bf2f(hp[i]) * rho);
+        }
+        return;
+    }
     float ss_h = 0.0f;
     for (long i = threadIdx.x; i < n; i += kThreads) {
         const float hv = bf2f(hp[i]);
@@ -332,11 +359,16 @@ __device__ __forceinline__ void hc_steer_lowrank_mem(uint16_t* __restrict__ hp, 
         ss_d += dv * dv;
     }
     const float tot_d = hc_red1(ss_d, s_red[0]);
-    if (!isfinite(tot_d) || tot_d <= 1e-12f) return;
+    if (!isfinite(tot_d) || tot_d <= 1e-12f) {
+        if (rho != 1.0f) {
+            for (long i = threadIdx.x; i < n; i += kThreads) hp[i] = f2bf(bf2f(hp[i]) * rho);
+        }
+        return;
+    }
     const float L_d = sqrtf(tot_d);
     if (!isfinite(L_d) || L_d <= 1e-6f) return;
 
-    const float step = alpha_eff * L_h / fmaxf(1.0f, L_d);
+    const float step = eff_a * L_h / fmaxf(1.0f, L_d);
     if (!isfinite(step) || step == 0.0f) return;
 
     float ss_tmp = 0.0f;
@@ -351,7 +383,7 @@ __device__ __forceinline__ void hc_steer_lowrank_mem(uint16_t* __restrict__ hp, 
     const float L_tmp = sqrtf(tot_tmp);
     if (!isfinite(L_tmp) || L_tmp <= 1e-6f) return;
 
-    const float g_scale = L_h / L_tmp;
+    const float g_scale = rho * (L_h / L_tmp);
     if (!isfinite(g_scale)) return;
     for (long i = threadIdx.x; i < n; i += kThreads) {
         float dv = 0.0f;
