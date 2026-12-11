@@ -52,6 +52,11 @@ struct BoundOpInstance {
     const float* d_lr_b        = nullptr;
     const float* d_tv          = nullptr;
     const float* d_gsteer      = nullptr;
+    /* .ocast v2 optional per-stream Angle-Norm `rho` & `stream_scale` tables. */
+    const float* d_exp_rho     = nullptr;   /* [n_experts, hc] for this layer */
+    const float* d_exp_sscale  = nullptr;   /* [n_experts, hc] for this layer */
+    const float* d_gate_rho    = nullptr;   /* [n_gates, hc] */
+    const float* d_gate_sscale = nullptr;   /* [n_gates, hc] */
 };
 
 const RuntimeBundle& runtime_bundle();

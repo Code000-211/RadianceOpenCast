@@ -529,7 +529,10 @@ void test_ocast_v2_extensions() {
         "\"think_exit_by_route\":{\"python_backend\":{\"max_think_tokens\":24576,\"min_think_tokens\":2048,"
         "\"reserve_output_tokens\":4096,\"pid_threshold\":0.52,\"pid_full\":0.98}},"
         "\"temp_alpha_scaling\":{\"enabled\":true,\"slope\":0.42,\"min_scale\":0.45},"
-        "\"entropy_backoff\":{\"enabled\":true,\"h_lo\":1.2,\"h_hi\":3.0,\"min_scale\":0.35,\"ema_decay\":0.7}"
+        "\"entropy_backoff\":{\"enabled\":true,\"h_lo\":1.2,\"h_hi\":3.0,\"min_scale\":0.35,\"ema_decay\":0.7},"
+        "\"multi_stream_ttc\":{\"enabled\":true,\"mode\":\"synthesize\",\"routes\":[\"python_backend\",\"math_formal\"],"
+        "\"n_streams\":5,\"branch_temperatures\":[0.6,0.75,0.85,0.95,1.0],\"max_synthesis_tokens\":12288,"
+        "\"trigger_think_tokens\":2500,\"diverse_branches\":true,\"edge_case_synthesis\":true}"
         "}}";
     std::vector<float> exp_rho(2 * 2 * 4, 1.05f);
     std::vector<float> exp_ss(2 * 2 * 4, 1.0f);
@@ -579,6 +582,25 @@ void test_ocast_v2_extensions() {
     CHECK_NEAR(ocast::ocast_compute_entropy_backoff(2.1f, bf.policy.entropy_backoff), 0.5f, 1e-5);
     CHECK_NEAR(ocast::ocast_compute_entropy_backoff(4.0f, bf.policy.entropy_backoff), 0.35f, 1e-5);
 
+    /* 3b. Verify multi_stream_ttc parsing (v5.8 adaptive late-forking + diverse + edge-case synthesis) */
+    ocast::MultiStreamTtcPolicy def_ttc;
+    CHECK(def_ttc.trigger_think_tokens == 0);
+    CHECK(!def_ttc.diverse_branches);
+    CHECK(!def_ttc.edge_case_synthesis);
+
+    CHECK(bf.policy.multi_stream_ttc.enabled);
+    CHECK(bf.policy.multi_stream_ttc.mode == "synthesize");
+    CHECK(bf.policy.multi_stream_ttc.n_streams == 5);
+    CHECK(bf.policy.multi_stream_ttc.max_synthesis_tokens == 12288);
+    CHECK(bf.policy.multi_stream_ttc.trigger_think_tokens == 2500);
+    CHECK(bf.policy.multi_stream_ttc.diverse_branches);
+    CHECK(bf.policy.multi_stream_ttc.edge_case_synthesis);
+    CHECK(bf.policy.multi_stream_ttc.branch_temperatures.size() == 5);
+    CHECK_NEAR(bf.policy.multi_stream_ttc.branch_temperatures[1], 0.75f, 1e-5);
+    CHECK(bf.policy.multi_stream_ttc.route_enabled("python_backend"));
+    CHECK(bf.policy.multi_stream_ttc.route_enabled("math_formal"));
+    CHECK(!bf.policy.multi_stream_ttc.route_enabled("concise_direct"));
+
     /* 4. Verify v2 Angle-Norm `rho != 1.0` AND `stream_scale` masking 1 of 4 streams */
     const int64_t n = 16, hc = 4, r = 2;
     std::vector<float> h((size_t)(hc * n), 0.0f);
@@ -619,6 +641,183 @@ void test_ocast_v2_extensions() {
     }
 }
 
+void test_host_v2_runtime_rho_sscale_ans_scale_and_skip_flags() {
+    const int64_t n = 16, hc = 4, r = 2, X = 1, R = 1, G = 1, ms = 4;
+
+    auto make_h = [&]() {
+        std::vector<float> h((size_t)(2 * hc * n), 0.0f);
+        for (int64_t row = 0; row < 2; ++row)
+            for (int64_t s = 0; s < hc; ++s)
+                for (int64_t i = 0; i < n; ++i)
+                    h[(size_t)((row * hc + s) * n + i)] = 0.5f + 0.1f * (float)((i + s + row) % 5);
+        return h;
+    };
+
+    std::vector<float> dir((size_t)(X * hc * n), 0.0f);
+    std::vector<int32_t> seq_route((size_t)ms, 0);
+    std::vector<int32_t> rmap = { 0, 0, 0 };
+    std::vector<float> ecfg = { 4.0f, 0.25f, 0.0f, 1.0f }; /* mode=4, alpha=0.25 */
+    std::vector<float> lr_u((size_t)(X * hc * r * n), 0.0f);
+    std::vector<float> lr_v((size_t)(X * hc * r * n), 0.0f);
+    std::vector<float> lr_b((size_t)(X * hc * r), 1.5f);
+    for (int64_t s = 0; s < hc; ++s) {
+        for (int64_t k = 0; k < r; ++k) {
+            lr_u[(size_t)((s * r + k) * n + k)] = 1.0f;
+            lr_v[(size_t)((s * r + k) * n + k)] = 1.0f;
+        }
+    }
+    /* Stream 1 masked (sscale=0, rho=1), Stream 0 rho=1.15, Stream 2 rho=0.90, sscale=0.85 */
+    std::vector<float> exp_rho = { 1.15f, 1.0f, 0.90f, 1.0f };
+    std::vector<float> exp_ss  = { 1.0f,  0.0f, 0.85f, 1.0f };
+
+    /* 1. Pass-through ocast_hc_cast_add_host with optional t[9..10] + on[r] [30:21] ans_scale */
+    {
+        auto h = make_h();
+        const auto h0 = h;
+        /* Row 0: phase=4 (Answer), q=0 (1.0x); Row 1: phase=4 (Answer), q=500 (0.5x ans_scale) */
+        std::vector<int32_t> on = { 4, (500 << 21) | 4 };
+        RadTensor ins[11] = {
+            make_t(h.data(),         RAD_F32, 2, hc * n),
+            make_t(dir.data(),       RAD_F32, X * hc * n),
+            make_t(on.data(),        RAD_I32, 2),
+            make_t(seq_route.data(), RAD_I32, ms),
+            make_t(rmap.data(),      RAD_I32, R * 3),
+            make_t(ecfg.data(),      RAD_F32, X * 4),
+            make_t(lr_u.data(),      RAD_F32, X * hc * r * n),
+            make_t(lr_v.data(),      RAD_F32, X * hc * r * n),
+            make_t(lr_b.data(),      RAD_F32, X * hc * r),
+            make_t(exp_rho.data(),   RAD_F32, X * hc),
+            make_t(exp_ss.data(),    RAD_F32, X * hc),
+        };
+        RadParam params[9] = {
+            pi("M", 2), pi("n", n), pi("hc", hc), pi("n_routes", R),
+            pi("n_experts", X), pi("max_slots", ms), pf("scale", 1.0),
+            ps("dtype", "f32"), pi("lr_rank", r),
+        };
+        RadArgs a{};
+        a.t = ins; a.n_t = 11;
+        a.p = params; a.n_p = 9;
+        CHECK(ocast_hc_cast_add_host(&a, nullptr) == RAD_OK);
+
+        auto stream_norm = [&](const std::vector<float>& buf, int64_t row, int64_t s) {
+            double ss = 0.0;
+            for (int64_t i = 0; i < n; ++i) {
+                double v = buf[(size_t)((row * hc + s) * n + i)];
+                ss += v * v;
+            }
+            return std::sqrt(ss);
+        };
+        auto stream_diff = [&](const std::vector<float>& a_, const std::vector<float>& b_, int64_t row, int64_t s) {
+            double md = 0.0;
+            for (int64_t i = 0; i < n; ++i)
+                md = std::max(md, std::fabs((double)a_[(size_t)((row * hc + s) * n + i)] -
+                                            (double)b_[(size_t)((row * hc + s) * n + i)]));
+            return md;
+        };
+
+        /* Stream 1 MUST be bit-identical on both rows! */
+        CHECK(stream_diff(h0, h, 0, 1) == 0.0);
+        CHECK(stream_diff(h0, h, 1, 1) == 0.0);
+        /* Stream 0 & 2 MUST scale norm by rho */
+        CHECK_NEAR(stream_norm(h, 0, 0) / stream_norm(h0, 0, 0), 1.15, 1e-4);
+        CHECK_NEAR(stream_norm(h, 0, 2) / stream_norm(h0, 0, 2), 0.90, 1e-4);
+        /* Row 1 (0.5x ans_scale) must have smaller angular displacement on Stream 3 than Row 0 */
+        CHECK(stream_diff(h0, h, 1, 3) > 1e-4);
+        CHECK(stream_diff(h0, h, 1, 3) < stream_diff(h0, h, 0, 3));
+    }
+
+    /* 2. Independent skip_answer vs skip_think via BoundOpInstance ([P1-1]) */
+    {
+        auto run_with_skip = [&](int skip_ans, int skip_thk) {
+            auto h = make_h();
+            const auto h0 = h;
+            /* Row 0: phase=4 (Answer); Row 1: phase=3 (Think) */
+            std::vector<int32_t> on = { 4, 3 };
+            ocast::BoundOpInstance bi{};
+            bi.op_kind      = 1;
+            bi.lr_rank      = (int32_t)r;
+            bi.alpha_scale  = 1.0f;
+            bi.skip_answer  = skip_ans;
+            bi.skip_think   = skip_thk;
+            bi.d_v          = dir.data();
+            bi.d_ecfg       = ecfg.data();
+            bi.d_lr_u       = lr_u.data();
+            bi.d_lr_v       = lr_v.data();
+            bi.d_lr_b       = lr_b.data();
+            bi.d_exp_rho    = exp_rho.data();
+            bi.d_exp_sscale = exp_ss.data();
+
+            RadTensor ins[5] = {
+                make_t(h.data(),         RAD_F32, 2, hc * n),
+                make_t(dir.data(),       RAD_F32, X * hc * n),
+                make_t(on.data(),        RAD_I32, 2),
+                make_t(seq_route.data(), RAD_I32, ms),
+                make_t(rmap.data(),      RAD_I32, R * 3),
+            };
+            RadParam params[8] = {
+                pi("M", 2), pi("n", n), pi("hc", hc), pi("n_routes", R),
+                pi("n_experts", X), pi("max_slots", ms), pf("scale", 1.0), ps("dtype", "f32"),
+            };
+            RadArgs a{};
+            a.t = ins; a.n_t = 5;
+            a.p = params; a.n_p = 8;
+            a.instance = &bi;
+            CHECK(ocast_hc_cast_add_host(&a, nullptr) == RAD_OK);
+
+            double d_ans = 0.0, d_thk = 0.0, d_thk_s1 = 0.0;
+            for (int64_t i = 0; i < n; ++i) {
+                d_ans    = std::max(d_ans,    std::fabs((double)h[(size_t)i] - (double)h0[(size_t)i]));
+                d_thk    = std::max(d_thk,    std::fabs((double)h[(size_t)(hc * n + i)] - (double)h0[(size_t)(hc * n + i)]));
+                d_thk_s1 = std::max(d_thk_s1, std::fabs((double)h[(size_t)((hc + 1) * n + i)] - (double)h0[(size_t)((hc + 1) * n + i)]));
+            }
+            if (skip_ans) CHECK(d_ans == 0.0); else CHECK(d_ans > 1e-3);
+            if (skip_thk) CHECK(d_thk == 0.0); else CHECK(d_thk > 1e-3);
+            /* Stream 1 via bi.d_exp_sscale[1]=0.0 MUST stay bit-identical even when steered */
+            CHECK(d_thk_s1 == 0.0);
+        };
+        run_with_skip(1, 0);
+        run_with_skip(0, 1);
+    }
+
+    /* 3. ocast_hc_token_gate_add_host with v2 gate_rho & gate_sscale (t[4..5]) */
+    {
+        std::vector<float> h((size_t)(hc * n), 0.0f);
+        for (int64_t s = 0; s < hc; ++s) h[(size_t)(s * n + 0)] = 1.0f;
+        const auto h0 = h;
+        std::vector<float> tv((size_t)(G * hc * n), 0.0f);
+        for (int64_t s = 0; s < hc; ++s) tv[(size_t)(s * n + 1)] = 1.0f;
+        std::vector<float> rg = { 1.0f };
+        std::vector<float> gsteer = { 1.0f, 3.0f, 0.5f, 1.0f }; /* active, mode=3 geodesic, target_cos=0.5 */
+        std::vector<float> grho = { 1.10f, 1.0f, 1.0f, 1.0f };
+        std::vector<float> gss  = { 1.0f,  0.0f, 1.0f, 1.0f };
+
+        RadTensor ins[6] = {
+            make_t(h.data(),      RAD_F32, 1, hc * n),
+            make_t(tv.data(),     RAD_F32, G * hc * n),
+            make_t(rg.data(),     RAD_F32, 1, G),
+            make_t(gsteer.data(), RAD_F32, G * 4),
+            make_t(grho.data(),   RAD_F32, G * hc),
+            make_t(gss.data(),    RAD_F32, G * hc),
+        };
+        RadParam params[6] = {
+            pi("M", 1), pi("n", n), pi("hc", hc), pi("n_gates", G), pf("scale", 1.0), ps("dtype", "f32"),
+        };
+        RadArgs a{};
+        a.t = ins; a.n_t = 6;
+        a.p = params; a.n_p = 6;
+        CHECK(ocast_hc_token_gate_add_host(&a, nullptr) == RAD_OK);
+
+        double n0 = 0.0, d1 = 0.0;
+        for (int64_t i = 0; i < n; ++i) {
+            n0 += (double)h[(size_t)i] * (double)h[(size_t)i];
+            d1 = std::max(d1, std::fabs((double)h[(size_t)(n + i)] - (double)h0[(size_t)(n + i)]));
+        }
+        CHECK_NEAR(std::sqrt(n0), 1.10, 1e-4); /* Stream 0 steered & scaled by gate_rho=1.10 */
+        CHECK(h[1] > 0.1f);
+        CHECK(d1 == 0.0);                      /* Stream 1 masked bit-identically by gate_sscale=0.0 */
+    }
+}
+
 }  /* namespace */
 
 int main(int argc, char** argv) {
@@ -629,6 +828,7 @@ int main(int argc, char** argv) {
     test_host_tgate_add_gsteer_and_nonnull();
     test_dlopen_plugin_abi49();
     test_ocast_v2_extensions();
+    test_host_v2_runtime_rho_sscale_ans_scale_and_skip_flags();
 
     if (argc > 1 && argv[1] && argv[1][0]) {
         test_multiband_bundle_and_device_schedule(argv[1]);

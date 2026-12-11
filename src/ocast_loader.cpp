@@ -299,8 +299,70 @@ bool parse_policy_json(const std::string& text, BundlePolicy* out, std::string* 
             if (const JVal* v = eb->get("ema_decay"); v && v->type == JVal::Num)
                 out->entropy_backoff.ema_decay = (float)v->num;
         };
+        auto parse_ttc = [&](const JVal* ttc) {
+            if (!ttc || ttc->type != JVal::Obj) return;
+            if (const JVal* v = ttc->get("enabled"); v && v->type == JVal::Bool)
+                out->multi_stream_ttc.enabled = v->b;
+            if (const JVal* v = ttc->get("mode"); v && v->type == JVal::Str)
+                out->multi_stream_ttc.mode = v->str;
+            if (const JVal* v = ttc->get("n_streams"); v && v->type == JVal::Num)
+                out->multi_stream_ttc.n_streams = (int32_t)v->num;
+            if (const JVal* v = ttc->get("max_synthesis_tokens"); v && v->type == JVal::Num)
+                out->multi_stream_ttc.max_synthesis_tokens = (int32_t)v->num;
+            if (const JVal* v = ttc->get("trigger_think_tokens"); v && v->type == JVal::Num) {
+                int32_t tt = (int32_t)v->num;
+                if (tt < 0) tt = 0;
+                if (tt > 32768) tt = 32768;
+                out->multi_stream_ttc.trigger_think_tokens = tt;
+            }
+            if (const JVal* v = ttc->get("diverse_branches"); v && v->type == JVal::Bool)
+                out->multi_stream_ttc.diverse_branches = v->b;
+            if (const JVal* v = ttc->get("edge_case_synthesis"); v && v->type == JVal::Bool)
+                out->multi_stream_ttc.edge_case_synthesis = v->b;
+            if (const JVal* rs = ttc->get("routes"); rs && rs->type == JVal::Arr) {
+                out->multi_stream_ttc.routes.clear();
+                for (const JVal& x : rs->arr)
+                    if (x.type == JVal::Str) out->multi_stream_ttc.routes.push_back(x.str);
+            }
+            if (const JVal* bt = ttc->get("branch_temperatures"); bt && bt->type == JVal::Arr) {
+                out->multi_stream_ttc.branch_temperatures.clear();
+                for (const JVal& x : bt->arr)
+                    if (x.type == JVal::Num) out->multi_stream_ttc.branch_temperatures.push_back((float)x.num);
+            }
+        };
         parse_tas(cj->get("temp_alpha_scaling"));
         parse_eb(cj->get("entropy_backoff"));
+        parse_ttc(cj->get("multi_stream_ttc"));
+    }
+    if (const JVal* ttc_top = root.get("multi_stream_ttc"); ttc_top && ttc_top->type == JVal::Obj) {
+        if (const JVal* v = ttc_top->get("enabled"); v && v->type == JVal::Bool)
+            out->multi_stream_ttc.enabled = v->b;
+        if (const JVal* v = ttc_top->get("mode"); v && v->type == JVal::Str)
+            out->multi_stream_ttc.mode = v->str;
+        if (const JVal* v = ttc_top->get("n_streams"); v && v->type == JVal::Num)
+            out->multi_stream_ttc.n_streams = (int32_t)v->num;
+        if (const JVal* v = ttc_top->get("max_synthesis_tokens"); v && v->type == JVal::Num)
+            out->multi_stream_ttc.max_synthesis_tokens = (int32_t)v->num;
+        if (const JVal* v = ttc_top->get("trigger_think_tokens"); v && v->type == JVal::Num) {
+            int32_t tt = (int32_t)v->num;
+            if (tt < 0) tt = 0;
+            if (tt > 32768) tt = 32768;
+            out->multi_stream_ttc.trigger_think_tokens = tt;
+        }
+        if (const JVal* v = ttc_top->get("diverse_branches"); v && v->type == JVal::Bool)
+            out->multi_stream_ttc.diverse_branches = v->b;
+        if (const JVal* v = ttc_top->get("edge_case_synthesis"); v && v->type == JVal::Bool)
+            out->multi_stream_ttc.edge_case_synthesis = v->b;
+        if (const JVal* rs = ttc_top->get("routes"); rs && rs->type == JVal::Arr) {
+            out->multi_stream_ttc.routes.clear();
+            for (const JVal& x : rs->arr)
+                if (x.type == JVal::Str) out->multi_stream_ttc.routes.push_back(x.str);
+        }
+        if (const JVal* bt = ttc_top->get("branch_temperatures"); bt && bt->type == JVal::Arr) {
+            out->multi_stream_ttc.branch_temperatures.clear();
+            for (const JVal& x : bt->arr)
+                if (x.type == JVal::Num) out->multi_stream_ttc.branch_temperatures.push_back((float)x.num);
+        }
     }
     if (const JVal* tas_top = root.get("temp_alpha_scaling"); tas_top && tas_top->type == JVal::Obj) {
         if (const JVal* v = tas_top->get("enabled"); v && v->type == JVal::Bool)

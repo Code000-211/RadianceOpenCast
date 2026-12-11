@@ -15,7 +15,7 @@ const RadPluginInfo kInfo = {
     RAD_PLUGIN_KERNEL,
     "opencast",
     "4.1.0",
-    "CAST v4 out-of-tree plugin: Low-Rank Geodesic Steering, Multi-Prototype Token Gates, .ocast v1",
+    "CAST v4 out-of-tree plugin: Low-Rank Geodesic Steering, Multi-Prototype Token Gates, .ocast v1/v2",
     OPENCAST_BUILD_TARGET,
 };
 }  /* namespace */

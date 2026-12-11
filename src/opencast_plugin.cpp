@@ -270,32 +270,36 @@ ocast::RuntimeBundle  g_rt_bundle;
 
 #ifdef OCAST_WITH_HIP
 struct LayerGpuBuffers {
-    float* d_v      = nullptr;
-    float* d_ecfg   = nullptr;
-    float* d_lr_u   = nullptr;
-    float* d_lr_v   = nullptr;
-    float* d_lr_b   = nullptr;
-    float* d_tv     = nullptr;
-    float* d_gsteer = nullptr;
+    float* d_v          = nullptr;
+    float* d_ecfg       = nullptr;
+    float* d_lr_u       = nullptr;
+    float* d_lr_v       = nullptr;
+    float* d_lr_b       = nullptr;
+    float* d_exp_rho    = nullptr;
+    float* d_exp_sscale = nullptr;
+    float* d_tv         = nullptr;
+    float* d_gsteer     = nullptr;
 };
 
 struct DeviceBundle {
-    int                             device_id  = -1;
-    int64_t                         n          = 0;
-    int64_t                         hc         = 1;
-    int32_t                         n_routes   = 0;
-    int32_t                         n_experts  = 0;
-    int32_t                         n_gates    = 0;
-    int32_t                         lr_rank    = 0;
-    int32_t                         k_protos   = 1;
-    int32_t                         ood_rank   = 0;
-    float                           ood_max    = -1.0f;
-    float                           min_margin = 0.0f;
-    float*                          d_rtbl     = nullptr;
-    float*                          d_ood_b    = nullptr;
-    float*                          d_ood_is   = nullptr;
-    float*                          d_gtbl     = nullptr;
-    float*                          d_gcfg     = nullptr;
+    int                             device_id     = -1;
+    int64_t                         n             = 0;
+    int64_t                         hc            = 1;
+    int32_t                         n_routes      = 0;
+    int32_t                         n_experts     = 0;
+    int32_t                         n_gates       = 0;
+    int32_t                         lr_rank       = 0;
+    int32_t                         k_protos      = 1;
+    int32_t                         ood_rank      = 0;
+    float                           ood_max       = -1.0f;
+    float                           min_margin    = 0.0f;
+    float*                          d_rtbl        = nullptr;
+    float*                          d_ood_b       = nullptr;
+    float*                          d_ood_is      = nullptr;
+    float*                          d_gtbl        = nullptr;
+    float*                          d_gcfg        = nullptr;
+    float*                          d_gate_rho    = nullptr;
+    float*                          d_gate_sscale = nullptr;
     std::map<int32_t, LayerGpuBuffers> layers;
     /* Ascending layer schedules per op kind (exact match to Radiance HcProject::declare). */
     std::vector<int32_t>            op_layers[OPENCAST_N_OPS];
@@ -324,20 +328,24 @@ void free_device_bundle(DeviceBundle* db) {
     int prev = -1;
     (void)hipGetDevice(&prev);
     if (db->device_id >= 0) (void)hipSetDevice(db->device_id);
-    if (db->d_rtbl)   (void)hipFree(db->d_rtbl);
-    if (db->d_ood_b)  (void)hipFree(db->d_ood_b);
-    if (db->d_ood_is) (void)hipFree(db->d_ood_is);
-    if (db->d_gtbl)   (void)hipFree(db->d_gtbl);
-    if (db->d_gcfg)   (void)hipFree(db->d_gcfg);
+    if (db->d_rtbl)        (void)hipFree(db->d_rtbl);
+    if (db->d_ood_b)       (void)hipFree(db->d_ood_b);
+    if (db->d_ood_is)      (void)hipFree(db->d_ood_is);
+    if (db->d_gtbl)        (void)hipFree(db->d_gtbl);
+    if (db->d_gcfg)        (void)hipFree(db->d_gcfg);
+    if (db->d_gate_rho)    (void)hipFree(db->d_gate_rho);
+    if (db->d_gate_sscale) (void)hipFree(db->d_gate_sscale);
     for (auto& kv : db->layers) {
         auto& lb = kv.second;
-        if (lb.d_v)      (void)hipFree(lb.d_v);
-        if (lb.d_ecfg)   (void)hipFree(lb.d_ecfg);
-        if (lb.d_lr_u)   (void)hipFree(lb.d_lr_u);
-        if (lb.d_lr_v)   (void)hipFree(lb.d_lr_v);
-        if (lb.d_lr_b)   (void)hipFree(lb.d_lr_b);
-        if (lb.d_tv)     (void)hipFree(lb.d_tv);
-        if (lb.d_gsteer) (void)hipFree(lb.d_gsteer);
+        if (lb.d_v)          (void)hipFree(lb.d_v);
+        if (lb.d_ecfg)       (void)hipFree(lb.d_ecfg);
+        if (lb.d_lr_u)       (void)hipFree(lb.d_lr_u);
+        if (lb.d_lr_v)       (void)hipFree(lb.d_lr_v);
+        if (lb.d_lr_b)       (void)hipFree(lb.d_lr_b);
+        if (lb.d_exp_rho)    (void)hipFree(lb.d_exp_rho);
+        if (lb.d_exp_sscale) (void)hipFree(lb.d_exp_sscale);
+        if (lb.d_tv)         (void)hipFree(lb.d_tv);
+        if (lb.d_gsteer)     (void)hipFree(lb.d_gsteer);
     }
     if (prev >= 0 && prev != db->device_id) (void)hipSetDevice(prev);
     delete db;
@@ -446,7 +454,50 @@ DeviceBundle* get_or_upload_device_bundle(int dev) {
             gcfg[g * 5 + 4] = (float)gp.phase_mask;
         }
         db->d_gcfg = hip_upload_f32(gcfg);
+        /* Optional .ocast v2 per-gate [G, hc] rho & stream_scale tables. */
+        auto load_gate_v2 = [&](const char* tname) -> float* {
+            const auto* t = bf.find(tname);
+            if (!t || t->ndim != 2 || (int64_t)t->dims[0] != db->n_gates || (int64_t)t->dims[1] != hc)
+                return nullptr;
+            std::vector<float> v;
+            if (ocast::read_tensor_f32(bf, *t, &v, &err) != 0 ||
+                v.size() != (size_t)db->n_gates * (size_t)hc)
+                return nullptr;
+            return hip_upload_f32(v);
+        };
+        db->d_gate_rho    = load_gate_v2("gate.rho");
+        db->d_gate_sscale = load_gate_v2("gate.stream_scale");
     }
+
+    /* Optional .ocast v2 expert [L, X, hc] or [X, hc] rho & stream_scale tensors (sliced per layer below). */
+    std::vector<float> exp_rho_all, exp_ss_all;
+    const ocast::TensorEntry* exp_rho_t = bf.find("exp.rho");
+    const ocast::TensorEntry* exp_ss_t  = bf.find("exp.stream_scale");
+    if (exp_rho_t && ocast::read_tensor_f32(bf, *exp_rho_t, &exp_rho_all, &err) != 0) exp_rho_all.clear();
+    if (exp_ss_t  && ocast::read_tensor_f32(bf, *exp_ss_t,  &exp_ss_all,  &err) != 0) exp_ss_all.clear();
+    const int32_t cast_span = (pol.layer_last >= pol.layer_first) ? (pol.layer_last - pol.layer_first + 1) : 0;
+    auto upload_exp_v2_slice = [&](const ocast::TensorEntry* t, const std::vector<float>& all,
+                                   int32_t lid, int32_t cast_li) -> float* {
+        if (!t || all.empty() || db->n_experts <= 0) return nullptr;
+        const size_t slice_elems = (size_t)db->n_experts * (size_t)hc;
+        if (t->ndim == 2 && (int64_t)t->dims[0] == db->n_experts && (int64_t)t->dims[1] == hc &&
+            all.size() == slice_elems) {
+            return hip_upload_f32(all);
+        }
+        if (t->ndim == 3 && (int64_t)t->dims[1] == db->n_experts && (int64_t)t->dims[2] == hc) {
+            const int32_t L = (int32_t)t->dims[0];
+            int32_t li = -1;
+            if (L == cast_span && cast_li >= 0 && cast_li < L) li = cast_li;
+            else if (lid >= 0 && lid < L) li = lid;
+            else if (cast_li >= 0 && cast_li < L) li = cast_li;
+            if (li >= 0 && (size_t)(li + 1) * slice_elems <= all.size()) {
+                std::vector<float> slice(all.begin() + (ptrdiff_t)((size_t)li * slice_elems),
+                                         all.begin() + (ptrdiff_t)((size_t)(li + 1) * slice_elems));
+                return hip_upload_f32(slice);
+            }
+        }
+        return nullptr;
+    };
 
     /* 3. Upload per-layer expert directions, low-rank U/V/b, ecfg, and Multi-Band token-gate dirs
      *    across the full union of CAST layers and per-gate layer ranges. */
@@ -517,6 +568,8 @@ DeviceBundle* get_or_upload_device_bundle(int dev) {
                     ecfg[e * 4 + 3] = 1.0f;
                 }
                 lb.d_ecfg = hip_upload_f32(ecfg);
+                lb.d_exp_rho    = upload_exp_v2_slice(exp_rho_t, exp_rho_all, lid, cast_li);
+                lb.d_exp_sscale = upload_exp_v2_slice(exp_ss_t,  exp_ss_all,  lid, cast_li);
             }
         }
         if (has_tg && db->n_gates > 0) {
@@ -653,14 +706,18 @@ int opencast_init_dev_op(const RadParam* p, int np, int /*rank*/, int /*world*/,
         bi->layer = lid;
         const auto lit = db->layers.find(lid);
         if (lit != db->layers.end()) {
-            bi->d_v      = lit->second.d_v;
-            bi->d_ecfg   = lit->second.d_ecfg;
-            bi->d_lr_u   = lit->second.d_lr_u;
-            bi->d_lr_v   = lit->second.d_lr_v;
-            bi->d_lr_b   = lit->second.d_lr_b;
-            bi->d_tv     = lit->second.d_tv;
-            bi->d_gsteer = lit->second.d_gsteer;
+            bi->d_v          = lit->second.d_v;
+            bi->d_ecfg       = lit->second.d_ecfg;
+            bi->d_lr_u       = lit->second.d_lr_u;
+            bi->d_lr_v       = lit->second.d_lr_v;
+            bi->d_lr_b       = lit->second.d_lr_b;
+            bi->d_exp_rho    = lit->second.d_exp_rho;
+            bi->d_exp_sscale = lit->second.d_exp_sscale;
+            bi->d_tv         = lit->second.d_tv;
+            bi->d_gsteer     = lit->second.d_gsteer;
         }
+        bi->d_gate_rho    = db->d_gate_rho;
+        bi->d_gate_sscale = db->d_gate_sscale;
     }
     *out_inst = bi;
     return RAD_OK;

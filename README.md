@@ -1,13 +1,13 @@
 # RadianceOpenCast
 
-Standalone out-of-tree **CAST v4** kernel plugin (`opencast.so`) and `.ocast` v1 CLI for **Stock Radiance 2.7.0+** (ABI 49).
+Standalone out-of-tree **CAST v4** kernel plugin (`opencast.so`) and `.ocast` v1/v2 CLI for **Stock Radiance 2.7.0+** (ABI 49).
 
-RadianceOpenCast brings full CAST v4 activation steering—**Low-Rank (`r=4`) conditional geodesic steering**, **Multi-Prototype (`K=4`) per-token behavioral gates**, **stream-whitened OOD routing**, and **multi-profile auto-routing**—to unmodified Radiance 2.7.0+ installations as a drop-in kernel plugin.
+RadianceOpenCast brings full CAST v4 activation steering—**Low-Rank (`r=4`) conditional geodesic steering**, **Multi-Prototype (`K=4`) per-token behavioral gates**, **`.ocast v2` per-stream `rho` / `stream_scale` specialization**, **stream-whitened OOD routing**, and **multi-profile auto-routing**—to unmodified Radiance 2.7.0+ installations as a drop-in kernel plugin.
 
 ## Key Features
 
-- **Single-File `.ocast` v1 Binary Format**: Self-contained container with a 64-byte header, embedded UTF-8 Policy JSON, 256-byte aligned tensor payloads (`F32`/`F16`/`BF16`), and a mandatory 32-byte raw SHA-256 EOF trailer verified before trusting any field.
-- **Low-Rank `r=4` Conditional Geodesic Steering (`mode == 4`)**: Per-stream (`hc >= 1`, e.g. Qwen4 `hc=4`) conditional gate `z_k = tanh(dot(v_{s,k}, h_s) / ||h_s|| + b_{s,k})`, scale-invariant clamped step `alpha * ||h_s|| / max(1, ||delta||)`, and exact norm-preserving projection back to `||h_s||`.
+- **Single-File `.ocast` v1/v2 Binary Format**: Self-contained container with a 64-byte header, embedded UTF-8 Policy JSON, 256-byte aligned tensor payloads (`F32`/`F16`/`BF16`), optional v2 per-stream `exp.rho` / `exp.stream_scale` / `gate.rho` / `gate.stream_scale` tensors and `multi_stream_ttc` policy, and a mandatory 32-byte raw SHA-256 EOF trailer verified before trusting any field.
+- **Low-Rank `r=4` Conditional Geodesic Steering (`mode == 4`)**: Per-stream (`hc >= 1`, e.g. Qwen4 `hc=4`) one-sided conditional gate `z_k = max(0, tanh(dot(v_{s,k}, h_s) / ||h_s|| + b_{s,k}))`, scale-invariant clamped step `alpha * stream_scale * ||h_s|| / max(1, ||delta||)`, and exact norm-preserving (or `rho`-scaled) projection to `rho * ||h_s||`.
 - **Multi-Prototype `K=4` Per-Token Gates (`stream_mean_cos`)**: Evaluates `score_g = max_k mean_s cos(h_s - mu_s, c_{g,k,s})` across valid Hyper-Connection streams, driving smooth ramp + leaky-PID loop braking without loud-stream dominance.
 - **Multi-Profile Auto-Routing**: Ships `quality`, `fast`, and `agentic-safe` (Safety-Only: unthrottled `<think>` + Answer with `think_exit` loop protection) inside one `.ocast` file.
 - **Zero-Sync HIP & Host Reference Kernels**: Self-contained HIP (`gfx11`/`gfx12`) and C++ host kernels with zero dependency on private `libr4d/` internals, registered at higher priority (`priority = 200`) than built-in kernels.

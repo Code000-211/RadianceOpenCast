@@ -39,6 +39,7 @@ OCAST_TRAILER_SIZE = 32
 OCAST_FLAG_LOW_RANK = 1 << 0
 OCAST_FLAG_MP_GATES = 1 << 1
 OCAST_FLAG_MULTI_PROFILE = 1 << 2
+OCAST_FLAG_V2_EXT = 1 << 3
 
 DTYPE_INFO: dict[int, tuple[str, int]] = {
     0: ("F32", 4),
@@ -59,7 +60,10 @@ def _decode_flags(flags: int) -> list[str]:
         names.append("mp_gates")
     if flags & OCAST_FLAG_MULTI_PROFILE:
         names.append("multi_profile")
-    unknown = flags & ~(OCAST_FLAG_LOW_RANK | OCAST_FLAG_MP_GATES | OCAST_FLAG_MULTI_PROFILE)
+    if flags & OCAST_FLAG_V2_EXT:
+        names.append("v2_ext")
+    known = OCAST_FLAG_LOW_RANK | OCAST_FLAG_MP_GATES | OCAST_FLAG_MULTI_PROFILE | OCAST_FLAG_V2_EXT
+    unknown = flags & ~known
     if unknown:
         names.append(f"unknown(0x{unknown:x})")
     return names
@@ -156,12 +160,13 @@ def parse_ocast_file(path: str | Path, *, check_finite: bool = True) -> ParsedOc
         errors.append(f"policy bounds ({policy_offset} + {policy_size}) exceed body ({len(body)})")
 
     expected_tbl_off = _align256(policy_offset + policy_size)
-    if (tensor_table_offset % OCAST_ALIGN) != 0 or tensor_table_offset < policy_offset + policy_size:
-        errors.append(f"invalid tensor_table_offset ({tensor_table_offset}, expected >= {expected_tbl_off} & 256-B aligned)")
+    if tensor_table_offset != expected_tbl_off or tensor_table_offset > len(body):
+        errors.append(f"invalid tensor_table_offset ({tensor_table_offset}, expected {expected_tbl_off})")
 
     table_end = tensor_table_offset + tensor_count * OCAST_TENSOR_SIZE
-    if (payload_offset % OCAST_ALIGN) != 0 or payload_offset < table_end or table_end > len(body):
-        errors.append(f"invalid payload_offset ({payload_offset}, table_end={table_end}, body={len(body)})")
+    expected_pay_off = _align256(table_end)
+    if payload_offset != expected_pay_off or table_end > len(body):
+        errors.append(f"invalid payload_offset ({payload_offset}, expected {expected_pay_off}, body={len(body)})")
     if payload_offset + total_payload_bytes != len(body):
         errors.append(
             f"payload_offset({payload_offset}) + total_payload_bytes({total_payload_bytes}) != body({len(body)})"
@@ -633,11 +638,27 @@ def cmd_emit_shim(args: argparse.Namespace) -> int:
             "geodesic_cosine_clamp" if m == "lowrank_geodesic" else m
             for m in cast["expert_inject_mode"]
         ]
-    for k in ("low_rank_rank", "expert_lowrank_alpha", "expert_alpha"):
+    for k in (
+        "low_rank_rank",
+        "expert_lowrank_alpha",
+        "expert_alpha",
+        "think_exit_by_route",
+        "temp_alpha_scaling",
+        "entropy_backoff",
+        "multi_stream_ttc",
+    ):
         cast.pop(k, None)
     for k in ("k_protos", "use_stream_mean_cos"):
         tg.pop(k, None)
-    for k in ("profiles", "default_profile", "auto_select"):
+    for k in (
+        "profiles",
+        "default_profile",
+        "auto_select",
+        "think_exit_by_route",
+        "temp_alpha_scaling",
+        "entropy_backoff",
+        "multi_stream_ttc",
+    ):
         pol.pop(k, None)
     pol["per_stream"] = per_stream_val
     out_json.write_text(json.dumps(pol, indent=2) + "\n", encoding="utf-8")
@@ -647,7 +668,7 @@ def cmd_emit_shim(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(prog="ocast_cli.py", description="Inspect, verify, and configure .ocast v1 bundles.")
+    ap = argparse.ArgumentParser(prog="ocast_cli.py", description="Inspect, verify, and configure .ocast v1/v2 bundles.")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p_ins = sub.add_parser("inspect", help="Inspect header, flags, policy summary, and tensor table")

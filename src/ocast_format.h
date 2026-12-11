@@ -113,6 +113,26 @@ inline float ocast_compute_entropy_backoff(float ema_h, const EntropyBackoffPoli
     return p.compute(ema_h);
 }
 
+struct MultiStreamTtcPolicy {
+    bool                     enabled              = false;
+    std::string              mode                 = "synthesize";
+    std::vector<std::string> routes;
+    int32_t                  n_streams            = 3;
+    std::vector<float>       branch_temperatures;
+    int32_t                  max_synthesis_tokens = 4096;
+    int32_t                  trigger_think_tokens = 0;
+    bool                     diverse_branches     = false;
+    bool                     edge_case_synthesis  = false;
+
+    bool route_enabled(const std::string& route_name) const {
+        if (!enabled) return false;
+        for (const auto& r : routes) {
+            if (r == route_name) return true;
+        }
+        return false;
+    }
+};
+
 struct TokenGatePolicy {
     std::string name;
     int32_t     gate_layer      = 0;
@@ -164,6 +184,7 @@ struct BundlePolicy {
     std::map<std::string, ThinkExitRoutePolicy> think_exit_by_route;
     TempAlphaScalingPolicy                      temp_alpha_scaling;
     EntropyBackoffPolicy                        entropy_backoff;
+    MultiStreamTtcPolicy                        multi_stream_ttc;
 
     const ProfilePolicy* resolve_profile(const std::string& explicit_name,
                                          bool has_tools,
