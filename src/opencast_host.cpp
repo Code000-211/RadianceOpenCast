@@ -158,7 +158,7 @@ static inline bool supported_act_dt(uint32_t dt) {
 /* ================================================================ Steering math */
 
 static inline double ocast_row_ans_scale(int32_t flag, int64_t phase) {
-    if (phase != 4) return 1.0;
+    if (phase < 2) return 1.0;
     const int q = (flag >> 21) & 0x3FF;
     return (q > 0) ? ((double)q * 0.001) : 1.0;
 }

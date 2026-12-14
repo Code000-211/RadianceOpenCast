@@ -124,7 +124,7 @@ __device__ __forceinline__ bool hc_geodesic_coeffs(float tot_h, float tot_d, flo
 }
 
 __device__ __forceinline__ float ocast_row_ans_scale_dev(int32_t flag, int phase) {
-    if (phase != 4) return 1.0f;
+    if (phase < 2) return 1.0f;
     const int q = (flag >> 21) & 0x3FF;
     return (q > 0) ? ((float)q * 0.001f) : 1.0f;
 }
