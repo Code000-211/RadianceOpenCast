@@ -1000,18 +1000,49 @@ ocast_token_gate_add_kernel(uint16_t* __restrict__ h,
     const float* rg = row_gates + row * rgrow;
     const long hn = (long)hc * n;
 
-    for (int g = 0; g < n_gates; ++g) {
-        if (gate_mask >= 0 && ((gate_mask & (1 << g)) == 0)) continue;
-        if (gsteer && gsteer[g * 4 + 0] == 0.0f) continue;
-        const float eff = rg[g] * tscale;
-        if (!isfinite(eff) || fabsf(eff) <= 1e-7f) continue;
-        const float* vg = tv + (long)g * hn + (long)s * n;
-        const int gmode     = gsteer ? (int)gsteer[g * 4 + 1] : 0;
-        const float gtarget = gsteer ? gsteer[g * 4 + 2] : 0.0f;
-        const int is_cos    = gsteer ? (int)gsteer[g * 4 + 3] : 0;
-        const float rho_s   = gate_rho    ? gate_rho[(long)g * hc + s]    : 1.0f;
-        const float ss_s    = gate_sscale ? gate_sscale[(long)g * hc + s] : 1.0f;
-        hc_steer_mem(hp, n, vg, eff, gmode, gtarget, is_cos, s_red, rho_s, ss_s);
+    constexpr int kMaxReg = 16;
+    if (n <= (long)kMaxReg * kThreads) {
+        float hr[kMaxReg];
+        int cnt = 0;
+        bool loaded = false;
+        bool modified = false;
+        for (int g = 0; g < n_gates; ++g) {
+            if (gate_mask >= 0 && ((gate_mask & (1 << g)) == 0)) continue;
+            if (gsteer && gsteer[g * 4 + 0] == 0.0f) continue;
+            const float eff = rg[g] * tscale;
+            if (!isfinite(eff) || fabsf(eff) <= 1e-7f) continue;
+            if (!loaded) {
+                cnt = 0;
+                for (long i = threadIdx.x; i < n; i += kThreads, ++cnt) hr[cnt] = bf2f(hp[i]);
+                loaded = true;
+            }
+            const float* vg = tv + (long)g * hn + (long)s * n;
+            const int gmode     = gsteer ? (int)gsteer[g * 4 + 1] : 0;
+            const float gtarget = gsteer ? gsteer[g * 4 + 2] : 0.0f;
+            const int is_cos    = gsteer ? (int)gsteer[g * 4 + 3] : 0;
+            const float rho_s   = gate_rho    ? gate_rho[(long)g * hc + s]    : 1.0f;
+            const float ss_s    = gate_sscale ? gate_sscale[(long)g * hc + s] : 1.0f;
+            hc_steer_reg<kMaxReg>(hr, cnt, vg, eff, gmode, gtarget, is_cos, s_red, &modified,
+                                  rho_s, ss_s);
+        }
+        if (modified) {
+            cnt = 0;
+            for (long i = threadIdx.x; i < n; i += kThreads, ++cnt) hp[i] = f2bf(hr[cnt]);
+        }
+    } else {
+        for (int g = 0; g < n_gates; ++g) {
+            if (gate_mask >= 0 && ((gate_mask & (1 << g)) == 0)) continue;
+            if (gsteer && gsteer[g * 4 + 0] == 0.0f) continue;
+            const float eff = rg[g] * tscale;
+            if (!isfinite(eff) || fabsf(eff) <= 1e-7f) continue;
+            const float* vg = tv + (long)g * hn + (long)s * n;
+            const int gmode     = gsteer ? (int)gsteer[g * 4 + 1] : 0;
+            const float gtarget = gsteer ? gsteer[g * 4 + 2] : 0.0f;
+            const int is_cos    = gsteer ? (int)gsteer[g * 4 + 3] : 0;
+            const float rho_s   = gate_rho    ? gate_rho[(long)g * hc + s]    : 1.0f;
+            const float ss_s    = gate_sscale ? gate_sscale[(long)g * hc + s] : 1.0f;
+            hc_steer_mem(hp, n, vg, eff, gmode, gtarget, is_cos, s_red, rho_s, ss_s);
+        }
     }
 }
 
@@ -1125,6 +1156,20 @@ extern "C" int ocast_hc_cast_add_hip(const RadArgs* a, RadStream stream) {
     if (rows <= 0 || rad_tensor_numel(on) < rows || rad_tensor_numel(seq_route) < max_slots ||
         rad_tensor_numel(rmap) < (int64_t)n_routes * 3)
         return RAD_E_STRIDE;
+    if (!bi || !bi->d_v) {
+        if (rad_tensor_numel(v) < (int64_t)n_experts * hn) return RAD_E_STRIDE;
+        if (ecfg && rad_tensor_numel(ecfg) < (int64_t)n_experts * 4) return RAD_E_STRIDE;
+        if (lr_rank > 0 && lr_u && lr_v && lr_b) {
+            const int64_t lrb = (int64_t)n_experts * hc * lr_rank;
+            if (rad_tensor_numel(lr_u) < lrb * n || rad_tensor_numel(lr_v) < lrb * n ||
+                rad_tensor_numel(lr_b) < lrb)
+                return RAD_E_STRIDE;
+        }
+    }
+    if ((!bi || !bi->d_exp_rho) && exp_rho_t && rad_tensor_numel(exp_rho_t) < (int64_t)n_experts * hc)
+        return RAD_E_STRIDE;
+    if ((!bi || !bi->d_exp_sscale) && exp_ss_t && rad_tensor_numel(exp_ss_t) < (int64_t)n_experts * hc)
+        return RAD_E_STRIDE;
 
     const float* d_v      = (bi && bi->d_v) ? bi->d_v    : (const float*)v->data;
     const float* d_ecfg   = (bi && bi->d_v) ? bi->d_ecfg : (ecfg ? (const float*)ecfg->data : nullptr);
@@ -1174,6 +1219,11 @@ extern "C" int ocast_hc_token_gate_eval_hip(const RadArgs* a, RadStream stream) 
     const int64_t rgrow = row_pitch(row_gates, n_gates);
     if (rows <= 0 || rad_tensor_numel(on) < rows || rad_tensor_numel(row_gates) < rows * n_gates)
         return RAD_E_STRIDE;
+    if (!bi || !bi->d_gtbl) {
+        if (rad_tensor_numel(gtbl) < (int64_t)(1 + k_protos) * n_gates * hn ||
+            rad_tensor_numel(gcfg) < (int64_t)n_gates * 5)
+            return RAD_E_STRIDE;
+    }
 
     const float* d_gtbl = (bi && bi->d_gtbl) ? bi->d_gtbl : (const float*)gtbl->data;
     const float* d_gcfg = (bi && bi->d_gcfg) ? bi->d_gcfg : (const float*)gcfg->data;
@@ -1215,6 +1265,14 @@ extern "C" int ocast_hc_token_gate_add_hip(const RadArgs* a, RadStream stream) {
     const int64_t hrow  = row_pitch(h, hn);
     const int64_t rgrow = row_pitch(row_gates, n_gates);
     if (rows <= 0 || rad_tensor_numel(row_gates) < rows * n_gates) return RAD_E_STRIDE;
+    if (!bi || !bi->d_tv) {
+        if (rad_tensor_numel(tv) < (int64_t)n_gates * hn) return RAD_E_STRIDE;
+        if (gsteer && rad_tensor_numel(gsteer) < (int64_t)n_gates * 4) return RAD_E_STRIDE;
+    }
+    if ((!bi || !bi->d_gate_rho) && gate_rho_t && rad_tensor_numel(gate_rho_t) < (int64_t)n_gates * hc)
+        return RAD_E_STRIDE;
+    if ((!bi || !bi->d_gate_sscale) && gate_ss_t && rad_tensor_numel(gate_ss_t) < (int64_t)n_gates * hc)
+        return RAD_E_STRIDE;
 
     const float* d_tv     = (bi && bi->d_tv) ? bi->d_tv     : (const float*)tv->data;
     const float* d_gsteer = (bi && bi->d_tv) ? bi->d_gsteer : (gsteer ? (const float*)gsteer->data : nullptr);
@@ -1292,6 +1350,28 @@ extern "C" int ocast_hc_cast_tgate_add_hip(const RadArgs* a, RadStream stream) {
     if (rows <= 0 || rad_tensor_numel(on) < rows || rad_tensor_numel(seq_route) < max_slots ||
         rad_tensor_numel(rmap) < (int64_t)n_routes * 3 ||
         rad_tensor_numel(row_gates) < rows * n_gates)
+        return RAD_E_STRIDE;
+    if (!bi || !bi->d_v) {
+        if (rad_tensor_numel(v) < (int64_t)n_experts * hn) return RAD_E_STRIDE;
+        if (ecfg && rad_tensor_numel(ecfg) < (int64_t)n_experts * 4) return RAD_E_STRIDE;
+        if (lr_rank > 0 && lr_u && lr_v && lr_b) {
+            const int64_t lrb = (int64_t)n_experts * hc * lr_rank;
+            if (rad_tensor_numel(lr_u) < lrb * n || rad_tensor_numel(lr_v) < lrb * n ||
+                rad_tensor_numel(lr_b) < lrb)
+                return RAD_E_STRIDE;
+        }
+    }
+    if (!bi || !bi->d_tv) {
+        if (rad_tensor_numel(tv) < (int64_t)n_gates * hn) return RAD_E_STRIDE;
+        if (gsteer && rad_tensor_numel(gsteer) < (int64_t)n_gates * 4) return RAD_E_STRIDE;
+    }
+    if ((!bi || !bi->d_exp_rho) && exp_rho_t && rad_tensor_numel(exp_rho_t) < (int64_t)n_experts * hc)
+        return RAD_E_STRIDE;
+    if ((!bi || !bi->d_exp_sscale) && exp_ss_t && rad_tensor_numel(exp_ss_t) < (int64_t)n_experts * hc)
+        return RAD_E_STRIDE;
+    if ((!bi || !bi->d_gate_rho) && gate_rho_t && rad_tensor_numel(gate_rho_t) < (int64_t)n_gates * hc)
+        return RAD_E_STRIDE;
+    if ((!bi || !bi->d_gate_sscale) && gate_ss_t && rad_tensor_numel(gate_ss_t) < (int64_t)n_gates * hc)
         return RAD_E_STRIDE;
 
     const float* d_v      = (bi && bi->d_v)  ? bi->d_v      : (const float*)v->data;

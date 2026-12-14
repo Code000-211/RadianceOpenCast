@@ -105,11 +105,30 @@ struct JParser {
                     case 'n': out->push_back('\n'); break;
                     case 'r': out->push_back('\r'); break;
                     case 't': out->push_back('\t'); break;
-                    case 'u':
+                    case 'u': {
                         if (i + 4 > n) return false;
+                        uint32_t cp = 0;
+                        for (int k = 0; k < 4; ++k) {
+                            unsigned char ch = (unsigned char)s[i + k];
+                            cp <<= 4;
+                            if (ch >= '0' && ch <= '9') cp |= (uint32_t)(ch - '0');
+                            else if (ch >= 'a' && ch <= 'f') cp |= (uint32_t)(ch - 'a' + 10);
+                            else if (ch >= 'A' && ch <= 'F') cp |= (uint32_t)(ch - 'A' + 10);
+                            else return false;
+                        }
                         i += 4;
-                        out->push_back('?');
+                        if (cp < 0x80u) {
+                            out->push_back((char)cp);
+                        } else if (cp < 0x800u) {
+                            out->push_back((char)(0xC0u | (cp >> 6)));
+                            out->push_back((char)(0x80u | (cp & 0x3Fu)));
+                        } else {
+                            out->push_back((char)(0xE0u | (cp >> 12)));
+                            out->push_back((char)(0x80u | ((cp >> 6) & 0x3Fu)));
+                            out->push_back((char)(0x80u | (cp & 0x3Fu)));
+                        }
                         break;
+                    }
                     default: return false;
                 }
             } else {
@@ -172,9 +191,16 @@ struct JParser {
             out->type = JVal::Null; i += 4; return true;
         }
         if (c == '-' || (c >= '0' && c <= '9')) {
+            const size_t start = i;
+            size_t p = i;
+            if (s[p] == '-') ++p;
+            if (p >= n || s[p] < '0' || s[p] > '9') return false;
+            /* Reject C/C++ hex floats (0x...) that strtod accepts but RFC 8259 forbids. */
+            if (s[p] == '0' && p + 1 < n && (s[p + 1] == 'x' || s[p + 1] == 'X')) return false;
             char* endp = nullptr;
-            double v = std::strtod(s + i, &endp);
-            if (!endp || endp == s + i || !std::isfinite(v)) return false;
+            double v = std::strtod(s + start, &endp);
+            if (!endp || endp == s + start || (size_t)(endp - s) > n || !std::isfinite(v))
+                return false;
             out->type = JVal::Num;
             out->num = v;
             i = (size_t)(endp - s);
@@ -197,10 +223,28 @@ bool parse_policy_json(const std::string& text, BundlePolicy* out, std::string* 
         return false;
     }
 
+    auto bad = [&](const std::string& msg) {
+        if (err) *err = "ocast: " + msg;
+        return false;
+    };
+    auto to_f32 = [](double d, float* dst) -> bool {
+        if (!std::isfinite(d)) return false;
+        const float f = (float)d;
+        if (!std::isfinite(f)) return false;
+        *dst = f;
+        return true;
+    };
+
     if (const JVal* v = root.get("mode"); v && v->type == JVal::Str) out->mode = v->str;
     if (const JVal* v = root.get("arch_hint"); v && v->type == JVal::Str) out->arch_hint = v->str;
-    if (const JVal* v = root.get("hc"); v && v->type == JVal::Num) out->hc = (int64_t)v->num;
-    if (const JVal* v = root.get("scale"); v && v->type == JVal::Num) out->scale = (float)v->num;
+    if (const JVal* v = root.get("hc"); v && v->type == JVal::Num) {
+        const int64_t hc = (int64_t)v->num;
+        if (hc < 1 || hc > 64) return bad("policy hc out of range [1, 64]");
+        out->hc = hc;
+    }
+    if (const JVal* v = root.get("scale"); v && v->type == JVal::Num) {
+        if (!to_f32(v->num, &out->scale)) return bad("non-finite policy scale");
+    }
     if (const JVal* lr = root.get("layer_range"); lr && lr->type == JVal::Arr && lr->arr.size() == 2 &&
         lr->arr[0].type == JVal::Num && lr->arr[1].type == JVal::Num) {
         out->layer_first = (int32_t)lr->arr[0].num;
@@ -209,21 +253,40 @@ bool parse_policy_json(const std::string& text, BundlePolicy* out, std::string* 
     if (const JVal* cj = root.get("cast"); cj && cj->type == JVal::Obj) {
         if (const JVal* v = cj->get("router_layer"); v && v->type == JVal::Num)
             out->router_layer = (int32_t)v->num;
-        if (const JVal* v = cj->get("n_routes"); v && v->type == JVal::Num)
-            out->n_routes = (int32_t)v->num;
-        if (const JVal* v = cj->get("n_experts"); v && v->type == JVal::Num)
-            out->n_experts = (int32_t)v->num;
-        if (const JVal* v = cj->get("ood_rank"); v && v->type == JVal::Num)
-            out->ood_rank = (int32_t)v->num;
-        if (const JVal* v = cj->get("ood_max_dist"); v && v->type == JVal::Num)
-            out->ood_max_dist = (float)v->num;
-        if (const JVal* v = cj->get("min_margin"); v && v->type == JVal::Num)
-            out->min_margin = (float)v->num;
-        if (const JVal* r = cj->get("low_rank_rank"); r && r->type == JVal::Num)
-            out->low_rank_rank = (int32_t)r->num;
+        if (const JVal* v = cj->get("n_routes"); v && v->type == JVal::Num) {
+            const int32_t nr = (int32_t)v->num;
+            if (nr < 0 || nr > 16) return bad("policy cast.n_routes out of range [0, 16]");
+            out->n_routes = nr;
+        }
+        if (const JVal* v = cj->get("n_experts"); v && v->type == JVal::Num) {
+            const int32_t ne = (int32_t)v->num;
+            if (ne < 0 || ne > 16) return bad("policy cast.n_experts out of range [0, 16]");
+            out->n_experts = ne;
+        }
+        if (const JVal* v = cj->get("ood_rank"); v && v->type == JVal::Num) {
+            const int32_t orank = (int32_t)v->num;
+            if (orank < 0 || orank > 256) return bad("policy cast.ood_rank out of range [0, 256]");
+            out->ood_rank = orank;
+        }
+        if (const JVal* v = cj->get("ood_max_dist"); v && v->type == JVal::Num) {
+            if (!to_f32(v->num, &out->ood_max_dist)) return bad("non-finite cast.ood_max_dist");
+        }
+        if (const JVal* v = cj->get("min_margin"); v && v->type == JVal::Num) {
+            if (!to_f32(v->num, &out->min_margin)) return bad("non-finite cast.min_margin");
+        }
+        if (const JVal* r = cj->get("low_rank_rank"); r && r->type == JVal::Num) {
+            const int32_t lrr = (int32_t)r->num;
+            if (lrr < 0 || lrr > 8) return bad("policy cast.low_rank_rank out of range [0, 8]");
+            out->low_rank_rank = lrr;
+        }
         if (const JVal* rb = cj->get("router_bias"); rb && rb->type == JVal::Arr) {
-            for (const JVal& x : rb->arr)
-                if (x.type == JVal::Num) out->router_bias.push_back((float)x.num);
+            for (const JVal& x : rb->arr) {
+                if (x.type == JVal::Num) {
+                    float fv = 0.0f;
+                    if (!to_f32(x.num, &fv)) return bad("non-finite cast.router_bias");
+                    out->router_bias.push_back(fv);
+                }
+            }
         }
         if (const JVal* rm = cj->get("route_map"); rm && rm->type == JVal::Arr) {
             for (const JVal& row : rm->arr) {
@@ -237,7 +300,11 @@ bool parse_policy_json(const std::string& text, BundlePolicy* out, std::string* 
         if (!ea) ea = cj->get("expert_lowrank_alpha");
         if (ea && ea->type == JVal::Arr) {
             for (const JVal& x : ea->arr) {
-                if (x.type == JVal::Num) out->expert_alpha.push_back((float)x.num);
+                if (x.type == JVal::Num) {
+                    float fv = 0.0f;
+                    if (!to_f32(x.num, &fv)) return bad("non-finite cast.expert_alpha");
+                    out->expert_alpha.push_back(fv);
+                }
             }
         }
         if (const JVal* em = cj->get("expert_inject_mode"); em && em->type == JVal::Arr) {
@@ -248,10 +315,17 @@ bool parse_policy_json(const std::string& text, BundlePolicy* out, std::string* 
             for (const JVal& x : tc->arr) {
                 std::vector<float> row;
                 if (x.type == JVal::Num) {
-                    row.push_back((float)x.num);
+                    float fv = 0.0f;
+                    if (!to_f32(x.num, &fv)) return bad("non-finite cast.expert_target_cos");
+                    row.push_back(fv);
                 } else if (x.type == JVal::Arr) {
-                    for (const JVal& y : x.arr)
-                        if (y.type == JVal::Num) row.push_back((float)y.num);
+                    for (const JVal& y : x.arr) {
+                        if (y.type == JVal::Num) {
+                            float fv = 0.0f;
+                            if (!to_f32(y.num, &fv)) return bad("non-finite cast.expert_target_cos");
+                            row.push_back(fv);
+                        }
+                    }
                 }
                 out->expert_target_cos.push_back(std::move(row));
             }
@@ -385,12 +459,16 @@ bool parse_policy_json(const std::string& text, BundlePolicy* out, std::string* 
             out->entropy_backoff.ema_decay = (float)v->num;
     }
     if (const JVal* tg = root.get("token_gates"); tg && tg->type == JVal::Obj) {
-        if (const JVal* kp = tg->get("k_protos"); kp && kp->type == JVal::Num)
-            out->k_protos = (int32_t)kp->num;
+        if (const JVal* kp = tg->get("k_protos"); kp && kp->type == JVal::Num) {
+            const int32_t kv = (int32_t)kp->num;
+            if (kv < 1 || kv > 8) return bad("policy token_gates.k_protos out of range [1, 8]");
+            out->k_protos = kv;
+        }
         if (const JVal* smc = tg->get("use_stream_mean_cos"); smc && smc->type == JVal::Bool)
             out->use_stream_mean_cos = smc->b;
-        if (const JVal* sc = tg->get("scale"); sc && sc->type == JVal::Num)
-            out->tgate_scale = (float)sc->num;
+        if (const JVal* sc = tg->get("scale"); sc && sc->type == JVal::Num) {
+            if (!to_f32(sc->num, &out->tgate_scale)) return bad("non-finite token_gates.scale");
+        }
         if (const JVal* gl = tg->get("gate_layer"); gl && gl->type == JVal::Num)
             out->tgate_gate_layer = (int32_t)gl->num;
         if (const JVal* tlr = tg->get("layer_range"); tlr && tlr->type == JVal::Arr && tlr->arr.size() == 2) {
@@ -407,18 +485,26 @@ bool parse_policy_json(const std::string& text, BundlePolicy* out, std::string* 
                     if (lr->arr[0].type == JVal::Num) gp.layer_first = (int32_t)lr->arr[0].num;
                     if (lr->arr[1].type == JVal::Num) gp.layer_last  = (int32_t)lr->arr[1].num;
                 }
-                if (const JVal* v = gx.get("tau_lo"); v && v->type == JVal::Num) gp.tau_lo = (float)v->num;
-                if (const JVal* v = gx.get("tau_hi"); v && v->type == JVal::Num) gp.tau_hi = (float)v->num;
-                if (const JVal* v = gx.get("scale"); v && v->type == JVal::Num) gp.scale = (float)v->num;
-                if (const JVal* v = gx.get("sign"); v && v->type == JVal::Num) gp.sign = (float)v->num;
+                if (const JVal* v = gx.get("tau_lo"); v && v->type == JVal::Num) {
+                    if (!to_f32(v->num, &gp.tau_lo)) return bad("non-finite gate tau_lo");
+                }
+                if (const JVal* v = gx.get("tau_hi"); v && v->type == JVal::Num) {
+                    if (!to_f32(v->num, &gp.tau_hi)) return bad("non-finite gate tau_hi");
+                }
+                if (const JVal* v = gx.get("scale"); v && v->type == JVal::Num) {
+                    if (!to_f32(v->num, &gp.scale)) return bad("non-finite gate scale");
+                }
+                if (const JVal* v = gx.get("sign"); v && v->type == JVal::Num) {
+                    if (!to_f32(v->num, &gp.sign)) return bad("non-finite gate sign");
+                }
                 if (const JVal* v = gx.get("phase_mask"); v && v->type == JVal::Num) gp.phase_mask = (int32_t)v->num;
                 if (const JVal* v = gx.get("inject_mode"); v && v->type == JVal::Str) gp.inject_mode = v->str;
                 if (const JVal* v = gx.get("target_cos"); v && v->type == JVal::Num) {
-                    gp.target_cos = (float)v->num;
+                    if (!to_f32(v->num, &gp.target_cos)) return bad("non-finite gate target_cos");
                     gp.has_target_cos = true;
                 }
                 if (const JVal* v = gx.get("target_proj"); v && v->type == JVal::Num) {
-                    gp.target_proj = (float)v->num;
+                    if (!to_f32(v->num, &gp.target_proj)) return bad("non-finite gate target_proj");
                     gp.has_target_proj = true;
                 }
                 out->token_gates.push_back(std::move(gp));
@@ -453,10 +539,11 @@ bool parse_policy_json(const std::string& text, BundlePolicy* out, std::string* 
                 pp.skip_answer         = true;
                 pp.skip_think_steering = true;
             }
-            if (const JVal* v = kv.second.get("alpha_scale"); v && v->type == JVal::Num)
-                pp.alpha_scale = (float)v->num;
-            else if (const JVal* v = kv.second.get("scale"); v && v->type == JVal::Num)
-                pp.alpha_scale = (float)v->num;
+            if (const JVal* v = kv.second.get("alpha_scale"); v && v->type == JVal::Num) {
+                if (!to_f32(v->num, &pp.alpha_scale)) return bad("non-finite profile alpha_scale");
+            } else if (const JVal* v = kv.second.get("scale"); v && v->type == JVal::Num) {
+                if (!to_f32(v->num, &pp.alpha_scale)) return bad("non-finite profile scale");
+            }
             if (const JVal* te = kv.second.get("think_exit"); te && te->type == JVal::Obj) {
                 pp.has_think_exit = true;
                 if (const JVal* v = te->get("min_think_tokens"); v && v->type == JVal::Num)
@@ -758,6 +845,23 @@ int parse_bytes(std::vector<uint8_t> bytes, const std::string& label,
         out->tensors.push_back(std::move(te));
     }
 
+    /* 4. Reject overlapping tensor payload intervals (parity with ocast_cli.py verify). */
+    if (out->tensors.size() > 1) {
+        std::vector<size_t> order(out->tensors.size());
+        for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+        std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+            return out->tensors[a].data_offset < out->tensors[b].data_offset;
+        });
+        for (size_t k = 1; k < order.size(); ++k) {
+            const auto& prev = out->tensors[order[k - 1]];
+            const auto& cur  = out->tensors[order[k]];
+            if (cur.data_offset < prev.data_offset + prev.byte_size) {
+                return fail("ocast " + label + ": overlapping tensor payloads between '" +
+                            prev.name + "' and '" + cur.name + "'");
+            }
+        }
+    }
+
     out->raw = std::move(bytes);
     return 0;
 }
@@ -789,7 +893,7 @@ int read_tensor_f32(const BundleFile& f, const TensorEntry& t,
                     std::vector<float>* out, std::string* err) {
     if (!out) return -1;
     const uint64_t n = t.numel();
-    if (t.data_offset + t.byte_size > f.raw.size()) {
+    if (t.data_offset > f.raw.size() || t.byte_size > f.raw.size() - t.data_offset) {
         if (err) *err = "ocast: tensor '" + t.name + "' exceeds buffer bounds";
         return -1;
     }

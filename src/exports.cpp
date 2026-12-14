@@ -106,7 +106,9 @@ const RadKernelInfo* rad_kernel_at(int i) {
     return (i >= 0 && i < OPENCAST_N_OPS) ? &host[i] : nullptr;
 }
 
-/* Re-export `r4d_cast_think_exit_bias` for engines that resolve it via `dlsym`. */
+/* Re-export `r4d_cast_think_exit_bias` ONLY for HIP device builds so a host-only plugin
+ * loaded ahead of a device plugin cannot bind a CPU function to device-memory logits. */
+#if defined(OCAST_WITH_HIP) || defined(OPENCAST_HAVE_HIP)
 extern "C" __attribute__((visibility("default")))
 int r4d_cast_think_exit_bias(float* logits, int64_t width,
                              const int32_t* rows, const int32_t* cols,
@@ -114,3 +116,4 @@ int r4d_cast_think_exit_bias(float* logits, int64_t width,
                              RadStream stream) {
     return ocast_think_exit_bias(logits, width, rows, cols, boosts, count, stream);
 }
+#endif
