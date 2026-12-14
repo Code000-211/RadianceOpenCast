@@ -732,7 +732,8 @@ extern "C" int ocast_hc_token_gate_add_host(const RadArgs* a, RadStream) {
     const int64_t hc        = p_int(a, "hc", 1);
     const int64_t n_gates   = p_int(a, "n_gates", 0);
     const int64_t gate_mask = p_int(a, "gate_mask", -1);
-    const double  tscale    = p_f64(a, "scale", 1.0);
+    double        tscale    = p_f64(a, "scale", 1.0);
+    if (bi) tscale *= (double)bi->alpha_scale;
     if (n <= 0 || hc < 1 || n_gates < 1 || n_gates > RAD_CONTROL_VECTOR_MAX_TOKEN_GATES)
         return RAD_E_INVAL;
 
@@ -816,7 +817,8 @@ extern "C" int ocast_hc_cast_tgate_add_host(const RadArgs* a, RadStream) {
     const int64_t lr_rank   = (bi && bi->d_v) ? (int64_t)bi->lr_rank : p_int(a, "lr_rank", 0);
     double        sc        = p_f64(a, "scale", 1.0);
     if (bi) sc *= (double)bi->alpha_scale;
-    const double  tsc       = p_f64(a, "tscale", 1.0);
+    double        tsc       = p_f64(a, "tscale", 1.0);
+    if (bi) tsc *= (double)bi->alpha_scale;
     const int32_t gate_mask = (int32_t)p_int(a, "gate_mask", -1);
     if (n <= 0 || hc < 1 || n_routes < 1 || n_routes > 16 ||
         n_experts < 1 || n_experts > 16 || max_slots < 1 ||

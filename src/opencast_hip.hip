@@ -1206,7 +1206,10 @@ extern "C" int ocast_hc_token_gate_add_hip(const RadArgs* a, RadStream stream) {
     const int64_t hc        = p_int(a, "hc", 0);
     const int     n_gates   = (int)p_int(a, "n_gates", 0);
     const int     gate_mask = (int)p_int(a, "gate_mask", -1);
-    const float   scale     = (float)p_f64(a, "scale", 1.0);
+    float         scale     = (float)p_f64(a, "scale", 1.0);
+    if (bi && bi->d_tv) {
+        scale *= bi->alpha_scale;
+    }
     if (n <= 0 || hc < 1 || n_gates < 1 || n_gates > RAD_CONTROL_VECTOR_MAX_TOKEN_GATES)
         return RAD_E_INVAL;
 
@@ -1275,9 +1278,12 @@ extern "C" int ocast_hc_cast_tgate_add_hip(const RadArgs* a, RadStream stream) {
     const int     gate_mask = (int)p_int(a, "gate_mask", -1);
     const int     lr_rank   = (bi && bi->d_v) ? bi->lr_rank : (int)p_int(a, "lr_rank", 0);
     float         scale     = (float)p_f64(a, "scale", 1.0);
-    const float   tscale    = (float)p_f64(a, "tscale", 1.0);
+    float         tscale    = (float)p_f64(a, "tscale", 1.0);
     if (bi && bi->d_v) {
         scale *= bi->alpha_scale;
+    }
+    if (bi && bi->d_tv) {
+        tscale *= bi->alpha_scale;
     }
     if (n <= 0 || hc < 1 || n_routes < 1 || n_routes > 16 ||
         n_experts < 1 || n_experts > 16 || max_slots < 1 ||

@@ -558,8 +558,9 @@ DeviceBundle* get_or_upload_device_bundle(int dev) {
                         tcos = (cast_li >= 0 && cast_li < (int32_t)row.size()) ? row[cast_li] : row[0];
                     }
                     const float ealpha = (e < (int32_t)pol.expert_alpha.size()) ? pol.expert_alpha[e] : 0.06f;
-                    /* Kernel ecfg layout: [mode, target (alpha_eff for mode==4, target_cos for mode==2/3), is_cos, active]. */
-                    const float target = (mode == 4) ? (ealpha * g_rt_bundle.profile.alpha_scale)
+                    /* Kernel ecfg layout: [mode, target (ealpha for mode==4, target_cos for mode==2/3), is_cos, active].
+                     * Profile alpha_scale is applied once at launch via bi->alpha_scale (avoiding alpha_scale^2). */
+                    const float target = (mode == 4) ? ealpha
                                                      : ((mode == 2 || mode == 3) ? tcos : 0.0f);
                     const float is_cos = (mode == 2 || mode == 3) ? 1.0f : 0.0f;
                     ecfg[e * 4 + 0] = (float)mode;
