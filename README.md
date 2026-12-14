@@ -80,6 +80,24 @@ python3 python/ocast_cli.py verify control-vector.ocast
 python3 python/ocast_cli.py set-default-profile control-vector.ocast fast -o control-vector-fast.ocast
 ```
 
+## LoRA-to-Control-Vector Distillation (`python/lora_to_cvec.py`)
+
+Standalone PyTorch + HuggingFace (`torch`, `transformers`, `peft`, `numpy`) trainer that distills any PEFT LoRA adapter into `.ocast` v1 bundles and/or Stock Radiance 2.7.0+ `.gguf` + `.json` sidecars (supporting both `hc=1` and Hyper-Connection `hc>1` models):
+
+```bash
+# Run CPU-only synthetic self-test (no model download or GPU required)
+python3 python/lora_to_cvec.py --dry-run-synthetic
+
+# Distill a PEFT LoRA adapter via mean_diff, inc_diff, and Top-K forward KL (topk_kd)
+python3 python/lora_to_cvec.py \
+  --model-dir /path/to/base-hf-model \
+  --adapter-dir /path/to/peft-lora \
+  --calib-jsonl /path/to/calib.jsonl \
+  --layers 15-35 --hc 4 --arch-hint qwen4exp \
+  --methods mean_diff,inc_diff,topk_kd \
+  --export-format both --out-dir ./distilled_cvec
+```
+
 ## `.ocast` v1 Binary Layout
 
 | Section | Offset | Size | Details |
