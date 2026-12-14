@@ -5,6 +5,10 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+  set(CMAKE_BUILD_TYPE "Release" CACHE STRING "Build type (Release required for static-stack HIP kernels)" FORCE)
+endif()
+
 option(OPENCAST_WITH_HIP "Build ROCm/HIP device kernels (gfx11/gfx12)" ON)
 option(OPENCAST_BUILD_TESTS "Build standalone CTest unit tests" ON)
 set(RADIANCE_SRC_DIR "" CACHE PATH "Path to Radiance source tree (fallback when find_package(radiance) is not used)")
