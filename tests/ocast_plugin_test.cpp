@@ -818,6 +818,111 @@ void test_host_v2_runtime_rho_sscale_ans_scale_and_skip_flags() {
     }
 }
 
+void test_fp64_orthogonal_geodesic_mode3() {
+    /* Verify FP64 orthogonal-residual geodesic steering (mode == 3):
+     * 1. Exact algebraic equivalence with SLERP on normal angles (alpha < 1 and alpha == 1).
+     * 2. Near-antiparallel stability (sin_theta = 1e-4, c ~ -0.999999995) with zero cancellation.
+     * 3. Exact identity when c0 >= c_star, 100x scale invariance, and v2 rho preservation. */
+    const int64_t n = 16, hc = 2, X = 1, R = 1, ms = 4;
+
+    auto run_mode3 = [&](std::vector<float>& h, const std::vector<float>& dir,
+                         float target, int is_cos, float scale,
+                         const std::vector<float>* rho_v = nullptr,
+                         const std::vector<float>* ss_v = nullptr) {
+        std::vector<int32_t> on = { 4 }; /* slot 0, phase 4 */
+        std::vector<int32_t> seq_route(ms, 0);
+        std::vector<int32_t> rmap = { 0, 0, 0 };
+        std::vector<float> ecfg = { 3.0f, target, (float)is_cos, 1.0f };
+        std::vector<RadTensor> ins = {
+            make_t(h.data(),         RAD_F32, 1, hc * n),
+            make_t(const_cast<float*>(dir.data()), RAD_F32, X * hc * n),
+            make_t(on.data(),        RAD_I32, 1),
+            make_t(seq_route.data(), RAD_I32, ms),
+            make_t(rmap.data(),      RAD_I32, R * 3),
+            make_t(ecfg.data(),      RAD_F32, X * 4),
+        };
+        if (rho_v || ss_v) {
+            std::vector<float> dummy(1, 0.0f);
+            static std::vector<float> s_dummy_u(1, 0.0f), s_dummy_v(1, 0.0f), s_dummy_b(1, 0.0f);
+            ins.push_back(make_t(s_dummy_u.data(), RAD_F32, 1));
+            ins.push_back(make_t(s_dummy_v.data(), RAD_F32, 1));
+            ins.push_back(make_t(s_dummy_b.data(), RAD_F32, 1));
+            ins.push_back(rho_v ? make_t(const_cast<float*>(rho_v->data()), RAD_F32, X * hc)
+                                : RadTensor{});
+            ins.push_back(ss_v  ? make_t(const_cast<float*>(ss_v->data()),  RAD_F32, X * hc)
+                                : RadTensor{});
+        }
+        RadParam params[8] = {
+            pi("M", 1), pi("n", n), pi("hc", hc), pi("n_routes", R),
+            pi("n_experts", X), pi("max_slots", ms), pf("scale", (double)scale), ps("dtype", "f32"),
+        };
+        RadArgs a{};
+        a.t = ins.data(); a.n_t = (int)ins.size();
+        a.p = params;     a.n_p = 8;
+        CHECK(ocast_hc_cast_add_host(&a, nullptr) == RAD_OK);
+    };
+
+    /* Case A: Near-antiparallel (sin_theta = 1e-4, c0 ~ -0.999999995) + 100x scale invariance. */
+    {
+        std::vector<float> h((size_t)(hc * n), 0.0f);
+        h[0] = -1.0f;   h[1] = 1e-4f;
+        h[n] = -100.0f; h[n + 1] = 1e-2f;
+        std::vector<float> dir((size_t)(X * hc * n), 0.0f);
+        dir[0] = 1.0f;
+        dir[n] = 1.0f;
+        run_mode3(h, dir, 0.5f, 1, 1.0f);
+
+        double n0 = 0.0, n1 = 0.0;
+        for (int64_t i = 0; i < n; ++i) {
+            n0 += (double)h[(size_t)i] * h[(size_t)i];
+            n1 += (double)h[(size_t)(n + i)] * h[(size_t)(n + i)];
+        }
+        const double L0 = std::sqrt(n0), L1 = std::sqrt(n1);
+        CHECK_NEAR(L0, std::hypot(1.0, 1e-4), 1e-5);
+        CHECK_NEAR(L1, std::hypot(100.0, 1e-2), 1e-3);
+        /* Achieved cosine must hit c_star = 0.5 exactly without 1/sin_theta blowup! */
+        CHECK_NEAR((double)h[0] / L0, 0.5, 1e-5);
+        CHECK_NEAR((double)h[n] / L1, 0.5, 1e-5);
+        CHECK_NEAR((double)h[1] / L0, std::sqrt(0.75), 1e-5);
+        CHECK_NEAR((double)h[n + 1] / L1, std::sqrt(0.75), 1e-5);
+    }
+
+    /* Case B: Partial angular interpolation (alpha = ||d|| = 0.5) & exact SLERP equivalence. */
+    {
+        std::vector<float> h((size_t)(hc * n), 0.0f);
+        h[0] = 0.0f; h[1] = 2.0f; /* orthogonal to dir -> theta0 = pi/2 */
+        h[n] = 0.8f; h[n + 1] = 0.6f; /* c0 = 0.8 >= c_star = 0.5 -> exact identity */
+        const auto h_orig = h;
+        std::vector<float> dir((size_t)(X * hc * n), 0.0f);
+        dir[0] = 0.5f; /* ||d|| = 0.5 -> alpha = 0.5 */
+        dir[n] = 1.0f;
+        run_mode3(h, dir, 0.5f, 1, 1.0f);
+
+        /* Stream 0: theta0 = pi/2, theta1 = pi/3, alpha = 0.5 -> theta = 5*pi/12. */
+        const double exp_th = (M_PI / 2.0) - 0.5 * ((M_PI / 2.0) - std::acos(0.5));
+        CHECK_NEAR(h[0], 2.0 * std::cos(exp_th), 1e-5);
+        CHECK_NEAR(h[1], 2.0 * std::sin(exp_th), 1e-5);
+        /* Stream 1: c0 >= c_star -> bit-exact untouched. */
+        CHECK(h[n] == h_orig[n] && h[n + 1] == h_orig[n + 1]);
+    }
+
+    /* Case C: .ocast v2 rho = 1.12 and stream_scale = 0.0 compatibility with mode == 3. */
+    {
+        std::vector<float> h((size_t)(hc * n), 0.0f);
+        h[0] = 0.0f; h[1] = 1.0f;
+        h[n] = 0.0f; h[n + 1] = 1.0f;
+        const auto h_orig = h;
+        std::vector<float> dir((size_t)(X * hc * n), 0.0f);
+        dir[0] = 1.0f; dir[n] = 1.0f;
+        std::vector<float> rho_v = { 1.12f, 1.0f };
+        std::vector<float> ss_v  = { 1.0f,  0.0f };
+        run_mode3(h, dir, 0.5f, 1, 1.0f, &rho_v, &ss_v);
+        CHECK_NEAR(std::hypot((double)h[0], (double)h[1]), 1.12, 1e-5);
+        CHECK_NEAR(h[0] / 1.12, 0.5, 1e-5);
+        CHECK(h[n] == h_orig[n] && h[n + 1] == h_orig[n + 1]);
+    }
+}
+
 }  /* namespace */
 
 int main(int argc, char** argv) {
@@ -829,6 +934,7 @@ int main(int argc, char** argv) {
     test_dlopen_plugin_abi49();
     test_ocast_v2_extensions();
     test_host_v2_runtime_rho_sscale_ans_scale_and_skip_flags();
+    test_fp64_orthogonal_geodesic_mode3();
 
     if (argc > 1 && argv[1] && argv[1][0]) {
         test_multiband_bundle_and_device_schedule(argv[1]);
