@@ -373,9 +373,26 @@ void test_dlopen_plugin_abi49() {
     auto r4d_bias  = dlsym(dl, "r4d_cast_think_exit_bias");
     CHECK(abi_fn != nullptr && abi_fn() == RAD_ABI_VERSION);
     CHECK(info_fn != nullptr && std::strcmp(info_fn()->name, "opencast") == 0);
-    CHECK(scnt_fn != nullptr && scnt_fn() == 5);
-    CHECK(kcnt_fn != nullptr && kcnt_fn() >= 5);
+    CHECK(scnt_fn != nullptr && scnt_fn() == 6);
+    CHECK(kcnt_fn != nullptr && kcnt_fn() >= 6);
     CHECK(kat_fn != nullptr && kat_fn(0) != nullptr && kat_fn(0)->priority == 200);
+    if (kat_fn && kcnt_fn) {
+        const RadKernelInfo* pid_k = nullptr;
+        for (int i = 0; i < kcnt_fn(); ++i) {
+            const RadKernelInfo* k = kat_fn(i);
+            if (k && std::strcmp(k->op, "hc_token_gate_pid") == 0) { pid_k = k; break; }
+        }
+        CHECK(pid_k != nullptr && pid_k->priority == 200 && pid_k->opd_shape != nullptr);
+        if (pid_k && pid_k->opd_shape) {
+            RadParam pp[] = { pi("M", 4), pi("n_gates", 6), pi("max_slots", 16), pi("pid_hist", 65) };
+            for (int opd = 0; opd < 7; ++opd) {
+                RadOpdDesc d{};
+                CHECK(pid_k->opd_shape(pp, 4, opd, &d) == RAD_OK);
+                if (opd == 4) CHECK((d.flags & RAD_OPD_F_IDX_CU) != 0);
+                if (opd == 6) CHECK(d.rank == 4 && d.shape[0] == 16 && d.shape[1] == 6 && d.shape[2] == 65 && d.shape[3] == 2);
+            }
+        }
+    }
     CHECK(bias_fn != nullptr && r4d_bias != nullptr);
     dlclose(dl);
 #endif
@@ -818,6 +835,244 @@ void test_host_v2_runtime_rho_sscale_ans_scale_and_skip_flags() {
     }
 }
 
+void test_host_v62_pid_attenuation_and_loop_breaker() {
+    ocast_host_reset_plugin_state();
+    const int64_t n = 16, hc = 2, hn = hc * n, G = 1, ms = 4, ph = 65;
+
+    /* Setup g0 loop_brake: kp=0.65, ki=0.25, kd=0.10, gamma=0.90, i_max=2.0 */
+    std::vector<float> gtbl((size_t)(2 * G * hn), 0.0f);
+    gtbl[(size_t)hn + 0] = 1.0f; /* prototype along stream 0 dim 0 */
+    std::vector<float> gcfg = { 0.10f, 0.70f, 1.0f, 1.0f, 3.0f }; /* tau_lo=0.1, tau_hi=0.7, scale=1, sign=1, pmask=3 (<think>) */
+    std::vector<float> pid_cfg = { 0.65f, 0.25f, 0.10f, 0.90f, 2.0f };
+    std::vector<float> pid_state((size_t)(ms * G * ph * 2), 0.0f);
+
+    auto step_eval_and_pid = [&](const std::vector<float>& h_rows,
+                                 const std::vector<int32_t>& on_rows,
+                                 int32_t n_acc,
+                                 std::vector<float>* out_rg) {
+        const int64_t M = (int64_t)on_rows.size();
+        out_rg->assign((size_t)(M * G), 0.0f);
+        RadTensor te[5] = {
+            make_t(const_cast<float*>(h_rows.data()), RAD_F32, M, hn),
+            make_t(gtbl.data(),                       RAD_F32, 2 * G * hn),
+            make_t(gcfg.data(),                       RAD_F32, G, 5),
+            make_t(const_cast<int32_t*>(on_rows.data()), RAD_I32, M),
+            make_t(out_rg->data(),                    RAD_F32, M, G),
+        };
+        RadParam pe[6] = {
+            pi("M", M), pi("n", n), pi("hc", hc), pi("n_gates", G),
+            ps("dtype", "f32"), pi("raw_mode", 1),
+        };
+        RadArgs ae{}; ae.t = te; ae.n_t = 5; ae.p = pe; ae.n_p = 6;
+        CHECK(ocast_hc_token_gate_eval_host(&ae, nullptr) == RAD_OK);
+
+        int32_t cu[2] = { 0, (int32_t)M };
+        int32_t acc[1] = { n_acc };
+        RadTensor tp[7] = {
+            make_t(out_rg->data(),                    RAD_F32, M, G),
+            make_t(pid_cfg.data(),                    RAD_F32, G, 5),
+            make_t(gcfg.data(),                       RAD_F32, G, 5),
+            make_t(const_cast<int32_t*>(on_rows.data()), RAD_I32, M),
+            make_t(cu,                                RAD_I32, 2),
+            make_t(acc,                               RAD_I32, 1),
+            make_t(pid_state.data(),                  RAD_F32, ms * G * ph * 2),
+        };
+        RadParam pp[4] = {
+            pi("M", M), pi("n_gates", G), pi("max_slots", ms), pi("pid_hist", ph),
+        };
+        RadArgs ap{}; ap.t = tp; ap.n_t = 7; ap.p = pp; ap.n_p = 4;
+        CHECK(ocast_hc_token_gate_pid_host(&ap, nullptr) == RAD_OK);
+    };
+
+    /* A. 200 non-looping <think> steps: host PID u = 0.65*e + 0.25*I + 0.10*de MUST stay <= 1.25 < 1.35. */
+    float prev_e_host = 0.0f;
+    for (int t = 0; t < 200; ++t) {
+        std::vector<float> h((size_t)hn, 0.0f);
+        const float ang = 0.173f * (float)t + 0.031f * (float)(t * t % 97);
+        h[0] = std::cos(ang) * (1.0f + 0.2f * (float)(t % 7));
+        h[1] = std::sin(ang) * (1.0f + 0.3f * (float)(t % 5));
+        h[2] = 0.37f * (float)((t * 13) % 19);
+        const int32_t flg = (1 << 20) | ((t == 0) ? 0x10 : 0) | 3; /* slot 0, phase 3 */
+        std::vector<float> rg;
+        step_eval_and_pid(h, { flg }, 1, &rg);
+        const float I_val = pid_state[0];
+        const float e_val = pid_state[1];
+        const float u_host = 0.65f * e_val + 0.25f * I_val + 0.10f * (e_val - prev_e_host);
+        prev_e_host = e_val;
+        CHECK(I_val <= 2.0001f && e_val <= 1.0001f);
+        CHECK(u_host < 1.35f);
+    }
+
+    /* B. SpecDec rollback: 14 identical p=1 tokens (like Python indentation) + rejected drafts MUST NOT trigger,
+     *    whereas 20 committed identical p=1 stall tokens MUST trigger. */
+    {
+        std::vector<float> h_stall((size_t)hn, 0.0f);
+        h_stall[0] = 0.5f; h_stall[1] = 0.866f;
+        /* Reset turn (t=0) + 13 more = 14 identical tokens (< 20 min_reps for p=1). */
+        for (int t = 0; t < 14; ++t) {
+            const int32_t flg = (1 << 20) | ((t == 0) ? 0x10 : 0) | 3;
+            std::vector<float> rg;
+            step_eval_and_pid(h_stall, { flg }, 1, &rg);
+            CHECK(pid_state[1] <= 1.0f);
+        }
+        /* Propose 8 identical draft tokens (would reach 22 if all committed!), then reject 7 (n_acc=1 -> 15 committed). */
+        {
+            std::vector<float> h8((size_t)(8 * hn), 0.0f);
+            std::vector<int32_t> on8(8, (1 << 20) | 3);
+            for (int j = 0; j < 8; ++j) { h8[(size_t)(j * hn + 0)] = 0.5f; h8[(size_t)(j * hn + 1)] = 0.866f; }
+            std::vector<float> rg8;
+            step_eval_and_pid(h8, on8, 1, &rg8);
+            /* Next step commits only n_acc=1 from that 8-token draft and switches to a different vector -> NO loop! */
+            std::vector<float> h_diff((size_t)hn, 0.0f);
+            h_diff[0] = -0.8f; h_diff[3] = 1.2f;
+            std::vector<float> rg1;
+            step_eval_and_pid(h_diff, { (1 << 20) | 3 }, 1, &rg1);
+            CHECK(pid_state[1] <= 1.0f);
+        }
+    }
+
+    /* C. Periodic 8-token <think> loop ("Issuing. Going. Writing. Here." x 6 = 48 tokens) -> u = 2.25 >= 1.40! */
+    {
+        for (int t = 0; t < 48; ++t) {
+            const int phase_k = t % 8;
+            std::vector<float> h((size_t)hn, 0.0f);
+            const float ang = 0.785398f * (float)phase_k;
+            h[0] = std::cos(ang);
+            h[1] = std::sin(ang);
+            h[2 + (phase_k % 4)] = 0.5f * (float)(phase_k + 1);
+            const int32_t flg = (1 << 20) | ((t == 0) ? 0x10 : 0) | 3;
+            std::vector<float> rg;
+            step_eval_and_pid(h, { flg }, 1, &rg);
+            if (t < 47) {
+                CHECK(pid_state[1] <= 1.0f);
+            } else {
+                /* 48th token completes 6 x 8-token loop -> pid_state spikes to (2.5, 2.5), u = 2.25 >= 1.40! */
+                CHECK_NEAR(pid_state[0], 2.5f, 1e-5);
+                CHECK_NEAR(pid_state[1], 2.5f, 1e-5);
+                const float u_spike = 0.65f * pid_state[1] + 0.25f * pid_state[0];
+                CHECK(u_spike >= 1.40f);
+                /* And row_gates steering itself remains bounded in [0, 1]! */
+                CHECK(rg[0] >= 0.0f && rg[0] <= 1.0001f);
+            }
+        }
+        /* Next non-looping step must sanitize (2.5, 2.5) back to clean steering without NaN or >1 alpha. */
+        std::vector<float> h_break((size_t)hn, 0.0f);
+        h_break[5] = 3.0f;
+        std::vector<float> rg_after;
+        step_eval_and_pid(h_break, { (1 << 20) | 3 }, 1, &rg_after);
+        CHECK(std::isfinite(rg_after[0]) && rg_after[0] >= 0.0f && rg_after[0] <= 1.0001f);
+        CHECK(pid_state[1] <= 1.0f);
+    }
+
+    /* D. >64k long-context attenuation (1.0 at <=64k, 0.625 at 128k, 0.25 at >=192k) + OOD attenuation. */
+    {
+        ocast_host_reset_plugin_state();
+        ocast::BoundOpInstance bi{};
+        int32_t spos[OPENCAST_MAX_PLUGIN_SLOTS] = {};
+        int32_t sprop[OPENCAST_MAX_PLUGIN_SLOTS] = {};
+        float   sood[OPENCAST_MAX_PLUGIN_SLOTS];
+        for (int i = 0; i < OPENCAST_MAX_PLUGIN_SLOTS; ++i) sood[i] = 1.0f;
+        bi.primary_pid_gate = 0;
+        bi.loop_pid_gate    = 0;
+        bi.d_slot_pos       = spos;
+        bi.d_slot_proposed  = sprop;
+        bi.d_slot_ood_scale = sood;
+
+        std::vector<float> id_pid_cfg = { 1.0f, 0.0f, 0.0f, 0.0f, 0.0f }; /* identity PID: u_t = e_t */
+        auto eval_pid_at_pos = [&](int32_t pos_val, float ood_val) -> float {
+            spos[0]  = pos_val;
+            sprop[0] = 0;
+            sood[0]  = ood_val;
+            float rg_cell = 0.80f;
+            int32_t on1 = (1 << 20) | 3; /* no 0x10 reset */
+            int32_t cu[2] = { 0, 1 };
+            int32_t acc[1] = { 1 };
+            RadTensor tp[7] = {
+                make_t(&rg_cell,         RAD_F32, 1, 1),
+                make_t(id_pid_cfg.data(), RAD_F32, 1, 5),
+                make_t(gcfg.data(),      RAD_F32, 1, 5),
+                make_t(&on1,             RAD_I32, 1),
+                make_t(cu,               RAD_I32, 2),
+                make_t(acc,              RAD_I32, 1),
+                make_t(pid_state.data(), RAD_F32, ms * 1 * ph * 2),
+            };
+            RadParam pp[4] = { pi("M", 1), pi("n_gates", 1), pi("max_slots", ms), pi("pid_hist", ph) };
+            RadArgs ap{}; ap.t = tp; ap.n_t = 7; ap.p = pp; ap.n_p = 4; ap.instance = &bi;
+            CHECK(ocast_hc_token_gate_pid_host(&ap, nullptr) == RAD_OK);
+            return rg_cell;
+        };
+
+        CHECK_NEAR(eval_pid_at_pos(32768,  1.0f), 0.80f * 1.000f, 1e-5);
+        CHECK_NEAR(eval_pid_at_pos(65536,  1.0f), 0.80f * 1.000f, 1e-5);
+        CHECK_NEAR(eval_pid_at_pos(131072, 1.0f), 0.80f * 0.625f, 1e-5);
+        CHECK_NEAR(eval_pid_at_pos(196608, 1.0f), 0.80f * 0.250f, 1e-5);
+        CHECK_NEAR(eval_pid_at_pos(250000, 1.0f), 0.80f * 0.250f, 1e-5);
+        CHECK_NEAR(eval_pid_at_pos(32768,  0.5f), 0.80f * 0.500f, 1e-5);
+
+        /* Also verify expert steering in ocast_hc_cast_add_host honors d_slot_pos >64k attenuation! */
+        auto run_expert_at_pos = [&](int32_t pos_val) -> float {
+            spos[0] = pos_val;
+            sood[0] = 1.0f;
+            std::vector<float> h_exp((size_t)hn, 0.0f);
+            h_exp[0] = 1.0f;
+            std::vector<float> v_exp((size_t)hn, 0.0f);
+            v_exp[1] = 1.0f;
+            int32_t on_exp = (1 << 20) | 4;
+            int32_t sr_exp[4] = { 0, 0, 0, 0 };
+            int32_t rm_exp[3] = { 0, 0, 0 };
+            float   ec_exp[4] = { 0.0f, 0.0f, 0.0f, 1.0f }; /* additive mode 0 */
+            bi.d_v    = v_exp.data();
+            bi.d_ecfg = ec_exp;
+            RadTensor ta[5] = {
+                make_t(h_exp.data(), RAD_F32, 1, hn),
+                make_t(v_exp.data(), RAD_F32, hn),
+                make_t(&on_exp,      RAD_I32, 1),
+                make_t(sr_exp,       RAD_I32, 4),
+                make_t(rm_exp,       RAD_I32, 3),
+            };
+            RadParam pa[8] = {
+                pi("M", 1), pi("n", n), pi("hc", hc), pi("n_routes", 1),
+                pi("n_experts", 1), pi("max_slots", 4), pf("scale", 1.0), ps("dtype", "f32"),
+            };
+            RadArgs aa{}; aa.t = ta; aa.n_t = 5; aa.p = pa; aa.n_p = 8; aa.instance = &bi;
+            CHECK(ocast_hc_cast_add_host(&aa, nullptr) == RAD_OK);
+            return h_exp[1];
+        };
+        CHECK_NEAR(run_expert_at_pos(16384),  1.000f, 1e-5);
+        CHECK_NEAR(run_expert_at_pos(131072), 0.625f, 1e-5);
+        CHECK_NEAR(run_expert_at_pos(220000), 0.250f, 1e-5);
+
+        /* Also verify ocast_hc_cast_route_host writes smooth OOD attenuation into d_slot_ood_scale! */
+        std::vector<float> h_rt((size_t)hn, 0.0f);
+        h_rt[0] = 3.0f; h_rt[1] = 4.0f; /* orthogonal dim 1 has norm 4, total norm 5 -> ood_dist = 4/5 = 0.80 */
+        std::vector<float> rtbl((size_t)(2 * hn + 1), 0.0f);
+        rtbl[(size_t)hn + 0] = 1.0f;
+        std::vector<float> ood_b((size_t)hn, 0.0f);
+        ood_b[0] = 1.0f; /* rank-1 in-distribution basis along dim 0 */
+        int32_t on_rt = (1 << 20) | 1; /* slot 0, phase 1 (route) */
+        int32_t sr_rt[4] = { -1, -1, -1, -1 };
+        sood[0] = 1.0f;
+        RadTensor trt[5] = {
+            make_t(h_rt.data(),  RAD_F32, 1, hn),
+            make_t(rtbl.data(),  RAD_F32, 2 * hn + 1),
+            make_t(&on_rt,       RAD_I32, 1),
+            make_t(sr_rt,        RAD_I32, 4),
+            make_t(ood_b.data(), RAD_F32, 1, hn),
+        };
+        /* With ood_dist = 0.80 and ood_max_dist = 2.0/3.0 (~0.6667): 0.80 = 1.20 * ood_max_dist (midpoint -> 0.625)! */
+        RadParam prt[9] = {
+            pi("M", 1), pi("n", n), pi("hc", hc), pi("n_routes", 1), pi("max_slots", 4),
+            pf("min_margin", 0.0), ps("dtype", "f32"), pi("ood_rank", 1), pf("ood_max_dist", 2.0 / 3.0),
+        };
+        RadArgs art{}; art.t = trt; art.n_t = 5; art.p = prt; art.n_p = 9; art.instance = &bi;
+        CHECK(ocast_hc_cast_route_host(&art, nullptr) == RAD_OK);
+        CHECK(sr_rt[0] == -1);
+        CHECK_NEAR(sood[0], 0.625f, 1e-4);
+    }
+
+    ocast_host_reset_plugin_state();
+}
+
 }  /* namespace */
 
 int main(int argc, char** argv) {
@@ -829,6 +1084,7 @@ int main(int argc, char** argv) {
     test_dlopen_plugin_abi49();
     test_ocast_v2_extensions();
     test_host_v2_runtime_rho_sscale_ans_scale_and_skip_flags();
+    test_host_v62_pid_attenuation_and_loop_breaker();
 
     if (argc > 1 && argv[1] && argv[1][0]) {
         test_multiband_bundle_and_device_schedule(argv[1]);

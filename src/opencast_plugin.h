@@ -5,7 +5,10 @@
 #include "opencast_kernels.h"
 #include "rad_abi.h"
 
-#define OPENCAST_N_OPS 5
+#define OPENCAST_N_OPS 6
+#define OPENCAST_MAX_PLUGIN_SLOTS 4096
+#define OPENCAST_LOOP_RING_LEN 128
+#define OPENCAST_MAX_ROW_FP 65536
 
 int                  opencast_schema_count();
 const RadOpSchema*   opencast_schema_at(int i);
@@ -26,18 +29,20 @@ struct RuntimeBundle {
 
 /* Per-op, per-layer GPU pointer table passed through RadArgs::instance on stock Radiance 2.7.0. */
 struct BoundOpInstance {
-    int32_t op_kind         = -1;   /* 0=route, 1=cast_add, 2=tgate_eval, 3=tgate_add, 4=cast_tgate_add */
-    int32_t device_id       = -1;
-    int32_t layer           = -1;
-    int32_t lr_rank         = 0;
-    int32_t k_protos        = 1;
-    int32_t stream_mean_cos = 0;
-    int32_t ood_rank        = 0;
-    float   ood_max_dist    = -1.0f;
-    float   min_margin      = 0.0f;
-    float   alpha_scale     = 1.0f;
-    int32_t skip_answer     = 0;
-    int32_t skip_think      = 0;
+    int32_t op_kind          = -1;   /* 0=route, 1=cast_add, 2=tgate_eval, 3=tgate_add, 4=cast_tgate_add, 5=tgate_pid */
+    int32_t device_id        = -1;
+    int32_t layer            = -1;
+    int32_t lr_rank          = 0;
+    int32_t k_protos         = 1;
+    int32_t stream_mean_cos  = 0;
+    int32_t ood_rank         = 0;
+    int32_t primary_pid_gate = 0;    /* lowest-layer gate idx that updates per-slot token position once/step */
+    int32_t loop_pid_gate    = 0;    /* PID loop-brake gate idx (default 0) tracked by residual ring */
+    float   ood_max_dist     = -1.0f;
+    float   min_margin       = 0.0f;
+    float   alpha_scale      = 1.0f;
+    int32_t skip_answer      = 0;
+    int32_t skip_think       = 0;
 
     /* Non-owning device pointers (owned by DeviceBundle refcounted per GPU). */
     const float* d_rtbl        = nullptr;
@@ -57,6 +62,15 @@ struct BoundOpInstance {
     const float* d_exp_sscale  = nullptr;   /* [n_experts, hc] for this layer */
     const float* d_gate_rho    = nullptr;   /* [n_gates, hc] */
     const float* d_gate_sscale = nullptr;   /* [n_gates, hc] */
+
+    /* v6.2 plugin-managed >64k/OOD long-context attenuation & periodic residual loop-breaker state. */
+    float*       d_slot_ood_scale   = nullptr; /* [OPENCAST_MAX_PLUGIN_SLOTS] */
+    int32_t*     d_slot_pos         = nullptr; /* [OPENCAST_MAX_PLUGIN_SLOTS] */
+    int32_t*     d_slot_proposed    = nullptr; /* [OPENCAST_MAX_PLUGIN_SLOTS] */
+    float*       d_row_fp           = nullptr; /* [OPENCAST_MAX_ROW_FP] */
+    float*       d_slot_fp_ring     = nullptr; /* [OPENCAST_MAX_PLUGIN_SLOTS * OPENCAST_LOOP_RING_LEN] */
+    int32_t*     d_slot_fp_len      = nullptr; /* [OPENCAST_MAX_PLUGIN_SLOTS] */
+    int32_t*     d_slot_fp_proposed = nullptr; /* [OPENCAST_MAX_PLUGIN_SLOTS] */
 };
 
 const RuntimeBundle& runtime_bundle();

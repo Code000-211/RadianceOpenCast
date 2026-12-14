@@ -163,6 +163,81 @@ static inline double ocast_row_ans_scale(int32_t flag, int64_t phase) {
     return (q > 0) ? ((double)q * 0.001) : 1.0;
 }
 
+/* Host fallback state buffers matching DeviceBundle v6.2 >64k/OOD attenuation & loop-breaker. */
+struct HostPluginState {
+    std::vector<float>   slot_ood_scale;
+    std::vector<int32_t> slot_pos;
+    std::vector<int32_t> slot_proposed;
+    std::vector<float>   row_fp;
+    std::vector<float>   slot_fp_ring;
+    std::vector<int32_t> slot_fp_len;
+    std::vector<int32_t> slot_fp_proposed;
+
+    HostPluginState() { reset(); }
+
+    void reset() {
+        slot_ood_scale.assign((size_t)OPENCAST_MAX_PLUGIN_SLOTS, 1.0f);
+        slot_pos.assign((size_t)OPENCAST_MAX_PLUGIN_SLOTS, 0);
+        slot_proposed.assign((size_t)OPENCAST_MAX_PLUGIN_SLOTS, 0);
+        row_fp.assign((size_t)OPENCAST_MAX_ROW_FP, 0.0f);
+        slot_fp_ring.assign((size_t)OPENCAST_MAX_PLUGIN_SLOTS * (size_t)OPENCAST_LOOP_RING_LEN, 0.0f);
+        slot_fp_len.assign((size_t)OPENCAST_MAX_PLUGIN_SLOTS, 0);
+        slot_fp_proposed.assign((size_t)OPENCAST_MAX_PLUGIN_SLOTS, 0);
+    }
+};
+
+static HostPluginState g_host_state;
+
+static inline float ocast_long_ctx_scale_host(int32_t pos) {
+    if (pos <= 65536) return 1.0f;
+    if (pos >= 196608) return 0.25f;
+    return 1.0f - 0.75f * ((float)(pos - 65536) / 131072.0f);
+}
+
+static inline float ocast_ood_gate_scale_host(double ood_dist, double ood_max_dist) {
+    if (!std::isfinite(ood_dist) || !std::isfinite(ood_max_dist) || ood_max_dist <= 0.0 ||
+        ood_dist <= ood_max_dist)
+        return 1.0f;
+    const double span = 0.40 * ood_max_dist;
+    if (ood_dist >= ood_max_dist + span) return 0.25f;
+    return (float)(1.0 - 0.75 * ((ood_dist - ood_max_dist) / span));
+}
+
+static inline double ocast_slot_ctx_ood_scale_host(int64_t slot,
+                                                   const int32_t* slot_pos,
+                                                   const float* slot_ood_scale) {
+    if (slot < 0 || slot >= OPENCAST_MAX_PLUGIN_SLOTS) return 1.0;
+    const double lc = slot_pos ? (double)ocast_long_ctx_scale_host(slot_pos[slot]) : 1.0;
+    const double os = (slot_ood_scale && std::isfinite(slot_ood_scale[slot]) &&
+                       slot_ood_scale[slot] > 0.0f)
+                          ? (double)slot_ood_scale[slot]
+                          : 1.0;
+    return lc * os;
+}
+
+static inline bool ocast_detect_fp_loop_host(const float* ring, int32_t fp_len) {
+    if (!ring || fp_len < 20) return false;
+    const int32_t avail = (fp_len < OPENCAST_LOOP_RING_LEN) ? fp_len : OPENCAST_LOOP_RING_LEN;
+    for (int32_t p = 1; p <= 20; ++p) {
+        const int32_t min_reps = (p == 1) ? 20 : ((p == 2) ? 12 : ((p <= 4) ? 8 : 6));
+        const int32_t span = p * min_reps;
+        if (avail < span) continue;
+        const int32_t check = p * (min_reps - 1);
+        bool match = true;
+        for (int32_t k = 0; k < check; ++k) {
+            const float a = ring[(fp_len - 1 - k) & (OPENCAST_LOOP_RING_LEN - 1)];
+            const float b = ring[(fp_len - 1 - k - p) & (OPENCAST_LOOP_RING_LEN - 1)];
+            const float tol = 6.0f + 0.015f * std::fabs(a);
+            if (!std::isfinite(a) || !std::isfinite(b) || std::fabs(a - b) > tol) {
+                match = false;
+                break;
+            }
+        }
+        if (match) return true;
+    }
+    return false;
+}
+
 static inline int ocast_phase_allow_mask(const ocast::BoundOpInstance* bi) {
     int mask = 7; /* bit 0 = phase 2, bit 1 = phase 3, bit 2 = phase 4 */
     if (bi) {
@@ -474,6 +549,12 @@ extern "C" int ocast_hc_cast_route_host(const RadArgs* a, RadStream) {
         if (n_routes > 1 && margin < min_margin) { best = -1; abstained = 1; }
         if (check_ood && ood_dist > ood_max) { best = -1; abstained = 2; }
         sr[slot] = best;
+        const auto* bi = static_cast<const ocast::BoundOpInstance*>(a->instance);
+        float* slot_ood_sc = (bi && bi->d_slot_ood_scale) ? bi->d_slot_ood_scale
+                                                          : g_host_state.slot_ood_scale.data();
+        if (slot_ood_sc && slot >= 0 && slot < OPENCAST_MAX_PLUGIN_SLOTS) {
+            slot_ood_sc[slot] = check_ood ? ocast_ood_gate_scale_host(ood_dist, ood_max) : 1.0f;
+        }
         if (tr) {
             float* tslot = tr + slot * 6;
             tslot[0] = (float)best;
@@ -547,6 +628,8 @@ extern "C" int ocast_hc_cast_add_host(const RadArgs* a, RadStream) {
     const float*   lrb    = (bi && bi->d_v) ? bi->d_lr_b : (lr_b_t ? static_cast<const float*>(lr_b_t->data) : nullptr);
     const float*   erho   = (bi && bi->d_exp_rho) ? bi->d_exp_rho : (exp_rho_t ? static_cast<const float*>(exp_rho_t->data) : nullptr);
     const float*   ess    = (bi && bi->d_exp_sscale) ? bi->d_exp_sscale : (exp_ss_t ? static_cast<const float*>(exp_ss_t->data) : nullptr);
+    const int32_t* slot_pos    = (bi && bi->d_slot_pos) ? bi->d_slot_pos : g_host_state.slot_pos.data();
+    const float*   slot_ood_sc = (bi && bi->d_slot_ood_scale) ? bi->d_slot_ood_scale : g_host_state.slot_ood_scale.data();
 
     std::vector<double> hv((size_t)n);
     for (int64_t r = 0; r < rows; ++r) {
@@ -568,7 +651,8 @@ extern "C" int ocast_hc_cast_add_host(const RadArgs* a, RadStream) {
             target = (double)ec[expert * 4 + 1];
             is_cos = (int)ec[expert * 4 + 2];
         }
-        const double sc_eff = sc * ocast_row_ans_scale(flag, phase);
+        const double sc_eff = sc * ocast_row_ans_scale(flag, phase) *
+                              ocast_slot_ctx_ood_scale_host(slot, slot_pos, slot_ood_sc);
         const int64_t hb = r * hrow;
         for (int64_t s = 0; s < hc; ++s) {
             for (int64_t i = 0; i < n; ++i) hv[(size_t)i] = (double)ld_act(h, hb + s * n + i);
@@ -629,6 +713,9 @@ extern "C" int ocast_hc_token_gate_eval_host(const RadArgs* a, RadStream) {
     const float*   cfg = static_cast<const float*>(gcfg->data);
     const int32_t* of  = static_cast<const int32_t*>(on->data);
     float*         rg  = static_cast<float*>(row_gates->data);
+    const auto*    bi  = static_cast<const ocast::BoundOpInstance*>(a->instance);
+    float*         row_fp = (bi && bi->d_row_fp) ? bi->d_row_fp : g_host_state.row_fp.data();
+    const int64_t  loop_g = bi ? (int64_t)bi->loop_pid_gate : 0;
 
     for (int64_t r = 0; r < rows; ++r) {
         const int32_t flag  = of[r];
@@ -642,14 +729,17 @@ extern "C" int ocast_hc_token_gate_eval_host(const RadArgs* a, RadStream) {
             const int   pmask  = (int)cfg[g * 5 + 4];
             if (phase < 2 || phase > 4) {
                 rg[r * rgrow + g] = 0.0f;
+                if (row_fp && g == loop_g && r < OPENCAST_MAX_ROW_FP) row_fp[r] = 0.0f;
                 continue;
             }
             if (pmask <= 0 || ((pmask >> (phase - 2)) & 1) == 0) {
                 rg[r * rgrow + g] = raw_mode ? -1.0f : 0.0f;
+                if (row_fp && g == loop_g && r < OPENCAST_MAX_ROW_FP) row_fp[r] = 0.0f;
                 continue;
             }
             const float* mu_g = gt + g * hn;
             double score = 0.0;
+            double s0_tot_h = 0.0;
             if (stream_mean_cos != 0 || k_protos > 1) {
                 double best_score = -1e30;
                 bool any_proto = false;
@@ -668,6 +758,7 @@ extern "C" int ocast_hc_token_gate_eval_host(const RadArgs* a, RadStream) {
                             ss_c   += cv * cv;
                             dot_hc += d * cv;
                         }
+                        if (kp == 0 && s == 0 && std::isfinite(ss_h) && ss_h > 0.0) s0_tot_h = ss_h;
                         if (std::isfinite(ss_h) && std::isfinite(ss_c) && std::isfinite(dot_hc) &&
                             ss_h > 1e-12 && ss_c > 1e-12) {
                             const double cs = std::max(-1.0, std::min(1.0,
@@ -696,6 +787,7 @@ extern "C" int ocast_hc_token_gate_eval_host(const RadArgs* a, RadStream) {
                     dot += d * (double)c_g[j];
                 }
                 score = dot / std::sqrt(ss + 1e-12);
+                if (std::isfinite(ss) && ss > 0.0) s0_tot_h = ss;
             }
             const double v = (double)gsign * score;
             double e_t = 0.0;
@@ -707,6 +799,219 @@ extern "C" int ocast_hc_token_gate_eval_host(const RadArgs* a, RadStream) {
             }
             const double ans_sc = ocast_row_ans_scale(flag, phase);
             rg[r * rgrow + g] = raw_mode ? (float)e_t : (float)(e_t * (double)gscale * ans_sc);
+            if (row_fp && g == loop_g && r < OPENCAST_MAX_ROW_FP) {
+                row_fp[r] = (phase == 2 || phase == 3)
+                                ? (float)(score * 1000.0 + 0.01 * std::sqrt(std::max(0.0, s0_tot_h)))
+                                : 0.0f;
+            }
+        }
+    }
+    return RAD_OK;
+}
+
+extern "C" int ocast_hc_token_gate_pid_host(const RadArgs* a, RadStream) {
+    if (!a || a->n_t < 7 || !a->t) return RAD_E_INVAL;
+    const RadTensor* row_gates = opt_t(a, 0);
+    const RadTensor* pid_cfg   = opt_t(a, 1);
+    const RadTensor* gcfg      = opt_t(a, 2);
+    const RadTensor* on        = opt_t(a, 3);
+    const RadTensor* cu        = opt_t(a, 4);
+    const RadTensor* num_acc   = opt_t(a, 5);
+    const RadTensor* pid_state = opt_t(a, 6);
+    if (!row_gates || !pid_cfg || !gcfg || !on || !cu || !pid_state) return RAD_E_INVAL;
+    if (row_gates->dtype != RAD_F32 || pid_cfg->dtype != RAD_F32 || gcfg->dtype != RAD_F32 ||
+        on->dtype != RAD_I32 || cu->dtype != RAD_I32 || pid_state->dtype != RAD_F32)
+        return RAD_E_INVAL;
+    if (num_acc && num_acc->dtype != RAD_I32) return RAD_E_INVAL;
+
+    const auto*   bi        = static_cast<const ocast::BoundOpInstance*>(a->instance);
+    const int64_t n_gates   = p_int(a, "n_gates", 0);
+    const int64_t max_slots = p_int(a, "max_slots", 0);
+    const int64_t pid_hist  = p_int(a, "pid_hist", 65);
+    const int32_t eval_mask = (int32_t)p_int(a, "eval_mask", -1);
+    if (n_gates < 1 || n_gates > RAD_CONTROL_VECTOR_MAX_TOKEN_GATES || max_slots < 1 || pid_hist < 1)
+        return RAD_E_SHAPE;
+
+    const int64_t rows  = rows_of(row_gates, n_gates);
+    const int64_t rgrow = row_pitch(row_gates, n_gates);
+    const int64_t cu_n  = t_numel(cu);
+    if (rows <= 0 || cu_n < 2) return RAD_E_SHAPE;
+    const int64_t n_seq = cu_n - 1;
+    if (t_numel(pid_cfg) < n_gates * 5 || t_numel(gcfg) < n_gates * 5 ||
+        t_numel(on) < rows || (num_acc && t_numel(num_acc) < n_seq) ||
+        t_numel(pid_state) < max_slots * n_gates * pid_hist * 2)
+        return RAD_E_SHAPE;
+
+    float*         rg  = static_cast<float*>(row_gates->data);
+    const float*   pc  = static_cast<const float*>(pid_cfg->data);
+    const float*   gc  = (bi && bi->d_gcfg) ? bi->d_gcfg : static_cast<const float*>(gcfg->data);
+    const int32_t* of  = static_cast<const int32_t*>(on->data);
+    const int32_t* cup = static_cast<const int32_t*>(cu->data);
+    const int32_t* nap = num_acc ? static_cast<const int32_t*>(num_acc->data) : nullptr;
+    float*         pst = static_cast<float*>(pid_state->data);
+
+    const float*   slot_ood_sc      = (bi && bi->d_slot_ood_scale)   ? bi->d_slot_ood_scale   : g_host_state.slot_ood_scale.data();
+    int32_t*       slot_pos         = (bi && bi->d_slot_pos)         ? bi->d_slot_pos         : g_host_state.slot_pos.data();
+    int32_t*       slot_proposed    = (bi && bi->d_slot_proposed)    ? bi->d_slot_proposed    : g_host_state.slot_proposed.data();
+    const float*   row_fp           = (bi && bi->d_row_fp)           ? bi->d_row_fp           : g_host_state.row_fp.data();
+    float*         slot_fp_ring     = (bi && bi->d_slot_fp_ring)     ? bi->d_slot_fp_ring     : g_host_state.slot_fp_ring.data();
+    int32_t*       slot_fp_len      = (bi && bi->d_slot_fp_len)      ? bi->d_slot_fp_len      : g_host_state.slot_fp_len.data();
+    int32_t*       slot_fp_proposed = (bi && bi->d_slot_fp_proposed) ? bi->d_slot_fp_proposed : g_host_state.slot_fp_proposed.data();
+    const int32_t  primary_g        = bi ? bi->primary_pid_gate : 0;
+    const int32_t  loop_g           = bi ? bi->loop_pid_gate    : 0;
+
+    /* Run primary_g first if active in eval_mask so same-call non-primary gates see updated slot_pos. */
+    std::vector<int32_t> gate_order;
+    gate_order.reserve((size_t)n_gates);
+    if (primary_g >= 0 && primary_g < (int32_t)n_gates && ((eval_mask >> primary_g) & 1) != 0)
+        gate_order.push_back(primary_g);
+    for (int32_t g = 0; g < (int32_t)n_gates; ++g) {
+        if (g != primary_g && ((eval_mask >> g) & 1) != 0) gate_order.push_back(g);
+    }
+
+    for (int32_t g : gate_order) {
+        for (int64_t i = 0; i < n_seq; ++i) {
+            const int32_t row0 = cup[i], row1 = cup[i + 1];
+            if (row0 < 0 || row0 >= row1 || row0 >= rows) continue;
+            const int32_t rend = (row1 < (int32_t)rows) ? row1 : (int32_t)rows;
+            const int32_t f0 = of[row0], fl = of[rend - 1];
+            if ((f0 & 0xF) < 2 && (fl & 0xF) < 2) continue;
+            const int32_t active_flag = ((f0 & 0xF) >= 2) ? f0 : fl;
+            if ((active_flag & 0xF) > 4) continue;
+            const int32_t slot = (active_flag >> 8) & 0xFFF;
+            if (slot < 0 || slot >= max_slots) continue;
+
+            const int32_t n_acc = nap ? nap[i] : 1;
+            int32_t prev_idx = n_acc - 1;
+            if (prev_idx < 0) prev_idx = 0;
+            if (prev_idx >= (int32_t)pid_hist) prev_idx = (int32_t)pid_hist - 1;
+
+            const float kp = pc[g * 5 + 0], ki = pc[g * 5 + 1], kd = pc[g * 5 + 2];
+            const float gamma = pc[g * 5 + 3], i_max = pc[g * 5 + 4];
+            const float gscale = gc[g * 5 + 2];
+
+            float* hist = pst + (((int64_t)slot * n_gates + g) * pid_hist) * 2;
+            float I_prev = hist[prev_idx * 2 + 0];
+            float e_prev = hist[prev_idx * 2 + 1];
+            if (!std::isfinite(I_prev) || I_prev < 0.0f) I_prev = 0.0f;
+            if (I_prev > i_max) I_prev = i_max;
+            if (!std::isfinite(e_prev) || e_prev < 0.0f) e_prev = 0.0f;
+            if (e_prev > 1.0f) e_prev = 1.0f;
+
+            const int32_t q_len = rend - row0;
+            const bool is_prefill_chunk = ((f0 & 0x20) != 0) || ((fl & 0x20) != 0) ||
+                                          ((f0 & 0xF) < 2) || (q_len > (int32_t)pid_hist);
+
+            const bool valid_pslot = (slot >= 0 && slot < OPENCAST_MAX_PLUGIN_SLOTS);
+            const bool is_primary  = valid_pslot && (slot_pos != nullptr) &&
+                                     (slot_proposed != nullptr) && (g == primary_g);
+            int32_t cur_pos = (valid_pslot && slot_pos) ? slot_pos[slot] : 0;
+            if (is_primary && !is_prefill_chunk) {
+                const int32_t prev_prop = slot_proposed[slot];
+                if (prev_prop > 0) {
+                    const int32_t acc = (n_acc < 1) ? 1 : ((n_acc < prev_prop) ? n_acc : prev_prop);
+                    cur_pos += acc;
+                }
+            }
+
+            const float ood_sc = (valid_pslot && slot_ood_sc && std::isfinite(slot_ood_sc[slot]) &&
+                                  slot_ood_sc[slot] > 0.0f)
+                                     ? slot_ood_sc[slot]
+                                     : 1.0f;
+
+            const bool track_loop = valid_pslot && (g == loop_g) && (row_fp != nullptr) &&
+                                    (slot_fp_ring != nullptr) && (slot_fp_len != nullptr) &&
+                                    (slot_fp_proposed != nullptr);
+            float* fp_ring = track_loop ? (slot_fp_ring + (int64_t)slot * OPENCAST_LOOP_RING_LEN) : nullptr;
+            int32_t fp_len = track_loop ? slot_fp_len[slot] : 0;
+            if (track_loop && !is_prefill_chunk) {
+                const int32_t prev_fp_prop = slot_fp_proposed[slot];
+                if (prev_fp_prop > 0) {
+                    const int32_t acc = (n_acc < 1) ? 1 : ((n_acc < prev_fp_prop) ? n_acc : prev_fp_prop);
+                    const int32_t rejected = prev_fp_prop - acc;
+                    fp_len = (fp_len > rejected) ? (fp_len - rejected) : 0;
+                }
+            }
+
+            bool loop_detected = false;
+            for (int32_t j = 0; j < q_len; ++j) {
+                const int32_t r = row0 + j;
+                const int32_t flg = of[r];
+                const int32_t ph = flg & 0xF;
+                if (flg & 0x10) {
+                    I_prev = 0.0f;
+                    e_prev = 0.0f;
+                    cur_pos = 0;
+                    if (track_loop) fp_len = 0;
+                    loop_detected = false;
+                }
+                if (track_loop && j == 0 && ph == 4) {
+                    fp_len = 0;
+                    loop_detected = false;
+                }
+                const int32_t row_pos = is_prefill_chunk ? cur_pos : (cur_pos + j);
+                if (is_primary && is_prefill_chunk && ph >= 2 && ph <= 4) {
+                    ++cur_pos;
+                }
+                if (track_loop && !is_prefill_chunk) {
+                    const float fp = ((ph == 2 || ph == 3) && (int64_t)r < OPENCAST_MAX_ROW_FP)
+                                         ? row_fp[r]
+                                         : (-1.0e9f - (float)(fp_len & 1023) * 100.0f);
+                    fp_ring[fp_len & (OPENCAST_LOOP_RING_LEN - 1)] = fp;
+                    ++fp_len;
+                    if ((ph == 2 || ph == 3) && !loop_detected && ocast_detect_fp_loop_host(fp_ring, fp_len)) {
+                        loop_detected = true;
+                    }
+                }
+
+                float* cell = rg + (int64_t)r * rgrow + g;
+                const float e_t = *cell;
+                if (ph < 2 || ph > 4 || e_t < 0.0f) {
+                    *cell = 0.0f;
+                    if (!is_prefill_chunk && j < (int32_t)pid_hist) {
+                        hist[j * 2 + 0] = I_prev;
+                        hist[j * 2 + 1] = e_prev;
+                    }
+                    continue;
+                }
+                const float u_t = kp * e_t + ki * I_prev + kd * (e_t - e_prev);
+                const float I_next = std::min(std::max(gamma * I_prev + e_t, 0.0f), i_max);
+                const float ctx_sc = ocast_long_ctx_scale_host(row_pos) * ood_sc;
+                const float alpha = std::min(std::max(u_t, 0.0f), 1.0f) * gscale *
+                                    (float)ocast_row_ans_scale(flg, ph) * ctx_sc;
+                *cell = alpha;
+                I_prev = I_next;
+                e_prev = e_t;
+                if (!is_prefill_chunk && j < (int32_t)pid_hist) {
+                    if (loop_detected && (ph == 2 || ph == 3)) {
+                        hist[j * 2 + 0] = std::max(i_max, 2.5f);
+                        hist[j * 2 + 1] = 2.5f;
+                    } else {
+                        hist[j * 2 + 0] = I_next;
+                        hist[j * 2 + 1] = e_t;
+                    }
+                }
+            }
+            if (is_primary) {
+                slot_pos[slot]      = cur_pos;
+                slot_proposed[slot] = is_prefill_chunk ? 0 : q_len;
+            }
+            if (track_loop) {
+                if (is_prefill_chunk) {
+                    slot_fp_len[slot]      = 0;
+                    slot_fp_proposed[slot] = 0;
+                } else {
+                    if (fp_len > 8 * OPENCAST_LOOP_RING_LEN) {
+                        fp_len = 2 * OPENCAST_LOOP_RING_LEN + (fp_len & (OPENCAST_LOOP_RING_LEN - 1));
+                    }
+                    slot_fp_len[slot]      = fp_len;
+                    slot_fp_proposed[slot] = q_len;
+                }
+            }
+            if (is_prefill_chunk) {
+                hist[0] = I_prev;
+                hist[1] = e_prev;
+            }
         }
     }
     return RAD_OK;
@@ -861,6 +1166,8 @@ extern "C" int ocast_hc_cast_tgate_add_host(const RadArgs* a, RadStream) {
     const float*   ess  = (bi && bi->d_exp_sscale) ? bi->d_exp_sscale : (exp_ss_t ? static_cast<const float*>(exp_ss_t->data) : nullptr);
     const float*   grho = (bi && bi->d_gate_rho) ? bi->d_gate_rho : (gate_rho_t ? static_cast<const float*>(gate_rho_t->data) : nullptr);
     const float*   gss  = (bi && bi->d_gate_sscale) ? bi->d_gate_sscale : (gate_ss_t ? static_cast<const float*>(gate_ss_t->data) : nullptr);
+    const int32_t* slot_pos    = (bi && bi->d_slot_pos) ? bi->d_slot_pos : g_host_state.slot_pos.data();
+    const float*   slot_ood_sc = (bi && bi->d_slot_ood_scale) ? bi->d_slot_ood_scale : g_host_state.slot_ood_scale.data();
 
     std::vector<double> hv((size_t)n);
     for (int64_t r = 0; r < rows; ++r) {
@@ -877,7 +1184,8 @@ extern "C" int ocast_hc_cast_tgate_add_host(const RadArgs* a, RadStream) {
                     const int32_t cand = rm[route * 3 + (phase - 2)];
                     if (cand >= 0 && cand < n_experts && (!ec || ec[cand * 4 + 3] != 0.0f)) {
                         expert = cand;
-                        sc_eff = sc * ocast_row_ans_scale(flag, phase);
+                        sc_eff = sc * ocast_row_ans_scale(flag, phase) *
+                                 ocast_slot_ctx_ood_scale_host(slot, slot_pos, slot_ood_sc);
                     }
                 }
             }
@@ -965,8 +1273,14 @@ extern "C" int ocast_host_hc_cast_add(const RadArgs* a, RadStream s) {
 extern "C" int ocast_host_hc_token_gate_eval(const RadArgs* a, RadStream s) {
     return ocast_hc_token_gate_eval_host(a, s);
 }
+extern "C" int ocast_host_hc_token_gate_pid(const RadArgs* a, RadStream s) {
+    return ocast_hc_token_gate_pid_host(a, s);
+}
 extern "C" int ocast_host_hc_cast_tgate_add(const RadArgs* a, RadStream s) {
     return ocast_hc_cast_tgate_add_host(a, s);
+}
+extern "C" void ocast_host_reset_plugin_state(void) {
+    g_host_state.reset();
 }
 extern "C" int ocast_host_think_exit_bias(float* logits, int64_t width,
                                           const int32_t* rows, const int32_t* cols,

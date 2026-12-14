@@ -11,6 +11,9 @@
 #include <vector>
 
 #ifdef OCAST_WITH_HIP
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(__HIP_PLATFORM_NVIDIA__)
+#define __HIP_PLATFORM_AMD__ 1
+#endif
 #include <hip/hip_runtime_api.h>
 #endif
 
@@ -48,6 +51,11 @@ const RadParamSpec kCastTgateAddParams[] = {
     PI("M"), PI("n"), PI("hc"), PI("n_routes"), PI("n_experts"),
     PI("max_slots"), PI("n_gates"), PF("scale"), PF("tscale"), PS("dtype"),
     PIO("gate_mask"),
+};
+
+const RadParamSpec kTgatePidParams[] = {
+    PI("M"), PI("n_gates"), PI("max_slots"), PI("pid_hist"),
+    PIO("eval_mask"),
 };
 
 #undef PI
@@ -103,6 +111,16 @@ const RadOperandSpec kCastTgateAddOperands[] = {
     { "gsteer",    RAD_OPD_IN,    1 },
 };
 
+const RadOperandSpec kTgatePidOperands[] = {
+    { "row_gates",    RAD_OPD_INOUT, 0 },
+    { "pid_cfg",      RAD_OPD_IN,    0 },
+    { "gcfg",         RAD_OPD_IN,    0 },
+    { "on",           RAD_OPD_IN,    0 },
+    { "cu_seqlens",   RAD_OPD_IN,    0 },
+    { "num_accepted", RAD_OPD_IN,    1 },
+    { "pid_state",    RAD_OPD_INOUT, 0 },
+};
+
 const RadOpSchema kSchemas[OPENCAST_N_OPS] = {
     { "hc_cast_route", kRouteParams, (int)(sizeof(kRouteParams)/sizeof(kRouteParams[0])),
       kRouteOperands, (int)(sizeof(kRouteOperands)/sizeof(kRouteOperands[0])),
@@ -119,6 +137,9 @@ const RadOpSchema kSchemas[OPENCAST_N_OPS] = {
     { "hc_cast_tgate_add", kCastTgateAddParams, (int)(sizeof(kCastTgateAddParams)/sizeof(kCastTgateAddParams[0])),
       kCastTgateAddOperands, (int)(sizeof(kCastTgateAddOperands)/sizeof(kCastTgateAddOperands[0])),
       "CAST v4 fused sequence-latched (incl. mode 4 low-rank) and per-token multi-gate steering." },
+    { "hc_token_gate_pid", kTgatePidParams, (int)(sizeof(kTgatePidParams)/sizeof(kTgatePidParams[0])),
+      kTgatePidOperands, (int)(sizeof(kTgatePidOperands)/sizeof(kTgatePidOperands[0])),
+      "CAST v6.2 rollback-exact leaky-PID controller with >64k long-context attenuation and periodic residual loop-breaker." },
 };
 
 int64_t param_i(const RadParam* p, int n, const char* key, int64_t def = 0) {
@@ -259,6 +280,42 @@ int shape_cast_tgate_add(const RadParam* p, int np, int opd, RadOpdDesc* out) {
     }
 }
 
+int shape_tgate_pid(const RadParam* p, int np, int opd, RadOpdDesc* out) {
+    const int64_t M = param_i(p, np, "M"), ng = param_i(p, np, "n_gates");
+    const int64_t ms = param_i(p, np, "max_slots"), ph = param_i(p, np, "pid_hist", 65);
+    if (M < 1 || ng < 1 || ng > 8 || ms < 1 || ph < 1) return RAD_E_UNSUPPORTED;
+    switch (opd) {
+        case 0: return set_opd(out, RAD_F32, M, ng);
+        case 1: return set_opd(out, RAD_F32, ng, 5);
+        case 2: return set_opd(out, RAD_F32, ng, 5);
+        case 3: return set_opd(out, RAD_I32, M, 0, RAD_FILL_INDEX, 1, 0);
+        case 4: {
+            *out = RadOpdDesc{};
+            out->dtype     = RAD_I32;
+            out->rank      = 1;
+            out->shape[0]  = 2;
+            out->fill      = RAD_FILL_INDEX;
+            out->idx_max   = M;
+            out->idx_const = -1;
+            out->flags     = RAD_OPD_F_IDX_CU;
+            return RAD_OK;
+        }
+        case 5: return set_opd(out, RAD_I32, 1, 0, RAD_FILL_INDEX, ph, 1);
+        case 6: {
+            *out = RadOpdDesc{};
+            out->dtype    = RAD_F32;
+            out->rank     = 4;
+            out->shape[0] = ms;
+            out->shape[1] = ng;
+            out->shape[2] = ph;
+            out->shape[3] = 2;
+            out->fill     = RAD_FILL_UNIT_ROW;
+            return RAD_OK;
+        }
+        default: return RAD_E_UNSUPPORTED;
+    }
+}
+
 const RadConstraint kDevBf16Constraints[] = {
     RAD_CIN("dtype", "bf16"),
 };
@@ -290,22 +347,32 @@ struct DeviceBundle {
     int32_t                         n_gates       = 0;
     int32_t                         lr_rank       = 0;
     int32_t                         k_protos      = 1;
-    int32_t                         ood_rank      = 0;
-    float                           ood_max       = -1.0f;
-    float                           min_margin    = 0.0f;
-    float*                          d_rtbl        = nullptr;
-    float*                          d_ood_b       = nullptr;
-    float*                          d_ood_is      = nullptr;
-    float*                          d_gtbl        = nullptr;
-    float*                          d_gcfg        = nullptr;
-    float*                          d_gate_rho    = nullptr;
-    float*                          d_gate_sscale = nullptr;
+    int32_t                         ood_rank         = 0;
+    int32_t                         primary_pid_gate = 0;
+    int32_t                         loop_pid_gate    = 0;
+    float                           ood_max          = -1.0f;
+    float                           min_margin       = 0.0f;
+    float*                          d_rtbl           = nullptr;
+    float*                          d_ood_b          = nullptr;
+    float*                          d_ood_is         = nullptr;
+    float*                          d_gtbl           = nullptr;
+    float*                          d_gcfg           = nullptr;
+    float*                          d_gate_rho       = nullptr;
+    float*                          d_gate_sscale    = nullptr;
+    /* v6.2 per-slot long-context / OOD attenuation & residual loop-breaker buffers. */
+    float*                          d_slot_ood_scale   = nullptr;
+    int32_t*                        d_slot_pos         = nullptr;
+    int32_t*                        d_slot_proposed    = nullptr;
+    float*                          d_row_fp           = nullptr;
+    float*                          d_slot_fp_ring     = nullptr;
+    int32_t*                        d_slot_fp_len      = nullptr;
+    int32_t*                        d_slot_fp_proposed = nullptr;
     std::map<int32_t, LayerGpuBuffers> layers;
     /* Ascending layer schedules per op kind (exact match to Radiance HcProject::declare). */
     std::vector<int32_t>            op_layers[OPENCAST_N_OPS];
     /* Per-op layer cursor for ascending-layer declaration order across M-bands. */
-    int32_t                         next_layer_idx[OPENCAST_N_OPS] = { 0, 0, 0, 0, 0 };
-    int64_t                         last_M[OPENCAST_N_OPS]         = { -1, -1, -1, -1, -1 };
+    int32_t                         next_layer_idx[OPENCAST_N_OPS] = { 0, 0, 0, 0, 0, 0 };
+    int64_t                         last_M[OPENCAST_N_OPS]         = { -1, -1, -1, -1, -1, -1 };
     int                             refcount   = 0;
 };
 
@@ -333,8 +400,15 @@ void free_device_bundle(DeviceBundle* db) {
     if (db->d_ood_is)      (void)hipFree(db->d_ood_is);
     if (db->d_gtbl)        (void)hipFree(db->d_gtbl);
     if (db->d_gcfg)        (void)hipFree(db->d_gcfg);
-    if (db->d_gate_rho)    (void)hipFree(db->d_gate_rho);
-    if (db->d_gate_sscale) (void)hipFree(db->d_gate_sscale);
+    if (db->d_gate_rho)         (void)hipFree(db->d_gate_rho);
+    if (db->d_gate_sscale)      (void)hipFree(db->d_gate_sscale);
+    if (db->d_slot_ood_scale)   (void)hipFree(db->d_slot_ood_scale);
+    if (db->d_slot_pos)         (void)hipFree(db->d_slot_pos);
+    if (db->d_slot_proposed)    (void)hipFree(db->d_slot_proposed);
+    if (db->d_row_fp)           (void)hipFree(db->d_row_fp);
+    if (db->d_slot_fp_ring)     (void)hipFree(db->d_slot_fp_ring);
+    if (db->d_slot_fp_len)      (void)hipFree(db->d_slot_fp_len);
+    if (db->d_slot_fp_proposed) (void)hipFree(db->d_slot_fp_proposed);
     for (auto& kv : db->layers) {
         auto& lb = kv.second;
         if (lb.d_v)          (void)hipFree(lb.d_v);
@@ -467,6 +541,42 @@ DeviceBundle* get_or_upload_device_bundle(int dev) {
         };
         db->d_gate_rho    = load_gate_v2("gate.rho");
         db->d_gate_sscale = load_gate_v2("gate.stream_scale");
+
+        /* Determine lowest-layer gate (primary_pid_gate) so position tracking runs once/step before any add op. */
+        int32_t best_gl = 1000000;
+        int32_t best_g  = 0;
+        for (int32_t g = 0; g < db->n_gates; ++g) {
+            const int32_t gl = pol.token_gates[g].gate_layer > 0 ? pol.token_gates[g].gate_layer : pol.tgate_gate_layer;
+            if (gl > 0 && gl < best_gl) {
+                best_gl = gl;
+                best_g  = g;
+            }
+        }
+        db->primary_pid_gate = best_g;
+        db->loop_pid_gate    = 0;
+    }
+
+    /* Allocate v6.2 per-slot >64k/OOD attenuation & residual loop-breaker device buffers. */
+    {
+        auto hip_alloc_zero_i32 = [](size_t cnt) -> int32_t* {
+            int32_t* d = nullptr;
+            if (hipMalloc(&d, cnt * sizeof(int32_t)) != hipSuccess) return nullptr;
+            if (hipMemset(d, 0, cnt * sizeof(int32_t)) != hipSuccess) { (void)hipFree(d); return nullptr; }
+            return d;
+        };
+        std::vector<float> ones((size_t)OPENCAST_MAX_PLUGIN_SLOTS, 1.0f);
+        db->d_slot_ood_scale   = hip_upload_f32(ones);
+        db->d_slot_pos         = hip_alloc_zero_i32((size_t)OPENCAST_MAX_PLUGIN_SLOTS);
+        db->d_slot_proposed    = hip_alloc_zero_i32((size_t)OPENCAST_MAX_PLUGIN_SLOTS);
+        db->d_slot_fp_len      = hip_alloc_zero_i32((size_t)OPENCAST_MAX_PLUGIN_SLOTS);
+        db->d_slot_fp_proposed = hip_alloc_zero_i32((size_t)OPENCAST_MAX_PLUGIN_SLOTS);
+        if (hipMalloc(&db->d_row_fp, (size_t)OPENCAST_MAX_ROW_FP * sizeof(float)) == hipSuccess) {
+            (void)hipMemset(db->d_row_fp, 0, (size_t)OPENCAST_MAX_ROW_FP * sizeof(float));
+        }
+        const size_t ring_elems = (size_t)OPENCAST_MAX_PLUGIN_SLOTS * (size_t)OPENCAST_LOOP_RING_LEN;
+        if (hipMalloc(&db->d_slot_fp_ring, ring_elems * sizeof(float)) == hipSuccess) {
+            (void)hipMemset(db->d_slot_fp_ring, 0, ring_elems * sizeof(float));
+        }
     }
 
     /* Optional .ocast v2 expert [L, X, hc] or [X, hc] rho & stream_scale tensors (sliced per layer below). */
@@ -629,7 +739,12 @@ int opencast_init_dev_op(const RadParam* p, int np, int /*rank*/, int /*world*/,
     const auto* r_mu_t = g_rt_bundle.file.find("router.mu");
     if (!r_mu_t) return RAD_OK;
     const int64_t bn = (int64_t)r_mu_t->dims[r_mu_t->ndim - 1];
-    if (n != bn || hc != pol.hc) return RAD_OK;  /* Different model/test: fall back to RadArgs::t[]. */
+    if (OP_KIND == 5) {
+        const int64_t ng = param_i(p, np, "n_gates", 0);
+        if (ng != (int64_t)pol.token_gates.size()) return RAD_OK;
+    } else {
+        if (n != bn || hc != pol.hc) return RAD_OK;  /* Different model/test: fall back to RadArgs::t[]. */
+    }
 
     int dev = 0;
     if (hipGetDevice(&dev) != hipSuccess) return RAD_OK;
@@ -637,24 +752,33 @@ int opencast_init_dev_op(const RadParam* p, int np, int /*rank*/, int /*world*/,
     if (!db) return RAD_OK;
 
     auto* bi = new ocast::BoundOpInstance();
-    bi->op_kind         = OP_KIND;
-    bi->device_id       = dev;
-    bi->lr_rank         = db->lr_rank;
-    bi->k_protos        = db->k_protos;
-    bi->stream_mean_cos = pol.use_stream_mean_cos ? 1 : 0;
-    bi->ood_rank        = db->ood_rank;
-    bi->ood_max_dist    = db->ood_max;
-    bi->min_margin      = db->min_margin;
-    bi->alpha_scale     = g_rt_bundle.profile.alpha_scale;
-    bi->skip_answer     = g_rt_bundle.profile.skip_answer ? 1 : 0;
-    bi->skip_think      = g_rt_bundle.profile.skip_think_steering ? 1 : 0;
+    bi->op_kind            = OP_KIND;
+    bi->device_id          = dev;
+    bi->lr_rank            = db->lr_rank;
+    bi->k_protos           = db->k_protos;
+    bi->stream_mean_cos    = pol.use_stream_mean_cos ? 1 : 0;
+    bi->ood_rank           = db->ood_rank;
+    bi->primary_pid_gate   = db->primary_pid_gate;
+    bi->loop_pid_gate      = db->loop_pid_gate;
+    bi->ood_max_dist       = db->ood_max;
+    bi->min_margin         = db->min_margin;
+    bi->alpha_scale        = g_rt_bundle.profile.alpha_scale;
+    bi->skip_answer        = g_rt_bundle.profile.skip_answer ? 1 : 0;
+    bi->skip_think         = g_rt_bundle.profile.skip_think_steering ? 1 : 0;
+    bi->d_slot_ood_scale   = db->d_slot_ood_scale;
+    bi->d_slot_pos         = db->d_slot_pos;
+    bi->d_slot_proposed    = db->d_slot_proposed;
+    bi->d_row_fp           = db->d_row_fp;
+    bi->d_slot_fp_ring     = db->d_slot_fp_ring;
+    bi->d_slot_fp_len      = db->d_slot_fp_len;
+    bi->d_slot_fp_proposed = db->d_slot_fp_proposed;
 
     if (OP_KIND == 0) {
         bi->layer         = pol.router_layer;
         bi->d_rtbl        = db->d_rtbl;
         bi->d_ood_basis   = db->d_ood_b;
         bi->d_ood_inv_std = db->d_ood_is;
-    } else if (OP_KIND == 2) {
+    } else if (OP_KIND == 2 || OP_KIND == 5) {
         const int32_t all_mask = (db->n_gates > 0) ? ((1 << db->n_gates) - 1) : 0;
         const int32_t emask    = (int32_t)param_i(p, np, "eval_mask", all_mask);
         int32_t ev_lid = pol.tgate_gate_layer > 0 ? pol.tgate_gate_layer : pol.layer_first;
@@ -750,7 +874,8 @@ const RadOpSchema* opencast_schema_at(int i) {
 RadKernelInfo opencast_make_row(int op, RadLaunchFn launch, int domain, int priority,
                                 const char* name) {
     static constexpr const char* kOpNames[OPENCAST_N_OPS] = {
-        "hc_cast_route", "hc_cast_add", "hc_token_gate_eval", "hc_token_gate_add", "hc_cast_tgate_add"
+        "hc_cast_route", "hc_cast_add", "hc_token_gate_eval",
+        "hc_token_gate_add", "hc_cast_tgate_add", "hc_token_gate_pid"
     };
     static constexpr const char* kComputes[OPENCAST_N_OPS] = {
         "CAST v4 deterministic last-row-wins sequence router with OOD whitening",
@@ -758,26 +883,30 @@ RadKernelInfo opencast_make_row(int op, RadLaunchFn launch, int domain, int prio
         "CAST v4 multi-prototype (K<=8) per-stream-mean cosine token-gate evaluator",
         "CAST v4 per-token multi-gate steering",
         "CAST v4 fused sequence-latched (incl. mode 4 low-rank) + per-token multi-gate steering",
+        "CAST v6.2 rollback-exact leaky-PID controller with >64k attenuation & residual loop-breaker",
     };
     static const RadShapeFn kShapes[OPENCAST_N_OPS] = {
-        shape_route, shape_cast_add, shape_tgate_eval, shape_tgate_add, shape_cast_tgate_add
+        shape_route, shape_cast_add, shape_tgate_eval,
+        shape_tgate_add, shape_cast_tgate_add, shape_tgate_pid
     };
     RadKernelInfo r{};
     r.name      = name;
     r.op        = kOpNames[op];
     r.family    = "norm";
     r.computes  = kComputes[op];
-    r.shape     = "any M, any n, hc 1..8";
-    r.dtypes    = (domain == RAD_DOMAIN_DEVICE) ? "bf16" : "bf16/f32/f16";
+    r.shape     = (op == 5) ? "any M, n_gates 1..8" : "any M, any n, hc 1..8";
+    r.dtypes    = (op == 5) ? "f32/i32" : ((domain == RAD_DOMAIN_DEVICE) ? "bf16" : "bf16/f32/f16");
     r.domain    = domain;
     r.priority  = priority;
     if (domain == RAD_DOMAIN_DEVICE) {
-        r.constraints   = kDevBf16Constraints;
-        r.n_constraints = 1;
+        if (op != 5) {
+            r.constraints   = kDevBf16Constraints;
+            r.n_constraints = 1;
+        }
 #ifdef OCAST_WITH_HIP
         static const RadInitFn kInits[OPENCAST_N_OPS] = {
             opencast_init_dev_op<0>, opencast_init_dev_op<1>, opencast_init_dev_op<2>,
-            opencast_init_dev_op<3>, opencast_init_dev_op<4>,
+            opencast_init_dev_op<3>, opencast_init_dev_op<4>, opencast_init_dev_op<5>,
         };
         r.init = kInits[op];
         r.fini = opencast_fini_dev_op;

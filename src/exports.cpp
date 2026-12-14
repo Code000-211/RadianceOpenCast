@@ -14,8 +14,8 @@ namespace {
 const RadPluginInfo kInfo = {
     RAD_PLUGIN_KERNEL,
     "opencast",
-    "4.1.0",
-    "CAST v4 out-of-tree plugin: Low-Rank Geodesic Steering, Multi-Prototype Token Gates, .ocast v1/v2",
+    "6.2.2",
+    "CAST v6.2 out-of-tree plugin: Low-Rank Geodesic, MP Token Gates, >64k/OOD Attenuation, Residual Loop-Breaker",
     OPENCAST_BUILD_TARGET,
 };
 }  /* namespace */
@@ -92,6 +92,7 @@ const RadKernelInfo* rad_kernel_at(int i) {
         opencast_make_row(2, ocast_hc_token_gate_eval_hip, RAD_DOMAIN_DEVICE, 200, "opencast_hc_token_gate_eval_hip"),
         opencast_make_row(3, ocast_hc_token_gate_add_hip,  RAD_DOMAIN_DEVICE, 200, "opencast_hc_token_gate_add_hip"),
         opencast_make_row(4, ocast_hc_cast_tgate_add_hip,  RAD_DOMAIN_DEVICE, 200, "opencast_hc_cast_tgate_add_hip"),
+        opencast_make_row(5, ocast_hc_token_gate_pid_hip,  RAD_DOMAIN_DEVICE, 200, "opencast_hc_token_gate_pid_hip"),
     };
     if (i >= 0 && i < OPENCAST_N_OPS) return &dev[i];
     i -= OPENCAST_N_OPS;
@@ -102,6 +103,7 @@ const RadKernelInfo* rad_kernel_at(int i) {
         opencast_make_row(2, ocast_hc_token_gate_eval_host, RAD_DOMAIN_HOST, 200, "opencast_hc_token_gate_eval_host"),
         opencast_make_row(3, ocast_hc_token_gate_add_host,  RAD_DOMAIN_HOST, 200, "opencast_hc_token_gate_add_host"),
         opencast_make_row(4, ocast_hc_cast_tgate_add_host,  RAD_DOMAIN_HOST, 200, "opencast_hc_cast_tgate_add_host"),
+        opencast_make_row(5, ocast_hc_token_gate_pid_host,  RAD_DOMAIN_HOST, 200, "opencast_hc_token_gate_pid_host"),
     };
     return (i >= 0 && i < OPENCAST_N_OPS) ? &host[i] : nullptr;
 }

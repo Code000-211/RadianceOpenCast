@@ -10,7 +10,8 @@ RadianceOpenCast brings full CAST v4 activation steering—**Low-Rank (`r=4`) co
 - **Low-Rank `r=4` Conditional Geodesic Steering (`mode == 4`)**: Per-stream (`hc >= 1`, e.g. Qwen4 `hc=4`) one-sided conditional gate `z_k = max(0, tanh(dot(v_{s,k}, h_s) / ||h_s|| + b_{s,k}))`, scale-invariant clamped step `alpha * stream_scale * ||h_s|| / max(1, ||delta||)`, and exact norm-preserving (or `rho`-scaled) projection to `rho * ||h_s||`.
 - **Multi-Prototype `K=4` Per-Token Gates (`stream_mean_cos`)**: Evaluates `score_g = max_k mean_s cos(h_s - mu_s, c_{g,k,s})` across valid Hyper-Connection streams, driving smooth ramp + leaky-PID loop braking without loud-stream dominance.
 - **Multi-Profile Auto-Routing**: Ships `quality`, `fast`, and `agentic-safe` (Safety-Only: unthrottled `<think>` + Answer with `think_exit` loop protection) inside one `.ocast` file.
-- **Zero-Sync HIP & Host Reference Kernels**: Self-contained HIP (`gfx11`/`gfx12`) and C++ host kernels with zero dependency on private `libr4d/` internals, registered at higher priority (`priority = 200`) than built-in kernels.
+- **`v6.2.2` Out-of-Tree `>64k`/OOD Long-Context Attenuation & Periodic Residual Loop-Breaker**: Overrides `hc_token_gate_pid` (`priority = 200`) to bring smooth `>64k` (`1.0× -> 0.25×` across `64k..192k` tokens) + OOD (`ood_max_dist .. 1.40× ood_max_dist`) steering attenuation and a SpecDec-rollback-exact 128-entry periodic residual `<think>` loop-breaker (`p = 1..20`) directly to unmodified Stock Radiance 2.7.0 – 2.9.0+.
+- **Zero-Sync HIP & Host Reference Kernels**: Self-contained HIP (`gfx11`/`gfx12`) and C++ host kernels with zero dependency on private `libr4d/` internals, registered at higher priority (`priority = 200`) than built-in kernels (`6` schemas, `12` kernels).
 
 ## Building Against Stock Radiance 2.7.0+
 
