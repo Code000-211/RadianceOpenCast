@@ -74,12 +74,25 @@ struct ProfilePolicy {
     int32_t     te_max_think_tokens = 0;
 };
 
+struct ThinkExitPolicy {
+    bool    enabled               = false;
+    int32_t min_think_tokens      = 256;
+    int32_t max_think_tokens      = 0;
+    int32_t pid_gate_index        = 0;
+    float   pid_threshold         = 1.35f;
+    float   pid_full              = 1.40f;
+    int32_t ramp_tokens           = 256;
+    int32_t reserve_output_tokens = 4096;
+    float   bias_start            = 3.0f;
+    float   bias_max              = 22.0f;
+};
+
 struct ThinkExitRoutePolicy {
     int32_t max_think_tokens      = 0;
-    int32_t min_think_tokens      = 2048;
-    int32_t reserve_output_tokens = 1024;
-    float   pid_threshold         = 0.50f;
-    float   pid_full              = 0.98f;
+    int32_t min_think_tokens      = 256;
+    int32_t reserve_output_tokens = 4096;
+    float   pid_threshold         = 1.35f;
+    float   pid_full              = 1.40f;
 };
 
 struct TempAlphaScalingPolicy {
@@ -114,22 +127,59 @@ inline float ocast_compute_entropy_backoff(float ema_h, const EntropyBackoffPoli
 }
 
 struct MultiStreamTtcPolicy {
-    bool                     enabled              = false;
-    std::string              mode                 = "synthesize";
+    bool                     enabled                   = false;
+    std::string              mode                      = "synthesize";
     std::vector<std::string> routes;
-    int32_t                  n_streams            = 3;
+    int32_t                  n_streams                 = 3;
     std::vector<float>       branch_temperatures;
-    int32_t                  max_synthesis_tokens = 4096;
-    int32_t                  trigger_think_tokens = 0;
-    bool                     diverse_branches     = false;
-    bool                     edge_case_synthesis  = false;
+    int32_t                  max_synthesis_tokens      = 18432;
+    int32_t                  trigger_think_tokens      = 0;
+    int32_t                  math_trigger_think_tokens = 0;
+    bool                     diverse_branches          = false;
+    bool                     edge_case_synthesis       = false;
+    float                    synth_temperature         = 0.0f;
+    int32_t                  synth_think_tail_chars    = 0;
+    bool                     canonical_fast_exit       = true;
+    bool                     pin_parent_route          = true;
+    bool                     deepconf_rank             = true;
+    float                    deepconf_min_ratio        = 0.72f;
+    bool                     deepconf_majority_exit    = true;
+    bool                     code_syntax_filter        = true;
+    bool                     differential_synthesis    = true;
+
+    void sanitize() {
+        if (n_streams < 1) n_streams = 1;
+        if (n_streams > 8) n_streams = 8;
+        if (max_synthesis_tokens < 256) max_synthesis_tokens = 256;
+        if (max_synthesis_tokens > 65536) max_synthesis_tokens = 65536;
+        if (trigger_think_tokens < 0) trigger_think_tokens = 0;
+        if (trigger_think_tokens > 32768) trigger_think_tokens = 32768;
+        if (math_trigger_think_tokens < 0) math_trigger_think_tokens = 0;
+        if (math_trigger_think_tokens > 32768) math_trigger_think_tokens = 32768;
+        if (synth_temperature < 0.0f) synth_temperature = 0.0f;
+        if (synth_temperature > 2.0f) synth_temperature = 2.0f;
+        if (synth_think_tail_chars < 0) synth_think_tail_chars = 0;
+        if (synth_think_tail_chars > 16384) synth_think_tail_chars = 16384;
+        if (deepconf_min_ratio < 0.0f) deepconf_min_ratio = 0.0f;
+        if (deepconf_min_ratio > 1.0f) deepconf_min_ratio = 1.0f;
+    }
 
     bool route_enabled(const std::string& route_name) const {
-        if (!enabled) return false;
+        if (!enabled || n_streams <= 1 || route_name.empty()) return false;
         for (const auto& r : routes) {
             if (r == route_name) return true;
         }
         return false;
+    }
+
+    bool matches_route(const std::string& route_name) const {
+        return route_enabled(route_name);
+    }
+
+    float branch_temp(int32_t idx, float fallback) const {
+        if (idx >= 0 && (size_t)idx < branch_temperatures.size())
+            return branch_temperatures[(size_t)idx];
+        return branch_temperatures.empty() ? fallback : branch_temperatures.back();
     }
 };
 
@@ -148,6 +198,12 @@ struct TokenGatePolicy {
     float       target_proj     = 0.0f;
     bool        has_target_cos  = false;
     bool        has_target_proj = false;
+    bool        has_pid         = false;
+    float       pid_kp          = 1.0f;
+    float       pid_ki          = 0.0f;
+    float       pid_kd          = 0.0f;
+    float       pid_gamma       = 0.0f;
+    float       pid_i_max       = 0.0f;
 };
 
 struct BundlePolicy {
@@ -181,10 +237,16 @@ struct BundlePolicy {
     std::string                      auto_tools_profile      = "agentic-safe";
     std::string                      auto_low_effort_profile = "fast";
     std::map<std::string, ProfilePolicy>        profiles;
+    ThinkExitPolicy                             think_exit;
     std::map<std::string, ThinkExitRoutePolicy> think_exit_by_route;
     TempAlphaScalingPolicy                      temp_alpha_scaling;
     EntropyBackoffPolicy                        entropy_backoff;
     MultiStreamTtcPolicy                        multi_stream_ttc;
+
+    std::string route_name_at(int32_t route_idx) const {
+        if (route_idx < 0 || (size_t)route_idx >= route_names.size()) return {};
+        return route_names[(size_t)route_idx];
+    }
 
     const ProfilePolicy* resolve_profile(const std::string& explicit_name,
                                          bool has_tools,

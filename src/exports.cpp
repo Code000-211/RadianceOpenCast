@@ -14,8 +14,8 @@ namespace {
 const RadPluginInfo kInfo = {
     RAD_PLUGIN_KERNEL,
     "opencast",
-    "6.2.2",
-    "CAST v6.2 out-of-tree plugin: Low-Rank Geodesic, MP Token Gates, >64k/OOD Attenuation, Residual Loop-Breaker",
+    "6.3.0",
+    "CAST v6.3 out-of-tree plugin: Low-Rank Geodesic, MP Gates, Per-Route Think-Exit, Embedded Multi-Stream TTC Gateway",
     OPENCAST_BUILD_TARGET,
 };
 }  /* namespace */
@@ -30,6 +30,16 @@ RAD_PLUGIN_ABI_LAYOUT_EXPORT
 extern "C" __attribute__((visibility("default")))
 const RadPluginInfo* rad_plugin_info(void) {
     return &kInfo;
+}
+
+extern "C" __attribute__((visibility("default")))
+int rad_plugin_option_count(void) {
+    return opencast_option_count();
+}
+
+extern "C" __attribute__((visibility("default")))
+const RadOptionSpec* rad_plugin_option_at(int i) {
+    return opencast_option_at(i);
 }
 
 extern "C" __attribute__((visibility("default")))

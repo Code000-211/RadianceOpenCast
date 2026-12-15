@@ -163,7 +163,8 @@ static inline double ocast_row_ans_scale(int32_t flag, int64_t phase) {
     return (q > 0) ? ((double)q * 0.001) : 1.0;
 }
 
-/* Host fallback state buffers matching DeviceBundle v6.2 >64k/OOD attenuation & loop-breaker. */
+/* Host fallback state buffers matching DeviceBundle v6.2/v6.3 >64k/OOD attenuation, loop-breaker,
+ * per-route think_exit, and TTC judge answer-skip. */
 struct HostPluginState {
     std::vector<float>   slot_ood_scale;
     std::vector<int32_t> slot_pos;
@@ -172,6 +173,9 @@ struct HostPluginState {
     std::vector<float>   slot_fp_ring;
     std::vector<int32_t> slot_fp_len;
     std::vector<int32_t> slot_fp_proposed;
+    std::vector<int32_t> slot_route;
+    std::vector<int32_t> slot_skip_answer;
+    std::vector<float>   slot_true_pid;
 
     HostPluginState() { reset(); }
 
@@ -183,10 +187,72 @@ struct HostPluginState {
         slot_fp_ring.assign((size_t)OPENCAST_MAX_PLUGIN_SLOTS * (size_t)OPENCAST_LOOP_RING_LEN, 0.0f);
         slot_fp_len.assign((size_t)OPENCAST_MAX_PLUGIN_SLOTS, 0);
         slot_fp_proposed.assign((size_t)OPENCAST_MAX_PLUGIN_SLOTS, 0);
+        slot_route.assign((size_t)OPENCAST_MAX_PLUGIN_SLOTS, -1);
+        slot_skip_answer.assign((size_t)OPENCAST_MAX_PLUGIN_SLOTS, 0);
+        slot_true_pid.assign((size_t)OPENCAST_MAX_PLUGIN_SLOTS * (size_t)OPENCAST_PID_HIST_CAP * 2u, 0.0f);
     }
 };
 
 static HostPluginState g_host_state;
+
+static inline void ocast_map_route_think_exit_pid_host(int32_t ph, int32_t t_think,
+                                                       float u_true, float I_next_true, float e_t,
+                                                       float kp, float ki, int32_t route,
+                                                       const float* route_te_cfg,
+                                                       int32_t base_min, int32_t base_max,
+                                                       int32_t base_ramp, float base_thresh,
+                                                       float base_full,
+                                                       float* out_I, float* out_e) {
+    if (ph != 2 && ph != 3) {
+        *out_I = I_next_true;
+        *out_e = e_t;
+        return;
+    }
+    int32_t rt_min    = base_min;
+    int32_t rt_max    = base_max;
+    float   rt_thresh = base_thresh;
+    float   rt_full   = base_full;
+    if (route >= 0 && route < OPENCAST_MAX_ROUTES && route_te_cfg != nullptr) {
+        rt_min    = (int32_t)route_te_cfg[route * 4 + 0];
+        rt_max    = (int32_t)route_te_cfg[route * 4 + 1];
+        rt_thresh = route_te_cfg[route * 4 + 2];
+        rt_full   = route_te_cfg[route * 4 + 3];
+    }
+    bool  triggered = false;
+    float prog      = 0.0f;
+    if (t_think >= rt_min) {
+        if (std::isfinite(u_true) && u_true >= rt_thresh) {
+            triggered = true;
+            const float denom = std::max(1e-5f, rt_full - rt_thresh);
+            const float p_pid = std::min(1.0f, std::max(0.0f, (u_true - rt_thresh) / denom));
+            if (p_pid > prog) prog = p_pid;
+        }
+        if (rt_max > 0 && t_think >= rt_max) {
+            triggered = true;
+            const float rden  = (float)(base_ramp > 1 ? base_ramp : 1);
+            const float p_tok = std::min(1.0f, std::max(0.0f, (float)(t_think - rt_max) / rden));
+            if (p_tok > prog) prog = p_tok;
+        }
+    }
+    float u_want = 0.0f;
+    if (triggered) {
+        const float bspan = std::max(1e-4f, base_full - base_thresh);
+        u_want = base_thresh + prog * bspan + (prog >= 1.0f ? 0.01f : 0.0f);
+    } else {
+        const float safe_cap = std::max(0.0f, base_thresh * 0.5f);
+        u_want = std::isfinite(u_true) ? std::min(std::max(u_true, 0.0f), safe_cap) : 0.0f;
+    }
+    if (ki > 1e-6f) {
+        *out_I = u_want / ki;
+        *out_e = 0.0f;
+    } else if (kp > 1e-6f) {
+        *out_I = 0.0f;
+        *out_e = u_want / kp;
+    } else {
+        *out_I = I_next_true;
+        *out_e = e_t;
+    }
+}
 
 static inline float ocast_long_ctx_scale_host(int32_t pos) {
     if (pos <= 65536) return 1.0f;
@@ -512,6 +578,20 @@ extern "C" int ocast_hc_cast_route_host(const RadArgs* a, RadStream) {
     float*         tr = trace_out ? static_cast<float*>(trace_out->data) : nullptr;
 
     /* Sequential forward pass guarantees deterministic last-row-wins per slot. */
+    const int32_t rk = (a->rank >= 0 && a->rank < OPENCAST_MAX_TP_RANKS) ? a->rank : 0;
+    ocast::RouteTelemetryShared* telem =
+        (bi && bi->d_telem) ? bi->d_telem : ocast::active_route_telemetry();
+    int32_t* slot_rt = (bi && bi->d_slot_route)       ? bi->d_slot_route       : g_host_state.slot_route.data();
+    int32_t* slot_sk = (bi && bi->d_slot_skip_answer) ? bi->d_slot_skip_answer : g_host_state.slot_skip_answer.data();
+    int32_t min_route_slot = 0x7fffffff;
+    for (int64_t k = 0; k < rows; ++k) {
+        const int32_t fk = of[k];
+        if ((fk & 0xF) == 1) {
+            const int32_t sk = (fk >> 8) & 0xFFF;
+            if (sk >= 0 && sk < (int32_t)max_slots && sk < min_route_slot) min_route_slot = sk;
+        }
+    }
+
     std::vector<double> dvec((size_t)hn);
     for (int64_t r = 0; r < rows; ++r) {
         const int32_t flag = of[r];
@@ -581,11 +661,46 @@ extern "C" int ocast_hc_cast_route_host(const RadArgs* a, RadStream) {
         const double margin = (n_routes > 1) ? (best_s - second_s) : 0.0;
         if (n_routes > 1 && margin < min_margin) { best = -1; abstained = 1; }
         if (check_ood && ood_dist > ood_max) { best = -1; abstained = 2; }
+
+        int32_t forced   = 0;
+        int32_t skip_ans = 0;
+        if ((int32_t)slot == min_route_slot && telem) {
+            const uint32_t req = __atomic_load_n(&telem->judge_req_seq, __ATOMIC_ACQUIRE);
+            uint32_t ack = __atomic_load_n(&telem->judge_ack_seq[rk], __ATOMIC_RELAXED);
+            if (req != ack &&
+                __atomic_compare_exchange_n(&telem->judge_ack_seq[rk], &ack, req,
+                                            false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                const int32_t fr = __atomic_load_n(&telem->judge_forced_route, __ATOMIC_RELAXED);
+                const int32_t sa = __atomic_load_n(&telem->judge_skip_answer, __ATOMIC_RELAXED);
+                if (fr >= 0 && fr < (int32_t)n_routes) {
+                    best      = fr;
+                    forced    = 1;
+                    abstained = 0;
+                }
+                skip_ans = (sa != 0) ? 1 : 0;
+            }
+        }
+
         sr[slot] = best;
         float* slot_ood_sc = (bi && bi->d_slot_ood_scale) ? bi->d_slot_ood_scale
                                                           : g_host_state.slot_ood_scale.data();
-        if (slot_ood_sc && slot >= 0 && slot < OPENCAST_MAX_PLUGIN_SLOTS) {
-            slot_ood_sc[slot] = check_ood ? ocast_ood_gate_scale_host(ood_dist, ood_max) : 1.0f;
+        if (slot >= 0 && slot < OPENCAST_MAX_PLUGIN_SLOTS) {
+            if (slot_rt) slot_rt[slot] = best;
+            if (slot_sk) slot_sk[slot] = skip_ans;
+            if (slot_ood_sc) {
+                slot_ood_sc[slot] = (forced || !check_ood)
+                                        ? 1.0f
+                                        : ocast_ood_gate_scale_host(ood_dist, ood_max);
+            }
+        }
+        if (rk == 0 && telem) {
+            const uint32_t cur = __atomic_fetch_add(&telem->write_cursor, 1u, __ATOMIC_RELAXED);
+            auto& ev = telem->ring[cur & (OPENCAST_ROUTE_RING_CAP - 1)];
+            ev.slot       = (int32_t)slot;
+            ev.batch_rows = (int32_t)rows;
+            ev.route      = best;
+            ev.forced     = forced;
+            __atomic_store_n(&ev.seq, cur + 1u, __ATOMIC_RELEASE);
         }
         if (tr) {
             float* tslot = tr + slot * 6;
@@ -660,8 +775,9 @@ extern "C" int ocast_hc_cast_add_host(const RadArgs* a, RadStream) {
     const float*   lrb    = (bi && bi->d_v) ? bi->d_lr_b : (lr_b_t ? static_cast<const float*>(lr_b_t->data) : nullptr);
     const float*   erho   = (bi && bi->d_exp_rho) ? bi->d_exp_rho : (exp_rho_t ? static_cast<const float*>(exp_rho_t->data) : nullptr);
     const float*   ess    = (bi && bi->d_exp_sscale) ? bi->d_exp_sscale : (exp_ss_t ? static_cast<const float*>(exp_ss_t->data) : nullptr);
-    const int32_t* slot_pos    = (bi && bi->d_slot_pos) ? bi->d_slot_pos : g_host_state.slot_pos.data();
-    const float*   slot_ood_sc = (bi && bi->d_slot_ood_scale) ? bi->d_slot_ood_scale : g_host_state.slot_ood_scale.data();
+    const int32_t* slot_pos      = (bi && bi->d_slot_pos) ? bi->d_slot_pos : g_host_state.slot_pos.data();
+    const float*   slot_ood_sc   = (bi && bi->d_slot_ood_scale) ? bi->d_slot_ood_scale : g_host_state.slot_ood_scale.data();
+    const int32_t* slot_skip_ans = (bi && bi->d_slot_skip_answer) ? bi->d_slot_skip_answer : g_host_state.slot_skip_answer.data();
 
     std::vector<double> hv((size_t)n);
     for (int64_t r = 0; r < rows; ++r) {
@@ -670,6 +786,8 @@ extern "C" int ocast_hc_cast_add_host(const RadArgs* a, RadStream) {
         if (phase < 2 || phase > 4 || ((phase_allow >> (phase - 2)) & 1) == 0) continue;
         const int64_t slot = (flag >> 8) & 0xFFF;
         if (slot < 0 || slot >= max_slots) continue;
+        if (phase == 4 && slot_skip_ans && slot < OPENCAST_MAX_PLUGIN_SLOTS && slot_skip_ans[slot] != 0)
+            continue;
         const int32_t route = sr[slot];
         if (route < 0 || route >= n_routes) continue;
         const int32_t expert = rm[route * 3 + (phase - 2)];
@@ -892,8 +1010,11 @@ extern "C" int ocast_hc_token_gate_pid_host(const RadArgs* a, RadStream) {
     float*         slot_fp_ring     = (bi && bi->d_slot_fp_ring)     ? bi->d_slot_fp_ring     : g_host_state.slot_fp_ring.data();
     int32_t*       slot_fp_len      = (bi && bi->d_slot_fp_len)      ? bi->d_slot_fp_len      : g_host_state.slot_fp_len.data();
     int32_t*       slot_fp_proposed = (bi && bi->d_slot_fp_proposed) ? bi->d_slot_fp_proposed : g_host_state.slot_fp_proposed.data();
+    const int32_t* slot_route       = (bi && bi->d_slot_route)       ? bi->d_slot_route       : g_host_state.slot_route.data();
+    float*         slot_true_pid    = (bi && bi->d_slot_true_pid)    ? bi->d_slot_true_pid    : g_host_state.slot_true_pid.data();
     const int32_t  primary_g        = bi ? bi->primary_pid_gate : 0;
     const int32_t  loop_g           = bi ? bi->loop_pid_gate    : 0;
+    const bool     use_route_te     = (bi != nullptr && bi->has_route_te != 0 && bi->d_route_te_cfg != nullptr);
 
     /* Run primary_g first if active in eval_mask so same-call non-primary gates see updated slot_pos. */
     std::vector<int32_t> gate_order;
@@ -925,9 +1046,16 @@ extern "C" int ocast_hc_token_gate_pid_host(const RadArgs* a, RadStream) {
             const float gamma = pc[g * 5 + 3], i_max = pc[g * 5 + 4];
             const float gscale = gc[g * 5 + 2];
 
+            const bool valid_pslot = (slot >= 0 && slot < OPENCAST_MAX_PLUGIN_SLOTS);
+            const bool split_true_pid = use_route_te && valid_pslot && (g == loop_g) &&
+                                        (slot_true_pid != nullptr) && (pid_hist <= OPENCAST_PID_HIST_CAP);
+
             float* hist = pst + (((int64_t)slot * n_gates + g) * pid_hist) * 2;
-            float I_prev = hist[prev_idx * 2 + 0];
-            float e_prev = hist[prev_idx * 2 + 1];
+            float* true_hist = split_true_pid
+                                   ? (slot_true_pid + (int64_t)slot * OPENCAST_PID_HIST_CAP * 2)
+                                   : hist;
+            float I_prev = true_hist[prev_idx * 2 + 0];
+            float e_prev = true_hist[prev_idx * 2 + 1];
             if (!std::isfinite(I_prev) || I_prev < 0.0f) I_prev = 0.0f;
             if (I_prev > i_max) I_prev = i_max;
             if (!std::isfinite(e_prev) || e_prev < 0.0f) e_prev = 0.0f;
@@ -937,9 +1065,8 @@ extern "C" int ocast_hc_token_gate_pid_host(const RadArgs* a, RadStream) {
             const bool is_prefill_chunk = ((f0 & 0x20) != 0) || ((fl & 0x20) != 0) ||
                                           ((f0 & 0xF) < 2) || (q_len > (int32_t)pid_hist);
 
-            const bool valid_pslot = (slot >= 0 && slot < OPENCAST_MAX_PLUGIN_SLOTS);
-            const bool is_primary  = valid_pslot && (slot_pos != nullptr) &&
-                                     (slot_proposed != nullptr) && (g == primary_g);
+            const bool is_primary = valid_pslot && (slot_pos != nullptr) &&
+                                    (slot_proposed != nullptr) && (g == primary_g);
             int32_t cur_pos = (valid_pslot && slot_pos) ? slot_pos[slot] : 0;
             if (is_primary && !is_prefill_chunk) {
                 const int32_t prev_prop = slot_proposed[slot];
@@ -967,6 +1094,7 @@ extern "C" int ocast_hc_token_gate_pid_host(const RadArgs* a, RadStream) {
                     fp_len = (fp_len > rejected) ? (fp_len - rejected) : 0;
                 }
             }
+            const int32_t slot_rt = (valid_pslot && slot_route) ? slot_route[slot] : -1;
 
             bool loop_detected = false;
             for (int32_t j = 0; j < q_len; ++j) {
@@ -1004,8 +1132,12 @@ extern "C" int ocast_hc_token_gate_pid_host(const RadArgs* a, RadStream) {
                 if (ph < 2 || ph > 4 || e_t < 0.0f) {
                     *cell = 0.0f;
                     if (!is_prefill_chunk && j < (int32_t)pid_hist) {
-                        hist[j * 2 + 0] = I_prev;
-                        hist[j * 2 + 1] = e_prev;
+                        true_hist[j * 2 + 0] = I_prev;
+                        true_hist[j * 2 + 1] = e_prev;
+                        if (split_true_pid) {
+                            hist[j * 2 + 0] = 0.0f;
+                            hist[j * 2 + 1] = 0.0f;
+                        }
                     }
                     continue;
                 }
@@ -1018,9 +1150,21 @@ extern "C" int ocast_hc_token_gate_pid_host(const RadArgs* a, RadStream) {
                 I_prev = I_next;
                 e_prev = e_t;
                 if (!is_prefill_chunk && j < (int32_t)pid_hist) {
+                    true_hist[j * 2 + 0] = I_next;
+                    true_hist[j * 2 + 1] = e_t;
                     if (loop_detected && (ph == 2 || ph == 3)) {
                         hist[j * 2 + 0] = std::max(i_max, 2.5f);
                         hist[j * 2 + 1] = 2.5f;
+                    } else if (split_true_pid) {
+                        const int32_t t_think = track_loop ? fp_len : (row_pos + 1);
+                        float I_out = I_next, e_out = e_t;
+                        ocast_map_route_think_exit_pid_host(
+                            ph, t_think, u_t, I_next, e_t, kp, ki, slot_rt,
+                            bi->d_route_te_cfg, bi->base_te_min, bi->base_te_max,
+                            bi->base_te_ramp, bi->base_te_thresh, bi->base_te_full,
+                            &I_out, &e_out);
+                        hist[j * 2 + 0] = I_out;
+                        hist[j * 2 + 1] = e_out;
                     } else {
                         hist[j * 2 + 0] = I_next;
                         hist[j * 2 + 1] = e_t;
@@ -1036,7 +1180,7 @@ extern "C" int ocast_hc_token_gate_pid_host(const RadArgs* a, RadStream) {
                     slot_fp_len[slot]      = 0;
                     slot_fp_proposed[slot] = 0;
                 } else {
-                    if (fp_len > 8 * OPENCAST_LOOP_RING_LEN) {
+                    if (fp_len > (1 << 29)) {
                         fp_len = 2 * OPENCAST_LOOP_RING_LEN + (fp_len & (OPENCAST_LOOP_RING_LEN - 1));
                     }
                     slot_fp_len[slot]      = fp_len;
@@ -1044,8 +1188,12 @@ extern "C" int ocast_hc_token_gate_pid_host(const RadArgs* a, RadStream) {
                 }
             }
             if (is_prefill_chunk) {
-                hist[0] = I_prev;
-                hist[1] = e_prev;
+                true_hist[0] = I_prev;
+                true_hist[1] = e_prev;
+                if (split_true_pid) {
+                    hist[0] = 0.0f;
+                    hist[1] = 0.0f;
+                }
             }
         }
     }
@@ -1201,8 +1349,9 @@ extern "C" int ocast_hc_cast_tgate_add_host(const RadArgs* a, RadStream) {
     const float*   ess  = (bi && bi->d_exp_sscale) ? bi->d_exp_sscale : (exp_ss_t ? static_cast<const float*>(exp_ss_t->data) : nullptr);
     const float*   grho = (bi && bi->d_gate_rho) ? bi->d_gate_rho : (gate_rho_t ? static_cast<const float*>(gate_rho_t->data) : nullptr);
     const float*   gss  = (bi && bi->d_gate_sscale) ? bi->d_gate_sscale : (gate_ss_t ? static_cast<const float*>(gate_ss_t->data) : nullptr);
-    const int32_t* slot_pos    = (bi && bi->d_slot_pos) ? bi->d_slot_pos : g_host_state.slot_pos.data();
-    const float*   slot_ood_sc = (bi && bi->d_slot_ood_scale) ? bi->d_slot_ood_scale : g_host_state.slot_ood_scale.data();
+    const int32_t* slot_pos      = (bi && bi->d_slot_pos) ? bi->d_slot_pos : g_host_state.slot_pos.data();
+    const float*   slot_ood_sc   = (bi && bi->d_slot_ood_scale) ? bi->d_slot_ood_scale : g_host_state.slot_ood_scale.data();
+    const int32_t* slot_skip_ans = (bi && bi->d_slot_skip_answer) ? bi->d_slot_skip_answer : g_host_state.slot_skip_answer.data();
 
     std::vector<double> hv((size_t)n);
     for (int64_t r = 0; r < rows; ++r) {
@@ -1212,7 +1361,11 @@ extern "C" int ocast_hc_cast_tgate_add_host(const RadArgs* a, RadStream) {
             const int32_t flag = of[r];
             const int64_t phase = flag & 0xF;
             const int64_t slot = (flag >> 8) & 0xFFF;
-            if (phase >= 2 && phase <= 4 && ((phase_allow >> (phase - 2)) & 1) != 0 &&
+            const bool skip_row_ans = (phase == 4 && slot_skip_ans &&
+                                       slot >= 0 && slot < OPENCAST_MAX_PLUGIN_SLOTS &&
+                                       slot_skip_ans[slot] != 0);
+            if (!skip_row_ans && phase >= 2 && phase <= 4 &&
+                ((phase_allow >> (phase - 2)) & 1) != 0 &&
                 slot >= 0 && slot < max_slots) {
                 const int32_t route = sr[slot];
                 if (route >= 0 && route < n_routes) {
@@ -1316,6 +1469,7 @@ extern "C" int ocast_host_hc_cast_tgate_add(const RadArgs* a, RadStream s) {
 }
 extern "C" void ocast_host_reset_plugin_state(void) {
     g_host_state.reset();
+    ocast::reset_route_telemetry(ocast::active_route_telemetry());
 }
 extern "C" int ocast_host_think_exit_bias(float* logits, int64_t width,
                                           const int32_t* rows, const int32_t* cols,

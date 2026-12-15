@@ -2,6 +2,7 @@
 #pragma once
 
 #include "ocast_format.h"
+#include "ocast_telemetry.h"
 #include "opencast_kernels.h"
 #include "rad_abi.h"
 
@@ -12,6 +13,8 @@
 
 int                  opencast_schema_count();
 const RadOpSchema*   opencast_schema_at(int i);
+int                  opencast_option_count();
+const RadOptionSpec* opencast_option_at(int i);
 RadKernelInfo        opencast_make_row(int op, RadLaunchFn launch, int domain, int priority,
                                        const char* name);
 
@@ -71,6 +74,19 @@ struct BoundOpInstance {
     float*       d_slot_fp_ring     = nullptr; /* [OPENCAST_MAX_PLUGIN_SLOTS * OPENCAST_LOOP_RING_LEN] */
     int32_t*     d_slot_fp_len      = nullptr; /* [OPENCAST_MAX_PLUGIN_SLOTS] */
     int32_t*     d_slot_fp_proposed = nullptr; /* [OPENCAST_MAX_PLUGIN_SLOTS] */
+
+    /* v6.3 out-of-tree kernel-level `think_exit_by_route`, route telemetry, and TTC judge pinning. */
+    int32_t               has_route_te       = 0;
+    int32_t               base_te_min        = 256;
+    int32_t               base_te_max        = 0;
+    int32_t               base_te_ramp       = 256;
+    float                 base_te_thresh     = 1.35f;
+    float                 base_te_full       = 1.40f;
+    const float*          d_route_te_cfg     = nullptr; /* [OPENCAST_MAX_ROUTES * 4] */
+    int32_t*              d_slot_route       = nullptr; /* [OPENCAST_MAX_PLUGIN_SLOTS] */
+    int32_t*              d_slot_skip_answer = nullptr; /* [OPENCAST_MAX_PLUGIN_SLOTS] */
+    float*                d_slot_true_pid    = nullptr; /* [OPENCAST_MAX_PLUGIN_SLOTS * OPENCAST_PID_HIST_CAP * 2] */
+    RouteTelemetryShared* d_telem            = nullptr; /* zero-copy mapped ring / host ring */
 };
 
 const RuntimeBundle& runtime_bundle();

@@ -1,0 +1,46 @@
+/* ocast_telemetry.h -- Zero-sync POD telemetry & TP-safe judge-pinning ring shared by Host, HIP,
+ * and the embedded Multi-Stream TTC Gateway.
+ *
+ * Kept pure C/C++ POD (<stdint.h> only) so it compiles identically in `.hip` device code,
+ * `opencast_host.cpp`, and `ocast_ttc_gateway.cpp`.
+ */
+#pragma once
+
+#include <stdint.h>
+
+#define OPENCAST_ROUTE_RING_CAP 64
+#define OPENCAST_MAX_TP_RANKS   16
+#define OPENCAST_PID_HIST_CAP   65
+#define OPENCAST_MAX_ROUTES     16
+
+namespace ocast {
+
+struct RouteTelemetryEvent {
+    uint32_t seq;        /* 1-based monotonic commit stamp; written last with release semantics */
+    int32_t  slot;       /* scheduler slot [0..max_slots) */
+    int32_t  batch_rows; /* batch rows in prefill launch */
+    int32_t  route;      /* latched route index [0..n_routes) or -1 on abstain */
+    int32_t  forced;     /* 1 if pinned via JudgePinTicket, 0 if natural router */
+};
+
+struct RouteTelemetryShared {
+    uint32_t            write_cursor;
+    uint32_t            judge_req_seq;
+    uint32_t            judge_ack_seq[OPENCAST_MAX_TP_RANKS];
+    int32_t             judge_forced_route;
+    int32_t             judge_skip_answer;
+    RouteTelemetryEvent ring[OPENCAST_ROUTE_RING_CAP];
+};
+
+/* Active process-wide telemetry block (points to hipHostMallocMapped memory when HIP device
+ * bundle 0 is active, or to static host memory otherwise). */
+RouteTelemetryShared* active_route_telemetry();
+void                  set_active_route_telemetry(RouteTelemetryShared* ptr);
+void                  reset_route_telemetry(RouteTelemetryShared* ptr);
+
+uint32_t telemetry_snapshot_cursor();
+bool     telemetry_read_after(uint32_t prev_cursor, RouteTelemetryEvent* out_ev);
+uint32_t telemetry_arm_judge_pin(int32_t forced_route, bool skip_answer);
+void     telemetry_disarm_judge_pin(uint32_t armed_seq);
+
+}  /* namespace ocast */

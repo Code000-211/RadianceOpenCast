@@ -674,6 +674,30 @@ def cmd_emit_shim(args: argparse.Namespace) -> int:
     if isinstance(tools_prof, dict) and tools_prof.get("skip_answer") and "skip_answer_on_tools" not in cast:
         cast["skip_answer_on_tools"] = True
 
+    # Lower shim think_exit.min_think_tokens (and think_exit_by_effort[*].min_think_tokens) to the
+    # minimum across think_exit_by_route so Stock Radiance 2.9.0 polls pid_u early enough for fast
+    # routes (e.g. concise_direct at 128 tokens) while opencast.so's hc_token_gate_pid enforces each
+    # route's true min_think_tokens, max_think_tokens, and pid_threshold on GPU.
+    te_cfg = cast.get("think_exit")
+    te_routes = cast.get("think_exit_by_route")
+    if isinstance(te_cfg, dict) and isinstance(te_routes, dict) and te_routes:
+        route_mins = [
+            int(rc["min_think_tokens"])
+            for rc in te_routes.values()
+            if isinstance(rc, dict) and isinstance(rc.get("min_think_tokens"), (int, float))
+        ]
+        if route_mins:
+            min_rt = min(route_mins)
+            cur_min = int(te_cfg.get("min_think_tokens", min_rt))
+            if min_rt < cur_min:
+                te_cfg["min_think_tokens"] = min_rt
+            te_eff = cast.get("think_exit_by_effort")
+            if isinstance(te_eff, dict):
+                for ec in te_eff.values():
+                    if isinstance(ec, dict) and isinstance(ec.get("min_think_tokens"), (int, float)):
+                        if min_rt < int(ec["min_think_tokens"]):
+                            ec["min_think_tokens"] = min_rt
+
     # Stock 2.7.0+ compatible sidecar JSON (map lowrank_geodesic -> geodesic_cosine_clamp;
     # keep think_exit_by_route & multi_stream_ttc in `cast`, ignored on 2.7-2.9 and active on 2.9+ TTC)
     if "expert_inject_mode" in cast and isinstance(cast["expert_inject_mode"], list):

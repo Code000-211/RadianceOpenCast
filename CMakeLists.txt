@@ -1,9 +1,11 @@
 cmake_minimum_required(VERSION 3.21)
-project(RadianceOpenCast VERSION 4.0.0 LANGUAGES CXX)
+project(RadianceOpenCast VERSION 6.3.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
+
+find_package(Threads REQUIRED)
 
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE "Release" CACHE STRING "Build type (Release required for static-stack HIP kernels)" FORCE)
@@ -11,6 +13,7 @@ endif()
 
 option(OPENCAST_WITH_HIP "Build ROCm/HIP device kernels (gfx11/gfx12)" ON)
 option(OPENCAST_BUILD_TESTS "Build standalone CTest unit tests" ON)
+option(OPENCAST_BUILD_PROXY "Build standalone ocast-ttc-proxy sidecar binary" ON)
 set(RADIANCE_SRC_DIR "" CACHE PATH "Path to Radiance source tree (fallback when find_package(radiance) is not used)")
 set(OPENCAST_GPU_TARGETS "gfx1201" CACHE STRING "Semicolon-separated ROCm GPU targets (e.g. gfx1100;gfx1201)")
 
@@ -61,6 +64,7 @@ endif()
 
 set(OPENCAST_COMMON_SOURCES
   ${CMAKE_CURRENT_SOURCE_DIR}/src/ocast_loader.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/ocast_ttc_gateway.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/src/opencast_host.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/src/opencast_plugin.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/src/exports.cpp
@@ -83,6 +87,7 @@ if(OPENCAST_USE_RAD_PLUGIN_MACRO)
     target_compile_definitions(opencast PRIVATE OPENCAST_BUILD_TARGET="host")
   endif()
   target_include_directories(opencast PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(opencast PRIVATE Threads::Threads)
   target_compile_options(opencast PRIVATE -ffp-contract=off)
 else()
   if(OPENCAST_HIP_ENABLED)
@@ -116,23 +121,37 @@ else()
   target_include_directories(opencast PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
     ${OPENCAST_ABI_INCLUDE_DIR})
+  target_link_libraries(opencast PRIVATE Threads::Threads)
   target_compile_options(opencast PRIVATE -ffp-contract=off -Wall -Wextra)
 endif()
 
-# 4. Standalone unit test binary (host-only + dlopen ABI-49 check on opencast.so).
+# 4. Standalone sidecar Multi-Stream TTC Gateway binary `ocast-ttc-proxy` (zero Radiance link deps).
+if(OPENCAST_BUILD_PROXY)
+  add_executable(ocast-ttc-proxy
+    ${CMAKE_CURRENT_SOURCE_DIR}/tools/ocast_ttc_proxy.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/ocast_loader.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/ocast_ttc_gateway.cpp
+  )
+  target_include_directories(ocast-ttc-proxy PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(ocast-ttc-proxy PRIVATE Threads::Threads)
+  target_compile_options(ocast-ttc-proxy PRIVATE -Wall -Wextra)
+endif()
+
+# 5. Standalone unit test binary (host-only + dlopen ABI-49/50 check on opencast.so).
 if(OPENCAST_BUILD_TESTS)
   enable_testing()
   add_executable(ocast_plugin_test
     ${CMAKE_CURRENT_SOURCE_DIR}/tests/ocast_plugin_test.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/ocast_loader.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/ocast_ttc_gateway.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/opencast_host.cpp
   )
   target_include_directories(ocast_plugin_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   if(OPENCAST_USE_RAD_PLUGIN_MACRO)
-    target_link_libraries(ocast_plugin_test PRIVATE rad_abi ${CMAKE_DL_LIBS})
+    target_link_libraries(ocast_plugin_test PRIVATE rad_abi Threads::Threads ${CMAKE_DL_LIBS})
   else()
     target_include_directories(ocast_plugin_test PRIVATE ${OPENCAST_ABI_INCLUDE_DIR})
-    target_link_libraries(ocast_plugin_test PRIVATE ${CMAKE_DL_LIBS})
+    target_link_libraries(ocast_plugin_test PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
   endif()
   target_compile_definitions(ocast_plugin_test PRIVATE
     OPENCAST_PLUGIN_SO="$<TARGET_FILE:opencast>")

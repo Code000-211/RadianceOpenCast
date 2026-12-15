@@ -334,10 +334,37 @@ bool parse_policy_json(const std::string& text, BundlePolicy* out, std::string* 
             for (const JVal& x : rn->arr)
                 if (x.type == JVal::Str) out->route_names.push_back(x.str);
         }
+        if (const JVal* te = cj->get("think_exit"); te && te->type == JVal::Obj) {
+            if (const JVal* v = te->get("enabled"); v && v->type == JVal::Bool)
+                out->think_exit.enabled = v->b;
+            if (const JVal* v = te->get("min_think_tokens"); v && v->type == JVal::Num)
+                out->think_exit.min_think_tokens = (int32_t)v->num;
+            if (const JVal* v = te->get("max_think_tokens"); v && v->type == JVal::Num)
+                out->think_exit.max_think_tokens = (int32_t)v->num;
+            if (const JVal* v = te->get("pid_gate_index"); v && v->type == JVal::Num)
+                out->think_exit.pid_gate_index = (int32_t)v->num;
+            if (const JVal* v = te->get("pid_threshold"); v && v->type == JVal::Num)
+                out->think_exit.pid_threshold = (float)v->num;
+            if (const JVal* v = te->get("pid_full"); v && v->type == JVal::Num)
+                out->think_exit.pid_full = (float)v->num;
+            if (const JVal* v = te->get("ramp_tokens"); v && v->type == JVal::Num)
+                out->think_exit.ramp_tokens = (int32_t)v->num;
+            if (const JVal* v = te->get("reserve_output_tokens"); v && v->type == JVal::Num)
+                out->think_exit.reserve_output_tokens = (int32_t)v->num;
+            if (const JVal* v = te->get("bias_start"); v && v->type == JVal::Num)
+                out->think_exit.bias_start = (float)v->num;
+            if (const JVal* v = te->get("bias_max"); v && v->type == JVal::Num)
+                out->think_exit.bias_max = (float)v->num;
+        }
         if (const JVal* tebr = cj->get("think_exit_by_route"); tebr && tebr->type == JVal::Obj) {
             for (const auto& kv : tebr->obj) {
                 if (kv.second.type != JVal::Obj) continue;
                 ThinkExitRoutePolicy tp;
+                tp.min_think_tokens      = out->think_exit.min_think_tokens;
+                tp.max_think_tokens      = out->think_exit.max_think_tokens;
+                tp.reserve_output_tokens = out->think_exit.reserve_output_tokens;
+                tp.pid_threshold         = out->think_exit.pid_threshold;
+                tp.pid_full              = out->think_exit.pid_full;
                 if (const JVal* v = kv.second.get("max_think_tokens"); v && v->type == JVal::Num)
                     tp.max_think_tokens = (int32_t)v->num;
                 if (const JVal* v = kv.second.get("min_think_tokens"); v && v->type == JVal::Num)
@@ -373,71 +400,62 @@ bool parse_policy_json(const std::string& text, BundlePolicy* out, std::string* 
             if (const JVal* v = eb->get("ema_decay"); v && v->type == JVal::Num)
                 out->entropy_backoff.ema_decay = (float)v->num;
         };
-        auto parse_ttc = [&](const JVal* ttc) {
-            if (!ttc || ttc->type != JVal::Obj) return;
-            if (const JVal* v = ttc->get("enabled"); v && v->type == JVal::Bool)
-                out->multi_stream_ttc.enabled = v->b;
-            if (const JVal* v = ttc->get("mode"); v && v->type == JVal::Str)
-                out->multi_stream_ttc.mode = v->str;
-            if (const JVal* v = ttc->get("n_streams"); v && v->type == JVal::Num)
-                out->multi_stream_ttc.n_streams = (int32_t)v->num;
-            if (const JVal* v = ttc->get("max_synthesis_tokens"); v && v->type == JVal::Num)
-                out->multi_stream_ttc.max_synthesis_tokens = (int32_t)v->num;
-            if (const JVal* v = ttc->get("trigger_think_tokens"); v && v->type == JVal::Num) {
-                int32_t tt = (int32_t)v->num;
-                if (tt < 0) tt = 0;
-                if (tt > 32768) tt = 32768;
-                out->multi_stream_ttc.trigger_think_tokens = tt;
-            }
-            if (const JVal* v = ttc->get("diverse_branches"); v && v->type == JVal::Bool)
-                out->multi_stream_ttc.diverse_branches = v->b;
-            if (const JVal* v = ttc->get("edge_case_synthesis"); v && v->type == JVal::Bool)
-                out->multi_stream_ttc.edge_case_synthesis = v->b;
-            if (const JVal* rs = ttc->get("routes"); rs && rs->type == JVal::Arr) {
-                out->multi_stream_ttc.routes.clear();
-                for (const JVal& x : rs->arr)
-                    if (x.type == JVal::Str) out->multi_stream_ttc.routes.push_back(x.str);
-            }
-            if (const JVal* bt = ttc->get("branch_temperatures"); bt && bt->type == JVal::Arr) {
-                out->multi_stream_ttc.branch_temperatures.clear();
-                for (const JVal& x : bt->arr)
-                    if (x.type == JVal::Num) out->multi_stream_ttc.branch_temperatures.push_back((float)x.num);
-            }
-        };
         parse_tas(cj->get("temp_alpha_scaling"));
         parse_eb(cj->get("entropy_backoff"));
-        parse_ttc(cj->get("multi_stream_ttc"));
     }
-    if (const JVal* ttc_top = root.get("multi_stream_ttc"); ttc_top && ttc_top->type == JVal::Obj) {
-        if (const JVal* v = ttc_top->get("enabled"); v && v->type == JVal::Bool)
-            out->multi_stream_ttc.enabled = v->b;
-        if (const JVal* v = ttc_top->get("mode"); v && v->type == JVal::Str)
-            out->multi_stream_ttc.mode = v->str;
-        if (const JVal* v = ttc_top->get("n_streams"); v && v->type == JVal::Num)
-            out->multi_stream_ttc.n_streams = (int32_t)v->num;
-        if (const JVal* v = ttc_top->get("max_synthesis_tokens"); v && v->type == JVal::Num)
-            out->multi_stream_ttc.max_synthesis_tokens = (int32_t)v->num;
-        if (const JVal* v = ttc_top->get("trigger_think_tokens"); v && v->type == JVal::Num) {
-            int32_t tt = (int32_t)v->num;
-            if (tt < 0) tt = 0;
-            if (tt > 32768) tt = 32768;
-            out->multi_stream_ttc.trigger_think_tokens = tt;
-        }
-        if (const JVal* v = ttc_top->get("diverse_branches"); v && v->type == JVal::Bool)
-            out->multi_stream_ttc.diverse_branches = v->b;
-        if (const JVal* v = ttc_top->get("edge_case_synthesis"); v && v->type == JVal::Bool)
-            out->multi_stream_ttc.edge_case_synthesis = v->b;
-        if (const JVal* rs = ttc_top->get("routes"); rs && rs->type == JVal::Arr) {
-            out->multi_stream_ttc.routes.clear();
+    auto parse_ttc_obj = [&](const JVal* ttc) {
+        if (!ttc || ttc->type != JVal::Obj) return;
+        auto& dst = out->multi_stream_ttc;
+        if (const JVal* v = ttc->get("enabled"); v && v->type == JVal::Bool)
+            dst.enabled = v->b;
+        if (const JVal* v = ttc->get("mode"); v && v->type == JVal::Str)
+            dst.mode = v->str;
+        if (const JVal* v = ttc->get("n_streams"); v && v->type == JVal::Num)
+            dst.n_streams = (int32_t)v->num;
+        if (const JVal* v = ttc->get("max_synthesis_tokens"); v && v->type == JVal::Num)
+            dst.max_synthesis_tokens = (int32_t)v->num;
+        if (const JVal* v = ttc->get("trigger_think_tokens"); v && v->type == JVal::Num)
+            dst.trigger_think_tokens = (int32_t)v->num;
+        if (const JVal* v = ttc->get("math_trigger_think_tokens"); v && v->type == JVal::Num)
+            dst.math_trigger_think_tokens = (int32_t)v->num;
+        if (const JVal* v = ttc->get("diverse_branches"); v && v->type == JVal::Bool)
+            dst.diverse_branches = v->b;
+        if (const JVal* v = ttc->get("edge_case_synthesis"); v && v->type == JVal::Bool)
+            dst.edge_case_synthesis = v->b;
+        if (const JVal* v = ttc->get("synth_temperature"); v && v->type == JVal::Num)
+            dst.synth_temperature = (float)v->num;
+        if (const JVal* v = ttc->get("synth_think_tail_chars"); v && v->type == JVal::Num)
+            dst.synth_think_tail_chars = (int32_t)v->num;
+        if (const JVal* v = ttc->get("canonical_fast_exit"); v && v->type == JVal::Bool)
+            dst.canonical_fast_exit = v->b;
+        if (const JVal* v = ttc->get("pin_parent_route"); v && v->type == JVal::Bool)
+            dst.pin_parent_route = v->b;
+        if (const JVal* v = ttc->get("deepconf_rank"); v && v->type == JVal::Bool)
+            dst.deepconf_rank = v->b;
+        if (const JVal* v = ttc->get("deepconf_min_ratio"); v && v->type == JVal::Num)
+            dst.deepconf_min_ratio = (float)v->num;
+        if (const JVal* v = ttc->get("deepconf_majority_exit"); v && v->type == JVal::Bool)
+            dst.deepconf_majority_exit = v->b;
+        if (const JVal* v = ttc->get("code_syntax_filter"); v && v->type == JVal::Bool)
+            dst.code_syntax_filter = v->b;
+        if (const JVal* v = ttc->get("differential_synthesis"); v && v->type == JVal::Bool)
+            dst.differential_synthesis = v->b;
+        if (const JVal* rs = ttc->get("routes"); rs && rs->type == JVal::Arr) {
+            dst.routes.clear();
             for (const JVal& x : rs->arr)
-                if (x.type == JVal::Str) out->multi_stream_ttc.routes.push_back(x.str);
+                if (x.type == JVal::Str) dst.routes.push_back(x.str);
         }
-        if (const JVal* bt = ttc_top->get("branch_temperatures"); bt && bt->type == JVal::Arr) {
-            out->multi_stream_ttc.branch_temperatures.clear();
+        if (const JVal* bt = ttc->get("branch_temperatures"); bt && bt->type == JVal::Arr) {
+            dst.branch_temperatures.clear();
             for (const JVal& x : bt->arr)
-                if (x.type == JVal::Num) out->multi_stream_ttc.branch_temperatures.push_back((float)x.num);
+                if (x.type == JVal::Num) dst.branch_temperatures.push_back((float)x.num);
         }
+        dst.sanitize();
+    };
+    if (const JVal* cj = root.get("cast"); cj && cj->type == JVal::Obj) {
+        parse_ttc_obj(cj->get("multi_stream_ttc"));
     }
+    parse_ttc_obj(root.get("multi_stream_ttc"));
     if (const JVal* tas_top = root.get("temp_alpha_scaling"); tas_top && tas_top->type == JVal::Obj) {
         if (const JVal* v = tas_top->get("enabled"); v && v->type == JVal::Bool)
             out->temp_alpha_scaling.enabled = v->b;
@@ -506,6 +524,14 @@ bool parse_policy_json(const std::string& text, BundlePolicy* out, std::string* 
                 if (const JVal* v = gx.get("target_proj"); v && v->type == JVal::Num) {
                     if (!to_f32(v->num, &gp.target_proj)) return bad("non-finite gate target_proj");
                     gp.has_target_proj = true;
+                }
+                if (const JVal* pj = gx.get("pid"); pj && pj->type == JVal::Obj) {
+                    gp.has_pid = true;
+                    if (const JVal* v = pj->get("kp"); v && v->type == JVal::Num) gp.pid_kp = (float)v->num;
+                    if (const JVal* v = pj->get("ki"); v && v->type == JVal::Num) gp.pid_ki = (float)v->num;
+                    if (const JVal* v = pj->get("kd"); v && v->type == JVal::Num) gp.pid_kd = (float)v->num;
+                    if (const JVal* v = pj->get("gamma"); v && v->type == JVal::Num) gp.pid_gamma = (float)v->num;
+                    if (const JVal* v = pj->get("i_max"); v && v->type == JVal::Num) gp.pid_i_max = (float)v->num;
                 }
                 out->token_gates.push_back(std::move(gp));
             }

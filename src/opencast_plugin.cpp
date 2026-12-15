@@ -1,7 +1,10 @@
-/* opencast_plugin.cpp -- Stock Radiance 2.7.0 (ABI-49) op schemas, shape hooks, and GPU-wired `.ocast` runtime. */
+/* opencast_plugin.cpp -- Stock Radiance 2.7.0-2.9.0+ (ABI-49/50) op schemas, plugin-options,
+ * shape hooks, embedded Multi-Stream TTC gateway, and GPU-wired `.ocast` runtime. */
 #include "opencast_plugin.h"
+#include "ocast_ttc_gateway.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -320,10 +323,152 @@ const RadConstraint kDevBf16Constraints[] = {
     RAD_CIN("dtype", "bf16"),
 };
 
+const RadOptionSpec kPluginOptions[] = {
+    { "bundle",   RAD_OPT_STRING, "",               nullptr, 0,
+      "Path to .ocast control-vector bundle (fallback: $OPENCAST_BUNDLE)" },
+    { "profile",  RAD_OPT_STRING, "auto",           nullptr, 0,
+      "Active steering profile name or 'auto' (fallback: $OPENCAST_PROFILE)" },
+    { "ttc-port", RAD_OPT_INT,    "0",              nullptr, 0,
+      "Embedded Multi-Stream TTC gateway listen port (0 = disabled; fallback: $OPENCAST_TTC_PORT)" },
+    { "ttc-host", RAD_OPT_STRING, "127.0.0.1",      nullptr, 0,
+      "Embedded Multi-Stream TTC gateway listen host (fallback: $OPENCAST_TTC_HOST)" },
+    { "backend",  RAD_OPT_STRING, "127.0.0.1:8080", nullptr, 0,
+      "Radiance HTTP server host:port used by embedded TTC gateway (fallback: $OPENCAST_BACKEND)" },
+};
+constexpr int kNumPluginOptions = (int)(sizeof(kPluginOptions) / sizeof(kPluginOptions[0]));
+
 /* ================================================================ Per-Device GPU Bundle State */
 
 std::mutex            g_rt_mu;
 ocast::RuntimeBundle  g_rt_bundle;
+ocast::TtcGateway     g_ttc_gateway;
+
+std::string str_to_lower(std::string s) {
+    for (char& c : s) c = (char)std::tolower((unsigned char)c);
+    return s;
+}
+
+#ifdef OCAST_WITH_HIP
+bool build_route_te_table(const ocast::BundlePolicy& pol, std::vector<float>* out) {
+    out->assign((size_t)OPENCAST_MAX_ROUTES * 4u, 0.0f);
+    for (int32_t r = 0; r < OPENCAST_MAX_ROUTES; ++r) {
+        int32_t rt_min  = pol.think_exit.min_think_tokens;
+        int32_t rt_max  = pol.think_exit.max_think_tokens;
+        float   rt_th   = pol.think_exit.pid_threshold;
+        float   rt_full = pol.think_exit.pid_full;
+        if (r < (int32_t)pol.route_names.size()) {
+            if (const auto* tr = pol.resolve_think_exit_route(pol.route_names[(size_t)r])) {
+                rt_min  = tr->min_think_tokens;
+                rt_max  = tr->max_think_tokens;
+                rt_th   = tr->pid_threshold;
+                rt_full = tr->pid_full;
+            }
+        }
+        (*out)[(size_t)r * 4u + 0u] = (float)rt_min;
+        (*out)[(size_t)r * 4u + 1u] = (float)rt_max;
+        (*out)[(size_t)r * 4u + 2u] = rt_th;
+        (*out)[(size_t)r * 4u + 3u] = rt_full;
+    }
+    return pol.think_exit.enabled && !pol.think_exit_by_route.empty();
+}
+#endif
+
+void ensure_bundle_loaded_locked(const char* opt_bundle, const char* opt_profile) {
+    if (!g_rt_bundle.loaded) {
+        const char* env_b = std::getenv("OPENCAST_BUNDLE");
+        const std::string cand = (env_b && *env_b) ? std::string(env_b)
+                               : ((opt_bundle && *opt_bundle) ? std::string(opt_bundle) : std::string());
+        if (cand.empty()) return;
+        if (g_rt_bundle.attempted && g_rt_bundle.path == cand) return;
+        g_rt_bundle.attempted = true;
+        g_rt_bundle.path      = cand;
+        std::string err;
+        if (ocast::load_file(g_rt_bundle.path, &g_rt_bundle.file, &err) != 0) {
+            std::fprintf(stderr, "opencast: failed to load bundle '%s': %s\n",
+                         g_rt_bundle.path.c_str(), err.c_str());
+            return;
+        }
+        g_rt_bundle.loaded = true;
+        const char* prof_env = std::getenv("OPENCAST_PROFILE");
+        std::string req_prof = (prof_env && *prof_env) ? std::string(prof_env) : std::string();
+        if (req_prof.empty() && opt_profile && *opt_profile && str_to_lower(opt_profile) != "auto") {
+            req_prof = opt_profile;
+        }
+        const ocast::ProfilePolicy* pp = g_rt_bundle.file.policy.resolve_profile(req_prof, false, "");
+        if (pp) {
+            g_rt_bundle.profile        = *pp;
+            g_rt_bundle.active_profile = pp->name;
+        } else {
+            g_rt_bundle.active_profile = g_rt_bundle.file.policy.default_profile;
+        }
+        std::fprintf(stderr,
+                     "opencast: loaded bundle %s (%zu tensors, low_rank_rank=%d, k_protos=%d, "
+                     "route_te=%d, ttc=%d, profile=%s)\n",
+                     g_rt_bundle.path.c_str(), g_rt_bundle.file.tensors.size(),
+                     g_rt_bundle.file.policy.low_rank_rank, g_rt_bundle.file.policy.k_protos,
+                     (int)(!g_rt_bundle.file.policy.think_exit_by_route.empty()),
+                     (int)g_rt_bundle.file.policy.multi_stream_ttc.enabled,
+                     g_rt_bundle.active_profile.c_str());
+    } else if (opt_profile && *opt_profile && str_to_lower(opt_profile) != "auto") {
+        const char* prof_env = std::getenv("OPENCAST_PROFILE");
+        if (!prof_env || !*prof_env) {
+            if (const auto* pp = g_rt_bundle.file.policy.resolve_profile(opt_profile, false, "")) {
+                g_rt_bundle.profile        = *pp;
+                g_rt_bundle.active_profile = pp->name;
+            }
+        }
+    }
+}
+
+void ensure_ttc_gateway_started_locked(const RadParam* p, int np, int rank) {
+    if (rank != 0 || g_ttc_gateway.running() || !g_rt_bundle.loaded) return;
+    int64_t ttc_port = 0;
+    if (const char* ep = std::getenv("OPENCAST_TTC_PORT"); ep && *ep) {
+        ttc_port = std::strtoll(ep, nullptr, 10);
+    } else if (p && np > 0) {
+        ttc_port = param_i(p, np, "option.ttc-port", 0);
+    }
+    if (ttc_port <= 0 || ttc_port > 65535) return;
+
+    std::string ttc_host = "127.0.0.1";
+    if (const char* eh = std::getenv("OPENCAST_TTC_HOST"); eh && *eh) {
+        ttc_host = eh;
+    } else if (const char* oh = param_s(p, np, "option.ttc-host"); oh && *oh) {
+        ttc_host = oh;
+    }
+
+    std::string backend_spec = "127.0.0.1:8080";
+    if (const char* eb = std::getenv("OPENCAST_BACKEND"); eb && *eb) {
+        backend_spec = eb;
+    } else if (const char* ob = param_s(p, np, "option.backend"); ob && *ob) {
+        backend_spec = ob;
+    }
+
+    ocast::TtcGatewayConfig cfg;
+    cfg.listen_host          = ttc_host;
+    cfg.listen_port          = (int)ttc_port;
+    cfg.in_process_telemetry = true;
+    if (!ocast::parse_host_port_endpoint(backend_spec, "127.0.0.1",
+                                         &cfg.backend_host, &cfg.backend_port)) {
+        std::fprintf(stderr, "opencast: invalid backend endpoint '%s' for embedded TTC gateway\n",
+                     backend_spec.c_str());
+        return;
+    }
+
+    std::string err;
+    if (!g_ttc_gateway.start(cfg, g_rt_bundle.file.policy, &err)) {
+        std::fprintf(stderr, "opencast: failed to start embedded TTC gateway on %s:%d: %s\n",
+                     cfg.listen_host.c_str(), cfg.listen_port, err.c_str());
+        return;
+    }
+    std::fprintf(stderr,
+                 "opencast: started embedded Multi-Stream TTC gateway on http://%s:%d -> backend http://%s:%d "
+                 "(n_streams=%d, routes=%zu)\n",
+                 cfg.listen_host.c_str(), g_ttc_gateway.bound_port(),
+                 cfg.backend_host.c_str(), cfg.backend_port,
+                 g_rt_bundle.file.policy.multi_stream_ttc.n_streams,
+                 g_rt_bundle.file.policy.multi_stream_ttc.routes.size());
+}
 
 #ifdef OCAST_WITH_HIP
 struct LayerGpuBuffers {
@@ -367,6 +512,13 @@ struct DeviceBundle {
     float*                          d_slot_fp_ring     = nullptr;
     int32_t*                        d_slot_fp_len      = nullptr;
     int32_t*                        d_slot_fp_proposed = nullptr;
+    /* v6.3 out-of-tree think_exit_by_route, route telemetry, and TTC judge pinning. */
+    int32_t                         has_route_te       = 0;
+    float*                          d_route_te_cfg     = nullptr;
+    int32_t*                        d_slot_route       = nullptr;
+    int32_t*                        d_slot_skip_answer = nullptr;
+    float*                          d_slot_true_pid    = nullptr;
+    ocast::RouteTelemetryShared*    d_telem            = nullptr;
     std::map<int32_t, LayerGpuBuffers> layers;
     /* Ascending layer schedules per op kind (exact match to Radiance HcProject::declare). */
     std::vector<int32_t>            op_layers[OPENCAST_N_OPS];
@@ -377,6 +529,7 @@ struct DeviceBundle {
 };
 
 std::map<int, DeviceBundle*> g_dev_bundles;
+ocast::RouteTelemetryShared* g_telem_host = nullptr;
 
 float* hip_upload_f32(const std::vector<float>& host) {
     if (host.empty()) return nullptr;
@@ -409,6 +562,10 @@ void free_device_bundle(DeviceBundle* db) {
     if (db->d_slot_fp_ring)     (void)hipFree(db->d_slot_fp_ring);
     if (db->d_slot_fp_len)      (void)hipFree(db->d_slot_fp_len);
     if (db->d_slot_fp_proposed) (void)hipFree(db->d_slot_fp_proposed);
+    if (db->d_route_te_cfg)     (void)hipFree(db->d_route_te_cfg);
+    if (db->d_slot_route)       (void)hipFree(db->d_slot_route);
+    if (db->d_slot_skip_answer) (void)hipFree(db->d_slot_skip_answer);
+    if (db->d_slot_true_pid)    (void)hipFree(db->d_slot_true_pid);
     for (auto& kv : db->layers) {
         auto& lb = kv.second;
         if (lb.d_v)          (void)hipFree(lb.d_v);
@@ -553,10 +710,30 @@ DeviceBundle* get_or_upload_device_bundle(int dev) {
             }
         }
         db->primary_pid_gate = best_g;
-        db->loop_pid_gate    = 0;
+        db->loop_pid_gate    = (pol.think_exit.pid_gate_index >= 0 &&
+                                pol.think_exit.pid_gate_index < db->n_gates)
+                                   ? pol.think_exit.pid_gate_index
+                                   : 0;
     }
 
-    /* Allocate v6.2 per-slot >64k/OOD attenuation & residual loop-breaker device buffers. */
+    /* Allocate zero-copy mapped telemetry ring once per process for embedded TTC gateway. */
+    if (!g_telem_host) {
+        void* hptr = nullptr;
+        if (hipHostMalloc(&hptr, sizeof(ocast::RouteTelemetryShared), hipHostMallocMapped) == hipSuccess &&
+            hptr != nullptr) {
+            g_telem_host = static_cast<ocast::RouteTelemetryShared*>(hptr);
+            ocast::reset_route_telemetry(g_telem_host);
+            ocast::set_active_route_telemetry(g_telem_host);
+        }
+    }
+    if (g_telem_host) {
+        void* dptr = nullptr;
+        if (hipHostGetDevicePointer(&dptr, g_telem_host, 0) == hipSuccess) {
+            db->d_telem = static_cast<ocast::RouteTelemetryShared*>(dptr);
+        }
+    }
+
+    /* Allocate v6.2/v6.3 per-slot >64k/OOD attenuation, loop-breaker, and think_exit_by_route buffers. */
     {
         auto hip_alloc_zero_i32 = [](size_t cnt) -> int32_t* {
             int32_t* d = nullptr;
@@ -570,6 +747,23 @@ DeviceBundle* get_or_upload_device_bundle(int dev) {
         db->d_slot_proposed    = hip_alloc_zero_i32((size_t)OPENCAST_MAX_PLUGIN_SLOTS);
         db->d_slot_fp_len      = hip_alloc_zero_i32((size_t)OPENCAST_MAX_PLUGIN_SLOTS);
         db->d_slot_fp_proposed = hip_alloc_zero_i32((size_t)OPENCAST_MAX_PLUGIN_SLOTS);
+        db->d_slot_skip_answer = hip_alloc_zero_i32((size_t)OPENCAST_MAX_PLUGIN_SLOTS);
+        {
+            std::vector<int32_t> neg_ones((size_t)OPENCAST_MAX_PLUGIN_SLOTS, -1);
+            if (hipMalloc(&db->d_slot_route, neg_ones.size() * sizeof(int32_t)) == hipSuccess) {
+                (void)hipMemcpy(db->d_slot_route, neg_ones.data(),
+                                neg_ones.size() * sizeof(int32_t), hipMemcpyHostToDevice);
+            }
+        }
+        const size_t true_pid_elems = (size_t)OPENCAST_MAX_PLUGIN_SLOTS * (size_t)OPENCAST_PID_HIST_CAP * 2u;
+        if (hipMalloc(&db->d_slot_true_pid, true_pid_elems * sizeof(float)) == hipSuccess) {
+            (void)hipMemset(db->d_slot_true_pid, 0, true_pid_elems * sizeof(float));
+        }
+        std::vector<float> route_te;
+        if (build_route_te_table(pol, &route_te)) {
+            db->d_route_te_cfg = hip_upload_f32(route_te);
+            db->has_route_te   = (db->d_route_te_cfg != nullptr) ? 1 : 0;
+        }
         if (hipMalloc(&db->d_row_fp, (size_t)OPENCAST_MAX_ROW_FP * sizeof(float)) == hipSuccess) {
             (void)hipMemset(db->d_row_fp, 0, (size_t)OPENCAST_MAX_ROW_FP * sizeof(float));
         }
@@ -727,9 +921,11 @@ DeviceBundle* get_or_upload_device_bundle(int dev) {
 }
 
 template <int OP_KIND>
-int opencast_init_dev_op(const RadParam* p, int np, int /*rank*/, int /*world*/, void** out_inst) {
+int opencast_init_dev_op(const RadParam* p, int np, int rank, int /*world*/, void** out_inst) {
     *out_inst = nullptr;
     std::lock_guard<std::mutex> lk(g_rt_mu);
+    ensure_bundle_loaded_locked(param_s(p, np, "option.bundle"),
+                                param_s(p, np, "option.profile"));
     if (!g_rt_bundle.loaded) return RAD_OK;
 
     const int64_t M  = param_i(p, np, "M", 0);
@@ -750,6 +946,9 @@ int opencast_init_dev_op(const RadParam* p, int np, int /*rank*/, int /*world*/,
     if (hipGetDevice(&dev) != hipSuccess) return RAD_OK;
     DeviceBundle* db = get_or_upload_device_bundle(dev);
     if (!db) return RAD_OK;
+
+    /* Start embedded TTC gateway once device 0's mapped telemetry ring is registered. */
+    ensure_ttc_gateway_started_locked(p, np, rank);
 
     auto* bi = new ocast::BoundOpInstance();
     bi->op_kind            = OP_KIND;
@@ -772,6 +971,17 @@ int opencast_init_dev_op(const RadParam* p, int np, int /*rank*/, int /*world*/,
     bi->d_slot_fp_ring     = db->d_slot_fp_ring;
     bi->d_slot_fp_len      = db->d_slot_fp_len;
     bi->d_slot_fp_proposed = db->d_slot_fp_proposed;
+    bi->has_route_te       = db->has_route_te;
+    bi->base_te_min        = pol.think_exit.min_think_tokens;
+    bi->base_te_max        = pol.think_exit.max_think_tokens;
+    bi->base_te_ramp       = pol.think_exit.ramp_tokens;
+    bi->base_te_thresh     = pol.think_exit.pid_threshold;
+    bi->base_te_full       = pol.think_exit.pid_full;
+    bi->d_route_te_cfg     = db->d_route_te_cfg;
+    bi->d_slot_route       = db->d_slot_route;
+    bi->d_slot_skip_answer = db->d_slot_skip_answer;
+    bi->d_slot_true_pid    = db->d_slot_true_pid;
+    bi->d_telem            = db->d_telem;
 
     if (OP_KIND == 0) {
         bi->layer         = pol.router_layer;
@@ -863,12 +1073,29 @@ void opencast_fini_dev_op(void* inst) {
 }
 #endif
 
+int opencast_init_host_op(const RadParam* p, int np, int rank, int /*world*/, void** out_inst) {
+    *out_inst = nullptr;
+    std::lock_guard<std::mutex> lk(g_rt_mu);
+    ensure_bundle_loaded_locked(param_s(p, np, "option.bundle"),
+                                param_s(p, np, "option.profile"));
+    ensure_ttc_gateway_started_locked(p, np, rank);
+    return RAD_OK;
+}
+
+void opencast_fini_host_op(void* /*inst*/) {}
+
 }  /* namespace */
 
 int opencast_schema_count() { return OPENCAST_N_OPS; }
 
 const RadOpSchema* opencast_schema_at(int i) {
     return (i >= 0 && i < OPENCAST_N_OPS) ? &kSchemas[i] : nullptr;
+}
+
+int opencast_option_count() { return kNumPluginOptions; }
+
+const RadOptionSpec* opencast_option_at(int i) {
+    return (i >= 0 && i < kNumPluginOptions) ? &kPluginOptions[i] : nullptr;
 }
 
 RadKernelInfo opencast_make_row(int op, RadLaunchFn launch, int domain, int priority,
@@ -911,6 +1138,9 @@ RadKernelInfo opencast_make_row(int op, RadLaunchFn launch, int domain, int prio
         r.init = kInits[op];
         r.fini = opencast_fini_dev_op;
 #endif
+    } else {
+        r.init = opencast_init_host_op;
+        r.fini = opencast_fini_host_op;
     }
     r.launch    = launch;
     r.opd_shape = kShapes[op];
@@ -921,40 +1151,25 @@ namespace ocast {
 
 int plugin_open() {
     std::lock_guard<std::mutex> lk(g_rt_mu);
-    if (g_rt_bundle.attempted) return RAD_OK;
-    g_rt_bundle.attempted = true;
-    const char* p = std::getenv("OPENCAST_BUNDLE");
-    if (!p || !*p) return RAD_OK;
-    g_rt_bundle.path = p;
-    std::string err;
-    if (load_file(g_rt_bundle.path, &g_rt_bundle.file, &err) != 0) {
-        std::fprintf(stderr, "opencast: failed to load OPENCAST_BUNDLE=%s: %s\n",
-                     g_rt_bundle.path.c_str(), err.c_str());
-        return RAD_OK;
-    }
-    const char* prof_env = std::getenv("OPENCAST_PROFILE");
-    const std::string req_prof = (prof_env && *prof_env) ? std::string(prof_env) : std::string();
-    const ProfilePolicy* pp = g_rt_bundle.file.policy.resolve_profile(req_prof, false, "");
-    if (pp) {
-        g_rt_bundle.profile        = *pp;
-        g_rt_bundle.active_profile = pp->name;
-    } else {
-        g_rt_bundle.active_profile = g_rt_bundle.file.policy.default_profile;
-    }
-    g_rt_bundle.loaded = true;
-    std::fprintf(stderr,
-                 "opencast: loaded bundle %s (%zu tensors, low_rank_rank=%d, k_protos=%d, profile=%s)\n",
-                 g_rt_bundle.path.c_str(), g_rt_bundle.file.tensors.size(),
-                 g_rt_bundle.file.policy.low_rank_rank, g_rt_bundle.file.policy.k_protos,
-                 g_rt_bundle.active_profile.c_str());
+    ensure_bundle_loaded_locked(nullptr, nullptr);
+#ifndef OCAST_WITH_HIP
+    ensure_ttc_gateway_started_locked(nullptr, 0, 0);
+#endif
     return RAD_OK;
 }
 
 void plugin_close() {
+    /* Stop embedded TTC gateway before acquiring g_rt_mu / freeing telemetry memory. */
+    g_ttc_gateway.stop();
     std::lock_guard<std::mutex> lk(g_rt_mu);
+    ocast::set_active_route_telemetry(nullptr);
 #ifdef OCAST_WITH_HIP
     for (auto& kv : g_dev_bundles) free_device_bundle(kv.second);
     g_dev_bundles.clear();
+    if (g_telem_host) {
+        (void)hipHostFree(g_telem_host);
+        g_telem_host = nullptr;
+    }
 #endif
     g_rt_bundle = RuntimeBundle{};
 }

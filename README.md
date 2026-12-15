@@ -1,17 +1,19 @@
 # RadianceOpenCast
 
-Standalone out-of-tree **CAST v4** kernel plugin (`opencast.so`) and `.ocast` v1/v2 CLI for **Stock Radiance 2.7.0+** (ABI 49).
+Standalone out-of-tree **CAST v6.3** kernel plugin (`opencast.so`), embedded/standalone **Multi-Stream TTC Gateway** (`ocast-ttc-proxy`), and `.ocast` v1/v2 CLI for **unmodified Stock Radiance 2.7.0 – 2.9.0+** (ABI 49 / ABI 50).
 
-RadianceOpenCast brings full CAST v4 activation steering—**Low-Rank (`r=4`) conditional geodesic steering**, **Multi-Prototype (`K=4`) per-token behavioral gates**, **`.ocast v2` per-stream `rho` / `stream_scale` specialization**, **stream-whitened OOD routing**, and **multi-profile auto-routing**—to unmodified Radiance 2.7.0+ installations as a drop-in kernel plugin.
+RadianceOpenCast brings 100% of the OpenCAST v6.2/v6.3 stack—**Low-Rank (`r=4`) conditional geodesic steering**, **FP64 orthogonal-residual geodesic rotation**, **Multi-Prototype (`K=4`) per-token behavioral gates**, **`>64k`/OOD long-context attenuation**, **periodic residual loop-breaking**, **per-route `think_exit_by_route` budgets**, and **3-Stream Parallel Decode + DeepConf `W=2048` + Focused Differential Judge TTC**—to unmodified Stock Radiance with zero Radiance source patches.
 
 ## Key Features
 
-- **Single-File `.ocast` v1/v2 Binary Format**: Self-contained container with a 64-byte header, embedded UTF-8 Policy JSON, 256-byte aligned tensor payloads (`F32`/`F16`/`BF16`), optional v2 per-stream `exp.rho` / `exp.stream_scale` / `gate.rho` / `gate.stream_scale` tensors and `multi_stream_ttc` policy, and a mandatory 32-byte raw SHA-256 EOF trailer verified before trusting any field.
-- **Low-Rank `r=4` Conditional Geodesic Steering (`mode == 4`)**: Per-stream (`hc >= 1`, e.g. Qwen4 `hc=4`) one-sided conditional gate `z_k = max(0, tanh(dot(v_{s,k}, h_s) / ||h_s|| + b_{s,k}))`, scale-invariant clamped step `alpha * stream_scale * ||h_s|| / max(1, ||delta||)`, and exact norm-preserving (or `rho`-scaled) projection to `rho * ||h_s||`.
+- **Single-File `.ocast` v1/v2 Binary Format**: Self-contained container with a 64-byte header, embedded UTF-8 Policy JSON, 256-byte aligned tensor payloads (`F32`/`F16`/`BF16`), optional v2 per-stream `exp.rho` / `exp.stream_scale` / `gate.rho` / `gate.stream_scale` tensors, `think_exit_by_route` & `multi_stream_ttc` policies, and a mandatory 32-byte raw SHA-256 EOF trailer verified before trusting any field.
+- **Low-Rank `r=4` & FP64 Orthogonal Geodesic Steering (`mode == 3/4`)**: Per-stream (`hc >= 1`, e.g. Qwen4 `hc=4`) conditional geodesic steering and singularity-free FP64 orthogonal-residual SLERP rotation.
 - **Multi-Prototype `K=4` Per-Token Gates (`stream_mean_cos`)**: Evaluates `score_g = max_k mean_s cos(h_s - mu_s, c_{g,k,s})` across valid Hyper-Connection streams, driving smooth ramp + leaky-PID loop braking without loud-stream dominance.
-- **Multi-Profile Auto-Routing**: Ships `quality`, `fast`, and `agentic-safe` (Safety-Only: unthrottled `<think>` + Answer with `think_exit` loop protection) inside one `.ocast` file.
-- **`v6.2.2` Out-of-Tree `>64k`/OOD Long-Context Attenuation & Periodic Residual Loop-Breaker**: Overrides `hc_token_gate_pid` (`priority = 200`) to bring smooth `>64k` (`1.0× -> 0.25×` across `64k..192k` tokens) + OOD (`ood_max_dist .. 1.40× ood_max_dist`) steering attenuation and a SpecDec-rollback-exact 128-entry periodic residual `<think>` loop-breaker (`p = 1..20`) directly to unmodified Stock Radiance 2.7.0 – 2.9.0+.
-- **Zero-Sync HIP & Host Reference Kernels**: Self-contained HIP (`gfx11`/`gfx12`) and C++ host kernels with zero dependency on private `libr4d/` internals, registered at higher priority (`priority = 200`) than built-in kernels (`6` schemas, `12` kernels).
+- **`v6.3.0` Kernel-Level `think_exit_by_route` + `>64k`/OOD Attenuation + Residual Loop-Breaker**: Enforces per-route `min_think_tokens`, `max_think_tokens`, `pid_threshold`, and `pid_full` directly inside `hc_token_gate_pid` (e.g. `128..512` tokens on `concise_direct` vs. uncapped deep reasoning on `python_backend` / `math_formal`), while maintaining an isolated unpolluted leaky-PID state for `row_gates`, smooth `64k..192k` context attenuation, and a rollback-exact 128-entry periodic residual `<think>` loop-breaker (`p = 1..20`).
+- **`v6.3.0` Out-of-Tree Multi-Stream TTC Gateway (Embedded via `plugin-options:` or Standalone `ocast-ttc-proxy`)**:
+  - **Zero-Sync Layer-15 GPU Route Telemetry**: `hc_cast_route` publishes latched prefill routes via mapped zero-copy memory (`hipHostMallocMapped`, 0 allocs / 0 syncs in `launch()`), giving 0% overhead single-stream SSE/JSON pass-through on light routes (`concise_direct`, `tool_calling_json`, `translation_editing`, `structured_format`).
+  - **3-Stream Parallel Decode + DeepConf `W=2048` + Focused Differential Judge**: Adaptive late-forking (`trigger_think_tokens` / `math_trigger_think_tokens`), parallel sibling fan-out on Radiance's shared KV prefix cache (`diverse_branches`), Python syntax sanity filtering, DeepConf `W=2048` ranking & outlier pruning, canonical `\boxed{}` / MC / AST unanimous & majority fast-exit, and TP-safe kernel-level `JudgePinTicket` (`pin_parent_route` + `phase == 4` answer-steering skip) on the 4th-stream differential judge.
+- **Zero-Sync HIP & Host Reference Kernels**: Self-contained HIP (`gfx11`/`gfx12`) and C++17 host kernels (`priority = 200`, `6` schemas, `12` kernels, `5` `plugin-options`).
 
 ## Building Against Stock Radiance 2.7.0+
 
@@ -30,24 +32,33 @@ cmake --build build -j
 ctest --test-dir build --output-on-failure
 ```
 
-This produces `build/opencast.so` (and the standalone test binary `build/ocast_plugin_test`).
+This produces `build/opencast.so`, the standalone TTC proxy `build/ocast-ttc-proxy`, and the test binary `build/ocast_plugin_test`.
 
-## Drop-In Usage with Unmodified Stock Radiance 2.7.0+
+## Drop-In Usage with Unmodified Stock Radiance 2.7.0 – 2.9.0+
 
 1. Copy `build/opencast.so` into your Radiance `kernels/` directory (e.g., `$RADIANCE_HOME/kernels/opencast.so`).
-2. Generate the lightweight Stock Radiance 2.7.0 GGUF+JSON shim from your `.ocast` bundle (this tells stock Radiance 2.7.0 to schedule the CAST/token-gate ops in the graph while `opencast.so` uploads and runs the full CAST v4 tensors on GPU):
+2. Generate the lightweight Stock Radiance GGUF+JSON shim from your `.ocast` bundle (this tells stock Radiance to schedule the CAST/token-gate ops in the graph while `opencast.so` uploads and runs the full CAST v6.3 tensors and per-route `think_exit_by_route` budgets on GPU):
 
 ```bash
 python3 python/ocast_cli.py emit-shim control-vector.ocast -o control-vector.shim.gguf
 ```
 
-3. Add `opencast` first in your server YAML `kernels:` list and enable `control-vector` pointing to the shim:
+3. Configure `opencast` directly in `serve.yaml` via Radiance's native `plugin-options:` (including the optional embedded Multi-Stream TTC Gateway on `ttc-port: 8081` fronting Radiance's internal `backend: 127.0.0.1:8080`):
 
 ```yaml
 server:
   host: 127.0.0.1
   port: 8080
   kernels: opencast,libr4d,spechub,libavx,libgeneric
+
+plugin-options:
+  opencast:
+    bundle: /path/to/control-vector.ocast
+    profile: quality          # auto | quality | fast | agentic-safe
+    ttc-port: 8081            # 0 = disabled; >0 = start embedded Multi-Stream TTC gateway
+    ttc-host: 0.0.0.0
+    backend: 127.0.0.1:8080
+
 models:
   target:
     model: /path/to/model.rad
@@ -55,12 +66,23 @@ models:
     control-vector-file: /path/to/control-vector.shim.gguf
 ```
 
-4. Point `OPENCAST_BUNDLE` to your `.ocast` file and launch Radiance:
+4. Launch Radiance normally (environment variables `OPENCAST_BUNDLE`, `OPENCAST_PROFILE`, `OPENCAST_TTC_PORT`, `OPENCAST_TTC_HOST`, and `OPENCAST_BACKEND` are also supported and take precedence over `plugin-options:`):
 
 ```bash
-export OPENCAST_BUNDLE=/path/to/control-vector.ocast
-export OPENCAST_PROFILE=quality   # quality | fast | agentic-safe
 radiance --config serve.yaml
+# Point OpenAI-compatible clients at http://127.0.0.1:8081/v1/chat/completions (TTC enabled)
+# Live TTC stats: curl http://127.0.0.1:8081/_opencast/ttc/stats
+```
+
+### Alternative: Standalone `ocast-ttc-proxy` Sidecar
+
+If you prefer running the Multi-Stream TTC Gateway as an external sidecar process instead of an embedded thread inside `opencast.so` (keep `ttc-port: 0` in `serve.yaml`):
+
+```bash
+./build/ocast-ttc-proxy \
+  --bundle /path/to/control-vector.ocast \
+  --listen 0.0.0.0:8081 \
+  --backend 127.0.0.1:8080
 ```
 
 ## `.ocast` v1 CLI (`python/ocast_cli.py`)

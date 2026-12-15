@@ -2,16 +2,24 @@
  * Low-Rank mode==4 100x scale invariance & norm preservation, K=4 Multi-Prototype stream-mean
  * cosine, and dlopen ABI-49 verification of opencast.so). */
 #include "ocast_format.h"
+#include "ocast_ttc_gateway.h"
 #include "opencast_kernels.h"
 #include "opencast_plugin.h"
 #include "rad_abi.h"
 
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
+#include <mutex>
+#include <netinet/in.h>
+#include <poll.h>
 #include <string>
+#include <sys/socket.h>
+#include <thread>
+#include <unistd.h>
 #include <utility>
 #include <vector>
 
@@ -1353,6 +1361,588 @@ void test_fp64_orthogonal_geodesic_mode3() {
     }
 }
 
+void test_v63_plugin_options_abi() {
+#ifdef OPENCAST_PLUGIN_SO
+    void* dl = dlopen(OPENCAST_PLUGIN_SO, RTLD_NOW | RTLD_LOCAL);
+    CHECK(dl != nullptr);
+    if (!dl) return;
+    auto info_fn  = reinterpret_cast<const RadPluginInfo* (*)(void)>(dlsym(dl, "rad_plugin_info"));
+    auto opt_n_fn = reinterpret_cast<RadPluginOptionCountFn>(dlsym(dl, "rad_plugin_option_count"));
+    auto opt_at   = reinterpret_cast<RadPluginOptionAtFn>(dlsym(dl, "rad_plugin_option_at"));
+    CHECK(info_fn != nullptr && opt_n_fn != nullptr && opt_at != nullptr);
+    if (info_fn) {
+        const RadPluginInfo* info = info_fn();
+        CHECK(info != nullptr);
+        if (info) CHECK(std::strcmp(info->version, "6.3.0") == 0);
+    }
+    if (opt_n_fn && opt_at) {
+        CHECK(opt_n_fn() == 5);
+        const char* expected_keys[5] = { "bundle", "profile", "ttc-port", "ttc-host", "backend" };
+        for (int i = 0; i < 5; ++i) {
+            const RadOptionSpec* o = opt_at(i);
+            CHECK(o != nullptr && o->key != nullptr && o->deflt != nullptr && o->help != nullptr);
+            if (o && o->key) CHECK(std::strcmp(o->key, expected_keys[i]) == 0);
+        }
+        CHECK(opt_at(-1) == nullptr && opt_at(5) == nullptr);
+    }
+    dlclose(dl);
+#endif
+}
+
+void test_v63_think_exit_by_route_and_judge_pin() {
+    ocast_host_reset_plugin_state();
+
+    /* 1. Verify JudgePinTicket across TP=2 (rank 0 and rank 1) + slot_skip_answer on phase==4. */
+    const int64_t n = 4, hc = 1, n_routes = 4, max_slots = 8;
+    std::vector<float> rtbl((size_t)((1 + n_routes) * n + n_routes), 0.0f);
+    /* Route 3 naturally wins along dim 0. */
+    rtbl[(size_t)(1 + 3) * n + 0] = 5.0f;
+
+    std::vector<float> h_route = { 1.0f, 0.0f, 0.0f, 0.0f };
+    std::vector<int32_t> on_route = { (1 << 20) | (2 << 8) | 1 }; /* slot = 2, phase = 1 */
+    std::vector<int32_t> sr_r0((size_t)max_slots, -1);
+    std::vector<int32_t> sr_r1((size_t)max_slots, -1);
+
+    const uint32_t cur_before = ocast::telemetry_snapshot_cursor();
+    const uint32_t ticket = ocast::telemetry_arm_judge_pin(/*forced_route=*/1, /*skip_answer=*/true);
+    CHECK(ticket > 0);
+
+    RadParam rp[] = { pi("M", 1), pi("n", n), pi("hc", hc), pi("n_routes", n_routes),
+                      pi("max_slots", max_slots), pf("min_margin", 0.0), ps("dtype", "f32") };
+    {
+        std::vector<RadTensor> ts = {
+            make_t(h_route.data(), RAD_F32, 1, n),
+            make_t(rtbl.data(), RAD_F32, (int64_t)rtbl.size()),
+            make_t(on_route.data(), RAD_I32, 1),
+            make_t(sr_r0.data(), RAD_I32, max_slots),
+        };
+        RadArgs a{};
+        a.t = ts.data(); a.n_t = (int)ts.size();
+        a.p = rp;        a.n_p = 7;
+        a.rank = 0;      a.world_size = 2;
+        CHECK(ocast_hc_cast_route_host(&a, nullptr) == RAD_OK);
+    }
+    {
+        std::vector<RadTensor> ts = {
+            make_t(h_route.data(), RAD_F32, 1, n),
+            make_t(rtbl.data(), RAD_F32, (int64_t)rtbl.size()),
+            make_t(on_route.data(), RAD_I32, 1),
+            make_t(sr_r1.data(), RAD_I32, max_slots),
+        };
+        RadArgs a{};
+        a.t = ts.data(); a.n_t = (int)ts.size();
+        a.p = rp;        a.n_p = 7;
+        a.rank = 1;      a.world_size = 2;
+        CHECK(ocast_hc_cast_route_host(&a, nullptr) == RAD_OK);
+    }
+    /* Both TP rank 0 and TP rank 1 must latch forced_route == 1! */
+    CHECK(sr_r0[2] == 1 && sr_r1[2] == 1);
+    ocast::RouteTelemetryEvent ev{};
+    CHECK(ocast::telemetry_read_after(cur_before, &ev));
+    CHECK(ev.slot == 2 && ev.route == 1 && ev.forced == 1);
+
+    /* Verify phase==4 answer steering is skipped on slot 2 while phase==3 think steering stays active! */
+    std::vector<float> dirs((size_t)(2 * n), 0.0f);
+    dirs[1] = 2.0f;     /* expert 0 */
+    dirs[n + 1] = 3.0f; /* expert 1 */
+    std::vector<int32_t> rmap(n_routes * 3, 1); /* all phases use expert 1 */
+    RadParam ap[] = { pi("M", 1), pi("n", n), pi("hc", hc), pi("n_routes", n_routes),
+                      pi("n_experts", 2), pi("max_slots", max_slots), pf("scale", 1.0), ps("dtype", "f32") };
+    {
+        std::vector<float> h_ans = { 1.0f, 0.0f, 0.0f, 0.0f };
+        std::vector<int32_t> on_ans = { (1 << 20) | (2 << 8) | 4 }; /* slot 2, phase 4 */
+        std::vector<RadTensor> ts = {
+            make_t(h_ans.data(), RAD_F32, 1, n),
+            make_t(dirs.data(), RAD_F32, 2, n),
+            make_t(on_ans.data(), RAD_I32, 1),
+            make_t(sr_r0.data(), RAD_I32, max_slots),
+            make_t(rmap.data(), RAD_I32, n_routes * 3),
+        };
+        RadArgs a{};
+        a.t = ts.data(); a.n_t = (int)ts.size();
+        a.p = ap;        a.n_p = 8;
+        CHECK(ocast_hc_cast_add_host(&a, nullptr) == RAD_OK);
+        CHECK_NEAR(h_ans[1], 0.0f, 1e-7); /* untouched on phase 4! */
+    }
+    {
+        std::vector<float> h_th = { 1.0f, 0.0f, 0.0f, 0.0f };
+        std::vector<int32_t> on_th = { (1 << 20) | (2 << 8) | 3 }; /* slot 2, phase 3 */
+        std::vector<RadTensor> ts = {
+            make_t(h_th.data(), RAD_F32, 1, n),
+            make_t(dirs.data(), RAD_F32, 2, n),
+            make_t(on_th.data(), RAD_I32, 1),
+            make_t(sr_r0.data(), RAD_I32, max_slots),
+            make_t(rmap.data(), RAD_I32, n_routes * 3),
+        };
+        RadArgs a{};
+        a.t = ts.data(); a.n_t = (int)ts.size();
+        a.p = ap;        a.n_p = 8;
+        CHECK(ocast_hc_cast_add_host(&a, nullptr) == RAD_OK);
+        CHECK_NEAR(h_th[1], 3.0f, 1e-6); /* steered on phase 3! */
+    }
+
+    /* Next normal prefill on slot 2 must clear skip_answer and latch natural route 3. */
+    {
+        std::vector<RadTensor> ts = {
+            make_t(h_route.data(), RAD_F32, 1, n),
+            make_t(rtbl.data(), RAD_F32, (int64_t)rtbl.size()),
+            make_t(on_route.data(), RAD_I32, 1),
+            make_t(sr_r0.data(), RAD_I32, max_slots),
+        };
+        RadArgs a{};
+        a.t = ts.data(); a.n_t = (int)ts.size();
+        a.p = rp;        a.n_p = 7;
+        CHECK(ocast_hc_cast_route_host(&a, nullptr) == RAD_OK);
+        CHECK(sr_r0[2] == 3);
+    }
+
+    /* 2. Verify kernel-level `think_exit_by_route` mapping & bit-exact true-PID isolation. */
+    const int64_t n_gates = 1, pid_hist = 65;
+    const float kp = 0.65f, ki = 0.25f, kd = 0.10f, gamma = 0.90f, i_max = 2.0f;
+    std::vector<float> pid_cfg = { kp, ki, kd, gamma, i_max };
+    std::vector<float> gcfg    = { 0.5f, 0.8f, 1.0f, 1.0f, 3.0f };
+    std::vector<float> route_te(OPENCAST_MAX_ROUTES * 4, 0.0f);
+    /* Route 0 = concise_direct: min=128, max=512, pid_thresh=0.40, pid_full=0.90 */
+    route_te[0 * 4 + 0] = 128.0f; route_te[0 * 4 + 1] = 512.0f; route_te[0 * 4 + 2] = 0.40f; route_te[0 * 4 + 3] = 0.90f;
+    /* Route 1 = python_backend: min=256, max=0, pid_thresh=1.35, pid_full=1.40 */
+    route_te[1 * 4 + 0] = 256.0f; route_te[1 * 4 + 1] = 0.0f;   route_te[1 * 4 + 2] = 1.35f; route_te[1 * 4 + 3] = 1.40f;
+    /* Route 2 = structured_format: min=1024, max=6144, pid_thresh=0.48, pid_full=0.96 */
+    route_te[2 * 4 + 0] = 1024.0f; route_te[2 * 4 + 1] = 6144.0f; route_te[2 * 4 + 2] = 0.48f; route_te[2 * 4 + 3] = 0.96f;
+
+    auto simulate_route_pid = [&](int32_t route_id, int steps, float const_et,
+                                  bool enable_route_te,
+                                  std::vector<float>* out_alphas,
+                                  std::vector<float>* out_reconstructed_u) {
+        std::vector<float> pst((size_t)(max_slots * n_gates * pid_hist * 2), 0.0f);
+        std::vector<float> true_pid((size_t)OPENCAST_MAX_PLUGIN_SLOTS * OPENCAST_PID_HIST_CAP * 2u, 0.0f);
+        std::vector<int32_t> slot_rt((size_t)OPENCAST_MAX_PLUGIN_SLOTS, route_id);
+        std::vector<int32_t> slot_pos((size_t)OPENCAST_MAX_PLUGIN_SLOTS, 0);
+        std::vector<int32_t> slot_prop((size_t)OPENCAST_MAX_PLUGIN_SLOTS, 0);
+        std::vector<float> row_fp(16, 12.3f);
+        std::vector<float> fp_ring((size_t)OPENCAST_MAX_PLUGIN_SLOTS * OPENCAST_LOOP_RING_LEN, 0.0f);
+        std::vector<int32_t> fp_len((size_t)OPENCAST_MAX_PLUGIN_SLOTS, 0);
+        std::vector<int32_t> fp_prop((size_t)OPENCAST_MAX_PLUGIN_SLOTS, 0);
+
+        ocast::BoundOpInstance bi;
+        bi.has_route_te       = enable_route_te ? 1 : 0;
+        bi.base_te_min        = 256;
+        bi.base_te_max        = 0;
+        bi.base_te_ramp       = 256;
+        bi.base_te_thresh     = 1.35f;
+        bi.base_te_full       = 1.40f;
+        bi.d_route_te_cfg     = enable_route_te ? route_te.data() : nullptr;
+        bi.d_slot_route       = slot_rt.data();
+        bi.d_slot_true_pid    = enable_route_te ? true_pid.data() : nullptr;
+        bi.d_slot_pos         = slot_pos.data();
+        bi.d_slot_proposed    = slot_prop.data();
+        bi.d_row_fp           = row_fp.data();
+        bi.d_slot_fp_ring     = fp_ring.data();
+        bi.d_slot_fp_len      = fp_len.data();
+        bi.d_slot_fp_proposed = fp_prop.data();
+
+        out_alphas->clear();
+        out_reconstructed_u->clear();
+        float host_prev_e = 0.0f;
+        RadParam pp[] = { pi("M", 1), pi("n_gates", n_gates), pi("max_slots", max_slots), pi("pid_hist", pid_hist) };
+        for (int s = 0; s < steps; ++s) {
+            /* Alter row_fp[0] deterministically so synthetic periodic loop detector never triggers. */
+            row_fp[0] = std::sin((float)s * 1.6180339f) * 500.0f + (float)s * 0.37f;
+            float rg = const_et;
+            int32_t flg = (1 << 20) | (0 << 8) | (s == 0 ? 0x10 : 0) | 3;
+            int32_t cu[2] = { 0, 1 };
+            int32_t acc[1] = { 1 };
+            std::vector<RadTensor> ts = {
+                make_t(&rg, RAD_F32, 1, 1),
+                make_t(pid_cfg.data(), RAD_F32, 1, 5),
+                make_t(gcfg.data(), RAD_F32, 1, 5),
+                make_t(&flg, RAD_I32, 1),
+                make_t(cu, RAD_I32, 2),
+                make_t(acc, RAD_I32, 1),
+                make_t(pst.data(), RAD_F32, max_slots * n_gates * pid_hist * 2),
+            };
+            RadArgs a{};
+            a.t = ts.data(); a.n_t = (int)ts.size();
+            a.p = pp;        a.n_p = 4;
+            a.instance = &bi;
+            CHECK(ocast_hc_token_gate_pid_host(&a, nullptr) == RAD_OK);
+            out_alphas->push_back(rg);
+
+            /* Exact Stock Radiance 2.9.0 `Engine::collect_tgate_pid_state` formula: */
+            const float I_val = pst[0];
+            const float e_val = pst[1];
+            const float u = kp * e_val + ki * I_val + kd * (e_val - (s > 0 ? host_prev_e : 0.0f));
+            host_prev_e = e_val;
+            out_reconstructed_u->push_back(u);
+        }
+    };
+
+    std::vector<float> a_base, u_base, a_concise, u_concise, a_py, u_py, a_struct, u_struct;
+    simulate_route_pid(0, 800, 0.15f, /*enable_route_te=*/false, &a_base, &u_base);
+    simulate_route_pid(0, 800, 0.15f, /*enable_route_te=*/true,  &a_concise, &u_concise);
+    simulate_route_pid(1, 1200, 0.15f, /*enable_route_te=*/true, &a_py, &u_py);
+    simulate_route_pid(2, 700, 1.00f, /*enable_route_te=*/true,  &a_struct, &u_struct);
+
+    /* True row_gates steering must stay 100% bit-identical with and without think_exit_by_route! */
+    bool alphas_exact = (a_base.size() == a_concise.size());
+    for (size_t i = 0; i < a_base.size() && alphas_exact; ++i) {
+        if (std::fabs(a_base[i] - a_concise[i]) > 1e-7f) alphas_exact = false;
+    }
+    CHECK(alphas_exact);
+
+    /* concise_direct (min=128, max=512, ramp=256) with low e_t=0.15 (u_true ~ 0.43 >= 0.40):
+     * Before token 128 (idx 100 -> t_think=101): u < 1.35.
+     * At token 200 (idx 199, u_true ~ 0.435 > 0.40): already above 1.35!
+     * At token 640 (512 + 128 -> prog=0.5): u == 1.375!
+     * At token 768+ (512 + 256 -> prog=1.0): u >= 1.40! */
+    CHECK(u_concise[100] < 1.35f);
+    CHECK(u_concise[199] >= 1.35f);
+    CHECK_NEAR(u_concise[639], 1.375f, 1e-4f);
+    CHECK(u_concise[768] >= 1.40f);
+
+    /* python_backend (min=256, max=0, thresh=1.35) with e_t=0.15 (u_true ~ 0.435 < 1.35):
+     * Never triggers think_exit even at token 1,200! */
+    CHECK(u_py[300] < 1.35f && u_py[1199] < 1.35f);
+
+    /* structured_format (min=1024) even with e_t=1.00 (u_true ~ 1.15 > 0.48):
+     * Strictly gated below 1.35 at token 600 (< 1024)! */
+    CHECK(u_struct[599] < 1.35f);
+}
+
+void test_v63_ttc_helpers_and_gateway_e2e() {
+    /* 1. Direct unit checks on DeepConf, Python syntax filter, and canonical answer extraction. */
+    const double confs[6] = { 0.9, 0.8, 0.2, 0.2, 0.9, 0.9 };
+    CHECK_NEAR(ocast::ttc_deepconf_lowest_group(confs, 6, 2), 0.2, 1e-9);
+    CHECK(ocast::ttc_python_code_syntax_sane("def solve(x):\n    return [i * 2 for i in x]\n"));
+    CHECK(!ocast::ttc_python_code_syntax_sane("def solve(x:\n    return [i * 2 for i in x\n"));
+    CHECK(!ocast::ttc_python_code_syntax_sane("def solve():\n    s = \"unterminated\n    return s\n"));
+    CHECK(ocast::ttc_canonicalize_answer("Therefore $\\boxed{ 42 }$.", "math_formal") == "BOX:42");
+    CHECK(ocast::ttc_canonicalize_answer("Final answer: (C)", "math_formal") == "MC:C");
+    CHECK(ocast::ttc_canonicalize_answer(
+              "Here is the code:\n```python\n# comment\ndef f(x):  \n    return x + 1\n```\n",
+              "python_backend") == "PY:def f(x):\n    return x + 1");
+
+    /* 2. Spin up an in-process Mock Radiance HTTP/SSE backend that exercises real RouteTelemetryShared
+     *    via `ocast_hc_cast_route_host` on every request! */
+    ocast_host_reset_plugin_state();
+
+    int mock_lfd = ::socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(mock_lfd >= 0);
+    if (mock_lfd < 0) return;
+    int one = 1;
+    (void)::setsockopt(mock_lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    struct sockaddr_in msin{};
+    msin.sin_family      = AF_INET;
+    msin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    msin.sin_port        = 0;
+    CHECK(::bind(mock_lfd, reinterpret_cast<struct sockaddr*>(&msin), sizeof(msin)) == 0);
+    CHECK(::listen(mock_lfd, 64) == 0);
+    socklen_t mlen = sizeof(msin);
+    CHECK(::getsockname(mock_lfd, reinterpret_cast<struct sockaddr*>(&msin), &mlen) == 0);
+    const int mock_port = (int)ntohs(msin.sin_port);
+
+    std::atomic<bool> mock_stop{ false };
+    std::atomic<int>  mock_chat_calls{ 0 };
+    std::atomic<int>  mock_judge_calls{ 0 };
+    std::atomic<int>  mock_judge_forced_route{ -99 };
+    std::mutex        mock_mu;
+    std::string       last_judge_body;
+
+    /* Router table with 8 routes matching v6.2/v6.3 route_names; dim c routes to route c. */
+    const int64_t rn = 8, rhc = 1, r_nroutes = 8, r_mslots = 16;
+    std::vector<float> mock_rtbl((size_t)((1 + r_nroutes) * rn + r_nroutes), 0.0f);
+    for (int c = 0; c < 8; ++c) mock_rtbl[(size_t)(1 + c) * rn + (size_t)c] = 4.0f;
+
+    auto run_mock_prefill_router = [&](int natural_route) -> int {
+        std::vector<float> h(8, 0.0f);
+        if (natural_route >= 0 && natural_route < 8) h[(size_t)natural_route] = 1.0f;
+        int32_t on_v = (1 << 20) | (0 << 8) | 1;
+        std::vector<int32_t> sr(r_mslots, -1);
+        RadParam p[] = { pi("M", 1), pi("n", rn), pi("hc", rhc), pi("n_routes", r_nroutes),
+                         pi("max_slots", r_mslots), pf("min_margin", 0.0), ps("dtype", "f32") };
+        std::vector<RadTensor> ts = {
+            make_t(h.data(), RAD_F32, 1, rn),
+            make_t(mock_rtbl.data(), RAD_F32, (int64_t)mock_rtbl.size()),
+            make_t(&on_v, RAD_I32, 1),
+            make_t(sr.data(), RAD_I32, r_mslots),
+        };
+        RadArgs a{};
+        a.t = ts.data(); a.n_t = (int)ts.size();
+        a.p = p;         a.n_p = 7;
+        (void)ocast_hc_cast_route_host(&a, nullptr);
+        return sr[0];
+    };
+
+    std::thread mock_srv([&]() {
+        while (!mock_stop.load(std::memory_order_acquire)) {
+            struct pollfd pfd{ mock_lfd, POLLIN, 0 };
+            if (::poll(&pfd, 1, 50) <= 0) continue;
+            const int cfd = ::accept(mock_lfd, nullptr, nullptr);
+            if (cfd < 0) continue;
+            std::thread([&, cfd]() {
+                std::string req;
+                char buf[4096];
+                size_t hdr_end = std::string::npos;
+                size_t want_len = 0;
+                while (true) {
+                    const ssize_t r = ::recv(cfd, buf, sizeof(buf), 0);
+                    if (r <= 0) break;
+                    req.append(buf, (size_t)r);
+                    if (hdr_end == std::string::npos) {
+                        hdr_end = req.find("\r\n\r\n");
+                        if (hdr_end != std::string::npos) {
+                            const size_t clp = req.find("Content-Length:");
+                            const size_t clp2 = req.find("content-length:");
+                            const size_t p = (clp != std::string::npos) ? clp : clp2;
+                            if (p != std::string::npos && p < hdr_end) {
+                                want_len = (size_t)std::strtoull(req.c_str() + p + 15, nullptr, 10);
+                            }
+                        }
+                    }
+                    if (hdr_end != std::string::npos && req.size() >= hdr_end + 4 + want_len) break;
+                }
+                if (hdr_end == std::string::npos) { ::close(cfd); return; }
+                const std::string body = req.substr(hdr_end + 4, want_len);
+
+                if (req.rfind("GET /health", 0) == 0) {
+                    const char* ok = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                                     "Content-Length: 15\r\nConnection: close\r\n\r\n{\"status\":\"ok\"}";
+                    (void)::send(cfd, ok, std::strlen(ok), 0);
+                    ::close(cfd);
+                    return;
+                }
+
+                const int call_idx = mock_chat_calls.fetch_add(1) + 1;
+                const bool is_judge = (body.find("### Candidate 1") != std::string::npos);
+                int nat_route = 6; /* concise_direct */
+                if (is_judge) {
+                    nat_route = 0; /* judge prompt naturally looks like anti_overthink without pin! */
+                } else if (body.find("TASK_MATH_UNANIMOUS") != std::string::npos) {
+                    nat_route = 4; /* math_formal */
+                } else if (body.find("TASK_PY_JUDGE") != std::string::npos) {
+                    nat_route = 1; /* python_backend */
+                }
+                const int latched = run_mock_prefill_router(nat_route);
+
+                std::string reasoning = "thinking step";
+                std::string answer    = "Hello concise world!";
+                double      neg_lp    = -0.15;
+                int         comp_tok  = 12;
+
+                if (is_judge) {
+                    mock_judge_calls.fetch_add(1);
+                    mock_judge_forced_route.store(latched);
+                    {
+                        std::lock_guard<std::mutex> lk(mock_mu);
+                        last_judge_body = body;
+                    }
+                    reasoning = "Comparing Candidate 1 and Candidate 2.";
+                    answer    = "```python\ndef solve(x):\n    return x * 2  # judge_verified\n```";
+                    comp_tok  = 24;
+                } else if (nat_route == 4) {
+                    /* All 3 branches agree on \boxed{42} with different token lengths. */
+                    if (body.find("\"temperature\":0.7") != std::string::npos &&
+                        body.find("Perspective: Focus on algorithmic") != std::string::npos) {
+                        answer   = "Result is $\\boxed{ 42 }$.";
+                        comp_tok = 19; /* shortest branch! */
+                    } else if (body.find("Perspective: Explore a genuinely") != std::string::npos) {
+                        answer   = "Hence \\boxed{42}";
+                        comp_tok = 45;
+                    } else {
+                        answer   = "We obtain \\boxed{42}.";
+                        comp_tok = 31;
+                    }
+                } else if (nat_route == 1) {
+                    /* Stream 0: valid code `x + 1` (lower DeepConf = 0.35 -> logprob = -0.35).
+                     * Stream 1: broken syntax `def solve(x:` (must be filtered out!).
+                     * Stream 2: valid code `x * 2` (highest DeepConf = 0.92 -> logprob = -0.08? Wait:
+                     *           DeepConf uses -logprob so -(-0.92) = 0.92 > 0.35? Wait: higher uncertainty
+                     *           has larger -logprob! Wait: check DeepConf sign in server.cpp:2032:
+                     *           ct.push_back(-e.logprob) and sorted a.deepconf > b.deepconf!). */
+                    if (body.find("Perspective: Focus on algorithmic") != std::string::npos) {
+                        /* Sibling 1: broken Python syntax */
+                        answer   = "```python\ndef solve(x:\n    return x * 999\n```";
+                        neg_lp   = -0.95;
+                        comp_tok = 20;
+                    } else if (body.find("Perspective: Explore a genuinely") != std::string::npos) {
+                        /* Sibling 2: valid code with score 0.85 > 0.30 */
+                        answer   = "```python\ndef solve(x):\n    return x * 2\n```";
+                        neg_lp   = -0.85;
+                        comp_tok = 28;
+                    } else {
+                        /* Stream 0: valid code with score 0.50 */
+                        answer   = "```python\ndef solve(x):\n    return x + 1\n```";
+                        neg_lp   = -0.50;
+                        comp_tok = 25;
+                    }
+                }
+
+                /* Escape JSON string helper for mock SSE payload */
+                auto jesc = [](const std::string& s) {
+                    std::string o;
+                    for (char c : s) {
+                        if (c == '"') o += "\\\"";
+                        else if (c == '\\') o += "\\\\";
+                        else if (c == '\n') o += "\\n";
+                        else o += c;
+                    }
+                    return o;
+                };
+                char lp_buf[64];
+                std::snprintf(lp_buf, sizeof(lp_buf), "%.3f", neg_lp);
+
+                std::string sse =
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+                sse += "data: {\"id\":\"cmpl-" + std::to_string(call_idx) +
+                       "\",\"object\":\"chat.completion.chunk\",\"created\":1700000000,\"model\":\"qwen4\","
+                       "\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n";
+                sse += "data: {\"id\":\"cmpl-" + std::to_string(call_idx) +
+                       "\",\"object\":\"chat.completion.chunk\",\"created\":1700000000,\"model\":\"qwen4\","
+                       "\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"" + jesc(reasoning) + "\"},"
+                       "\"logprobs\":{\"content\":[{\"logprob\":" + std::string(lp_buf) + "}]},\"finish_reason\":null}]}\n\n";
+                sse += "data: {\"id\":\"cmpl-" + std::to_string(call_idx) +
+                       "\",\"object\":\"chat.completion.chunk\",\"created\":1700000000,\"model\":\"qwen4\","
+                       "\"choices\":[{\"index\":0,\"delta\":{\"content\":\"" + jesc(answer) + "\"},"
+                       "\"logprobs\":{\"content\":[{\"logprob\":" + std::string(lp_buf) + "}]},\"finish_reason\":\"stop\"}]}\n\n";
+                sse += "data: {\"id\":\"cmpl-" + std::to_string(call_idx) +
+                       "\",\"object\":\"chat.completion.chunk\",\"created\":1700000000,\"model\":\"qwen4\","
+                       "\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":" +
+                       std::to_string(comp_tok) + ",\"total_tokens\":" + std::to_string(10 + comp_tok) + "}}\n\n";
+                sse += "data: [DONE]\n\n";
+                (void)::send(cfd, sse.data(), sse.size(), 0);
+                ::close(cfd);
+            }).detach();
+        }
+    });
+
+    ocast::BundlePolicy pol;
+    pol.route_names = {
+        "anti_overthink", "python_backend", "tool_calling_json", "structured_format",
+        "math_formal", "translation_editing", "concise_direct", "long_context_needle"
+    };
+    pol.multi_stream_ttc.enabled                = true;
+    pol.multi_stream_ttc.mode                   = "synthesize";
+    pol.multi_stream_ttc.routes                 = { "python_backend", "math_formal" };
+    pol.multi_stream_ttc.n_streams              = 3;
+    pol.multi_stream_ttc.branch_temperatures    = { 0.5f, 0.7f, 0.85f };
+    pol.multi_stream_ttc.diverse_branches       = true;
+    pol.multi_stream_ttc.canonical_fast_exit    = true;
+    pol.multi_stream_ttc.pin_parent_route       = true;
+    pol.multi_stream_ttc.deepconf_rank          = true;
+    pol.multi_stream_ttc.deepconf_min_ratio     = 0.50f;
+    pol.multi_stream_ttc.deepconf_majority_exit = true;
+    pol.multi_stream_ttc.code_syntax_filter     = true;
+    pol.multi_stream_ttc.differential_synthesis = true;
+
+    ocast::TtcGatewayConfig gcfg;
+    gcfg.listen_host          = "127.0.0.1";
+    gcfg.listen_port          = 0;
+    gcfg.backend_host         = "127.0.0.1";
+    gcfg.backend_port         = mock_port;
+    gcfg.in_process_telemetry = true;
+
+    ocast::TtcGateway gw;
+    std::string gerr;
+    CHECK(gw.start(gcfg, pol, &gerr));
+    const int gw_port = gw.bound_port();
+    CHECK(gw_port > 0);
+
+    auto http_call = [&](const std::string& method, const std::string& path, const std::string& body) -> std::string {
+        const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        if (fd < 0) return {};
+        struct sockaddr_in dst{};
+        dst.sin_family      = AF_INET;
+        dst.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        dst.sin_port        = htons((uint16_t)gw_port);
+        if (::connect(fd, reinterpret_cast<struct sockaddr*>(&dst), sizeof(dst)) != 0) {
+            ::close(fd);
+            return {};
+        }
+        std::string req = method + " " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n";
+        if (!body.empty()) {
+            req += "Content-Type: application/json\r\nContent-Length: " + std::to_string(body.size()) + "\r\n";
+        }
+        req += "\r\n" + body;
+        (void)::send(fd, req.data(), req.size(), 0);
+        std::string resp;
+        char b[4096];
+        while (true) {
+            const ssize_t r = ::recv(fd, b, sizeof(b), 0);
+            if (r <= 0) break;
+            resp.append(b, (size_t)r);
+        }
+        ::close(fd);
+        return resp;
+    };
+
+    /* Case A: Raw pass-through GET /health */
+    const std::string r_health = http_call("GET", "/health", "");
+    CHECK(r_health.find("200 OK") != std::string::npos);
+    CHECK(r_health.find("{\"status\":\"ok\"}") != std::string::npos);
+
+    /* Case B: Light route (`concise_direct`) 1-stream pass-through (blocking + SSE streaming). */
+    mock_chat_calls.store(0);
+    const std::string r_light_json = http_call(
+        "POST", "/v1/chat/completions",
+        "{\"model\":\"qwen4\",\"stream\":false,\"messages\":[{\"role\":\"user\",\"content\":\"Hi!\"}]}");
+    CHECK(mock_chat_calls.load() == 1);
+    CHECK(r_light_json.find("X-OpenCast-Route: concise_direct") != std::string::npos);
+    CHECK(r_light_json.find("Hello concise world!") != std::string::npos);
+
+    const std::string r_light_sse = http_call(
+        "POST", "/v1/chat/completions",
+        "{\"model\":\"qwen4\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"Hi!\"}]}");
+    CHECK(mock_chat_calls.load() == 2);
+    CHECK(r_light_sse.find("text/event-stream") != std::string::npos);
+    CHECK(r_light_sse.find("Hello concise world!") != std::string::npos);
+    CHECK(r_light_sse.find("\"logprobs\"") == std::string::npos); /* unsolicited logprobs stripped! */
+    CHECK(r_light_sse.find("data: [DONE]") != std::string::npos);
+
+    /* Case C: Math route (`math_formal`) 3-stream unanimous `\boxed{42}` fast-exit (0 judge calls!). */
+    mock_chat_calls.store(0);
+    mock_judge_calls.store(0);
+    const std::string r_math = http_call(
+        "POST", "/v1/chat/completions",
+        "{\"model\":\"qwen4\",\"stream\":false,\"messages\":[{\"role\":\"user\",\"content\":\"TASK_MATH_UNANIMOUS\"}]}");
+    CHECK(mock_chat_calls.load() == 3);
+    CHECK(mock_judge_calls.load() == 0);
+    CHECK(r_math.find("X-OpenCast-Route: math_formal") != std::string::npos);
+    CHECK(r_math.find("Result is $\\\\boxed{ 42 }$.") != std::string::npos); /* shortest 19-tok branch picked! */
+    CHECK(r_math.find("\"completion_tokens\":95") != std::string::npos);      /* 31 + 19 + 45 = 95 total */
+
+    /* Case D: Python route (`python_backend`) 3-stream disagreement + broken syntax filter +
+     *         4th-stream Focused Differential Judge with JudgePinTicket! */
+    mock_chat_calls.store(0);
+    mock_judge_calls.store(0);
+    mock_judge_forced_route.store(-99);
+    const std::string r_py = http_call(
+        "POST", "/v1/chat/completions",
+        "{\"model\":\"qwen4\",\"stream\":false,\"messages\":[{\"role\":\"user\",\"content\":\"TASK_PY_JUDGE\"}]}");
+    CHECK(mock_chat_calls.load() == 4);
+    CHECK(mock_judge_calls.load() == 1);
+    CHECK(mock_judge_forced_route.load() == 1); /* JudgePinTicket pinned Judge to python_backend (1)! */
+    CHECK(r_py.find("judge_verified") != std::string::npos);
+    {
+        std::lock_guard<std::mutex> lk(mock_mu);
+        /* Broken-syntax sibling (`x * 999`) must have been filtered out before Judge! */
+        CHECK(last_judge_body.find("x * 999") == std::string::npos);
+        CHECK(last_judge_body.find("x * 2") != std::string::npos);
+        CHECK(last_judge_body.find("x + 1") != std::string::npos);
+    }
+
+    /* Check live stats endpoint */
+    const std::string r_stats = http_call("GET", "/_opencast/ttc/stats", "");
+    CHECK(r_stats.find("\"ttc_synthesized\":1") != std::string::npos);
+    CHECK(r_stats.find("\"ttc_fast_exit_consensus\":1") != std::string::npos);
+    CHECK(r_stats.find("\"ttc_fast_exit_light\":2") != std::string::npos);
+    CHECK(r_stats.find("\"judge_pins_armed\":1") != std::string::npos);
+
+    gw.stop();
+    mock_stop.store(true, std::memory_order_release);
+    (void)::shutdown(mock_lfd, SHUT_RDWR);
+    ::close(mock_lfd);
+    if (mock_srv.joinable()) mock_srv.join();
+}
+
 }  /* namespace */
 
 int main(int argc, char** argv) {
@@ -1368,6 +1958,9 @@ int main(int argc, char** argv) {
     test_loader_hardening_and_v1_compat();
     test_host_fused_multigate_and_instance_binding();
     test_fp64_orthogonal_geodesic_mode3();
+    test_v63_plugin_options_abi();
+    test_v63_think_exit_by_route_and_judge_pin();
+    test_v63_ttc_helpers_and_gateway_e2e();
 
     if (argc > 1 && argv[1] && argv[1][0]) {
         test_multiband_bundle_and_device_schedule(argv[1]);
