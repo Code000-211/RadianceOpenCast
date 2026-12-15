@@ -632,7 +632,15 @@ def cmd_emit_shim(args: argparse.Namespace) -> int:
     out_gguf.parent.mkdir(parents=True, exist_ok=True)
     out_gguf.write_bytes(buf)
 
-    # Stock 2.7.0 compatible sidecar JSON (map lowrank_geodesic -> geodesic_cosine_clamp)
+    # Propagate auto_select.tools -> cast.skip_answer_on_tools for Stock Radiance 2.9.0+
+    profiles = pol.get("profiles") or {}
+    auto_sel = pol.get("auto_select") or {}
+    tools_prof = profiles.get(auto_sel.get("tools", "")) if isinstance(profiles, dict) else None
+    if isinstance(tools_prof, dict) and tools_prof.get("skip_answer") and "skip_answer_on_tools" not in cast:
+        cast["skip_answer_on_tools"] = True
+
+    # Stock 2.7.0+ compatible sidecar JSON (map lowrank_geodesic -> geodesic_cosine_clamp;
+    # keep think_exit_by_route & multi_stream_ttc in `cast`, ignored on 2.7-2.9 and active on 2.9+ TTC)
     if "expert_inject_mode" in cast and isinstance(cast["expert_inject_mode"], list):
         cast["expert_inject_mode"] = [
             "geodesic_cosine_clamp" if m == "lowrank_geodesic" else m
@@ -642,10 +650,8 @@ def cmd_emit_shim(args: argparse.Namespace) -> int:
         "low_rank_rank",
         "expert_lowrank_alpha",
         "expert_alpha",
-        "think_exit_by_route",
         "temp_alpha_scaling",
         "entropy_backoff",
-        "multi_stream_ttc",
     ):
         cast.pop(k, None)
     for k in ("k_protos", "use_stream_mean_cos"):
