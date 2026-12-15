@@ -289,6 +289,10 @@ static void steer_stream_f64(double* hv, const float* vs, int64_t n, double scal
     }
     const double L_h = std::sqrt(ss_h);
     if (mode == 3) {
+        /* FP64 orthogonal-residual geodesic rotation in span(h, d_hat):
+         *   p = h - (hv / v_sq) * d,  h' = rho * (a_v * d + a_p * p)
+         * Algebraically identical to SLERP while avoiding 1/sin(theta) cancellation
+         * near antiparallel vectors (c -> -1). */
         if (!std::isfinite(ss_h) || !std::isfinite(ss_d) ||
             !std::isfinite(dot_hd) || !std::isfinite(target))
             return;
@@ -296,43 +300,67 @@ static void steer_stream_f64(double* hv, const float* vs, int64_t n, double scal
         const double denom = L_h * L_d;
         if (!std::isfinite(L_h) || !std::isfinite(L_d) || !std::isfinite(denom) || denom <= 0.0)
             return;
-        const double c = std::max(-1.0, std::min(1.0, dot_hd / denom));
+        const double c0 = std::max(-1.0, std::min(1.0, (dot_hd / L_d) / L_h));
         const double c_raw = (is_cos != 0) ? target : (target / L_h);
-        if (!std::isfinite(c) || !std::isfinite(c_raw)) return;
-        const double c_star = std::max(-0.999999, std::min(0.999999, c_raw));
-        if (c >= c_star) {
+        if (!std::isfinite(c0) || !std::isfinite(c_raw)) return;
+        const double c_star = std::max(-1.0, std::min(1.0, c_raw));
+        if (c0 >= c_star) {
             if (std::fabs(rho - 1.0) > 1e-6) {
                 for (int64_t i = 0; i < n; ++i) hv[i] *= rho;
                 if (modified) *modified = true;
             }
             return;
         }
-        const double sin_theta = std::sqrt(std::max(0.0, (1.0 - c) * (1.0 + c)));
-        if (sin_theta <= 1e-4) {
-            if (std::fabs(rho - 1.0) > 1e-6) {
-                for (int64_t i = 0; i < n; ++i) hv[i] *= rho;
-                if (modified) *modified = true;
-            }
-            return;
+        const double proj_scale = dot_hd / ss_d;
+        double perp_sq = 0.0;
+        for (int64_t i = 0; i < n; ++i) {
+            const double di = eff_scale * (double)vs[i];
+            const double pi = hv[i] - proj_scale * di;
+            perp_sq += pi * pi;
         }
-        const double theta = std::atan2(sin_theta, c);
-        const double sin_star = std::sqrt(std::max(0.0, (1.0 - c_star) * (1.0 + c_star)));
-        const double theta_star = std::atan2(sin_star, c_star);
-        const double t = std::min(1.0, L_d);
-        const double dtheta = t * (theta - theta_star);
-        if (dtheta <= 1e-7) {
-            if (std::fabs(rho - 1.0) > 1e-6) {
-                for (int64_t i = 0; i < n; ++i) hv[i] *= rho;
-                if (modified) *modified = true;
+        if (!std::isfinite(perp_sq)) return;
+
+        const double alpha = (L_d < 1.0) ? L_d : 1.0;
+        double c_new = c_star;
+        double s_new = std::sqrt(std::max(0.0, (1.0 - c_star) * (1.0 + c_star)));
+        if (alpha < 1.0) {
+            const double th0 = std::acos(c0);
+            const double th1 = std::acos(c_star);
+            const double dth = alpha * (th0 - th1);
+            if (dth <= 1e-12) {
+                if (std::fabs(rho - 1.0) > 1e-6) {
+                    for (int64_t i = 0; i < n; ++i) hv[i] *= rho;
+                    if (modified) *modified = true;
+                }
+                return;
             }
-            return;
+            const double th = th0 - dth;
+            c_new = std::cos(th);
+            s_new = std::sin(th);
         }
-        const double theta_p = theta - dtheta;
-        const double a = rho * (std::sin(theta_p) / sin_theta);
-        const double b = rho * ((L_h / L_d) * (std::sin(dtheta) / sin_theta));
-        if (!std::isfinite(a) || !std::isfinite(b)) return;
-        for (int64_t i = 0; i < n; ++i)
-            hv[i] = a * hv[i] + b * (eff_scale * (double)vs[i]);
+
+        double a_v = 0.0, a_p = 0.0;
+        if (perp_sq <= 1e-12 * ss_h) {
+            if (c_new < 1.0 - 1e-6) {
+                if (std::fabs(rho - 1.0) > 1e-6) {
+                    for (int64_t i = 0; i < n; ++i) hv[i] *= rho;
+                    if (modified) *modified = true;
+                }
+                return;
+            }
+            a_v = (rho * L_h) / L_d;
+            a_p = 0.0;
+        } else {
+            const double perp_norm = std::sqrt(perp_sq);
+            a_v = (rho * L_h * c_new) / L_d;
+            a_p = (rho * L_h * s_new) / perp_norm;
+        }
+        if (!std::isfinite(a_v) || !std::isfinite(a_p)) return;
+        for (int64_t i = 0; i < n; ++i) {
+            const double di = eff_scale * (double)vs[i];
+            const double pi = hv[i] - proj_scale * di;
+            hv[i] = a_v * di + a_p * pi;
+        }
         if (modified) *modified = true;
         return;
     }

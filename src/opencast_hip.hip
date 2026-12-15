@@ -90,36 +90,116 @@ __device__ __forceinline__ void hc_red3(float v0, float v1, float v2, float s_bu
     *o2 = r2;
 }
 
-/* Scale-invariant & isfinite-safe geodesic cosine rotation (mode == 3). */
-__device__ __forceinline__ bool hc_geodesic_coeffs(float tot_h, float tot_d, float tot_dot,
-                                                   float target, int is_cos,
-                                                   float* out_a, float* out_b) {
-    if (!isfinite(tot_h) || !isfinite(tot_d) || !isfinite(tot_dot) || !isfinite(target))
+__device__ __forceinline__ double ocast_wave_sum_f64(double v) {
+    for (int off = warpSize >> 1; off > 0; off >>= 1) {
+        const uint64_t bits = static_cast<uint64_t>(__double_as_longlong(v));
+        const uint32_t lo = __shfl_down(static_cast<uint32_t>(bits & 0xffffffffull), off, warpSize);
+        const uint32_t hi = __shfl_down(static_cast<uint32_t>(bits >> 32), off, warpSize);
+        const uint64_t other = (static_cast<uint64_t>(hi) << 32) | static_cast<uint64_t>(lo);
+        v += __longlong_as_double(static_cast<long long>(other));
+    }
+    return v;
+}
+
+__device__ __forceinline__ double hc_red1_f64(double v, double s_buf[kMaxWaves]) {
+    const double w = ocast_wave_sum_f64(v);
+    const int n_waves = kThreads / warpSize;
+    if ((threadIdx.x % warpSize) == 0) s_buf[threadIdx.x / warpSize] = w;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        double tot = 0.0;
+        for (int k = 0; k < n_waves; ++k) tot += s_buf[k];
+        s_buf[0] = tot;
+    }
+    __syncthreads();
+    const double res = s_buf[0];
+    __syncthreads();
+    return res;
+}
+
+__device__ __forceinline__ void hc_red3_f64(double v0, double v1, double v2,
+                                            double s_buf[3][kMaxWaves],
+                                            double* o0, double* o1, double* o2) {
+    const double w0 = ocast_wave_sum_f64(v0);
+    const double w1 = ocast_wave_sum_f64(v1);
+    const double w2 = ocast_wave_sum_f64(v2);
+    const int n_waves = kThreads / warpSize;
+    if ((threadIdx.x % warpSize) == 0) {
+        const int wid = threadIdx.x / warpSize;
+        s_buf[0][wid] = w0;
+        s_buf[1][wid] = w1;
+        s_buf[2][wid] = w2;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        double t0 = 0.0, t1 = 0.0, t2 = 0.0;
+        for (int k = 0; k < n_waves; ++k) {
+            t0 += s_buf[0][k];
+            t1 += s_buf[1][k];
+            t2 += s_buf[2][k];
+        }
+        s_buf[0][0] = t0;
+        s_buf[1][0] = t1;
+        s_buf[2][0] = t2;
+    }
+    __syncthreads();
+    const double r0 = s_buf[0][0];
+    const double r1 = s_buf[1][0];
+    const double r2 = s_buf[2][0];
+    __syncthreads();
+    *o0 = r0;
+    *o1 = r1;
+    *o2 = r2;
+}
+
+/* Compute FP64 orthogonal-residual geodesic coefficients (mode == 3) given
+ * h_sq, v_sq, hv, and explicitly reduced perp_sq = ||h - (hv/v_sq)*v||^2.
+ * Returns true if rotation should be written as:
+ *   h'_i = a_v * d_i + a_p * (h_i - proj_scale * d_i)
+ * with strictly orthogonal basis vectors (zero 1/sin(theta) cancellation). */
+__device__ __forceinline__ bool hc_geodesic_ortho_step(
+    double h_sq, double v_sq, double hv, double perp_sq,
+    double target, int is_cos, double rho,
+    double* out_av, double* out_ap) {
+    if (!isfinite(h_sq) || !isfinite(v_sq) || !isfinite(hv) ||
+        !isfinite(perp_sq) || !isfinite(target))
         return false;
-    if (tot_h <= 1e-24f || tot_d <= 1e-24f) return false;
-    const float L_h = sqrtf(tot_h);
-    const float L_d = sqrtf(tot_d);
-    const float denom = L_h * L_d;
-    if (!isfinite(L_h) || !isfinite(L_d) || !isfinite(denom) || denom <= 0.0f) return false;
-    const float c = fminf(1.0f, fmaxf(-1.0f, tot_dot / denom));
-    const float c_raw = (is_cos != 0) ? target : (target / L_h);
-    if (!isfinite(c) || !isfinite(c_raw)) return false;
-    const float c_star = fminf(0.999999f, fmaxf(-0.999999f, c_raw));
-    if (c >= c_star) return false;
-    const float sin_theta = sqrtf(fmaxf(0.0f, (1.0f - c) * (1.0f + c)));
-    if (sin_theta <= 1e-4f) return false;
-    const float theta = atan2f(sin_theta, c);
-    const float sin_star = sqrtf(fmaxf(0.0f, (1.0f - c_star) * (1.0f + c_star)));
-    const float theta_star = atan2f(sin_star, c_star);
-    const float t = fminf(1.0f, L_d);
-    const float dtheta = t * (theta - theta_star);
-    if (dtheta <= 1e-7f) return false;
-    const float theta_p = theta - dtheta;
-    const float a = sinf(theta_p) / sin_theta;
-    const float b = (L_h / L_d) * (sinf(dtheta) / sin_theta);
-    if (!isfinite(a) || !isfinite(b)) return false;
-    *out_a = a;
-    *out_b = b;
+    const double L_h = sqrt(h_sq);
+    const double L_d = sqrt(v_sq);
+    const double denom = L_h * L_d;
+    if (!isfinite(L_h) || !isfinite(L_d) || !isfinite(denom) || denom <= 0.0) return false;
+    const double c0 = fmin(1.0, fmax(-1.0, (hv / L_d) / L_h));
+    const double c_raw = (is_cos != 0) ? target : (target / L_h);
+    if (!isfinite(c0) || !isfinite(c_raw)) return false;
+    const double c_star = fmin(1.0, fmax(-1.0, c_raw));
+    if (c0 >= c_star) return false;
+
+    const double alpha = (L_d < 1.0) ? L_d : 1.0;
+    double c_new = c_star;
+    double s_new = sqrt(fmax(0.0, (1.0 - c_star) * (1.0 + c_star)));
+    if (alpha < 1.0) {
+        const double th0 = acos(c0);
+        const double th1 = acos(c_star);
+        const double dth = alpha * (th0 - th1);
+        if (dth <= 1e-12) return false;
+        const double th = th0 - dth;
+        c_new = cos(th);
+        s_new = sin(th);
+    }
+
+    double a_v = 0.0, a_p = 0.0;
+    if (perp_sq <= 1e-12 * h_sq) {
+        if (c_new < 1.0 - 1e-6) return false;
+        a_v = (rho * L_h) / L_d;
+        a_p = 0.0;
+    } else {
+        const double perp_norm = sqrt(perp_sq);
+        a_v = (rho * L_h * c_new) / L_d;
+        a_p = (rho * L_h * s_new) / perp_norm;
+    }
+    if (!isfinite(a_v) || !isfinite(a_p)) return false;
+    *out_av = a_v;
+    *out_ap = a_p;
     return true;
 }
 
@@ -184,7 +264,8 @@ template <int kMaxReg>
 __device__ __forceinline__ void hc_steer_reg(float hr[kMaxReg], int cnt,
                                              const float* __restrict__ vs, float scale,
                                              int mode, float target, int is_cos,
-                                             float s_red[3][kMaxWaves], bool* modified,
+                                             float s_red[3][kMaxWaves],
+                                             double s_red_f64[3][kMaxWaves], bool* modified,
                                              float rho = 1.0f, float stream_scale = 1.0f) {
     if (!isfinite(rho) || rho <= 0.0f) rho = 1.0f;
     if (!isfinite(stream_scale)) stream_scale = 1.0f;
@@ -212,6 +293,58 @@ __device__ __forceinline__ void hc_steer_reg(float hr[kMaxReg], int cnt,
         *modified = true;
         return;
     }
+    if (mode == 3) {
+        /* FP64 orthogonal-residual geodesic rotation (zero 1/sin(theta) cancellation). */
+        const double d_eff = static_cast<double>(eff_scale);
+        const double d_rho = static_cast<double>(rho);
+        double ss_h = 0.0, ss_d = 0.0, dot_hd = 0.0;
+        for (int k = 0; k < cnt; ++k) {
+            const long i = (long)k * kThreads + threadIdx.x;
+            const double hv = static_cast<double>(hr[k]);
+            const double dv = d_eff * static_cast<double>(vs[i]);
+            ss_h   += hv * hv;
+            ss_d   += dv * dv;
+            dot_hd += hv * dv;
+        }
+        double tot_h = 0.0, tot_d = 0.0, tot_dot = 0.0;
+        hc_red3_f64(ss_h, ss_d, dot_hd, s_red_f64, &tot_h, &tot_d, &tot_dot);
+        if (!isfinite(tot_h) || !isfinite(tot_d) || !isfinite(tot_dot) ||
+            tot_h <= 1e-24 || tot_d <= 1e-24) {
+            if (fabsf(rho - 1.0f) > 1e-6f) {
+                for (int k = 0; k < cnt; ++k) hr[k] *= rho;
+                *modified = true;
+            }
+            return;
+        }
+        const double proj_scale = tot_dot / tot_d;
+        double l_psq = 0.0;
+        for (int k = 0; k < cnt; ++k) {
+            const long i = (long)k * kThreads + threadIdx.x;
+            const double hv = static_cast<double>(hr[k]);
+            const double dv = d_eff * static_cast<double>(vs[i]);
+            const double pj = hv - proj_scale * dv;
+            l_psq += pj * pj;
+        }
+        const double perp_sq = hc_red1_f64(l_psq, s_red_f64[0]);
+        double a_v = 0.0, a_p = 0.0;
+        if (!hc_geodesic_ortho_step(tot_h, tot_d, tot_dot, perp_sq,
+                                    static_cast<double>(target), is_cos, d_rho, &a_v, &a_p)) {
+            if (fabsf(rho - 1.0f) > 1e-6f) {
+                for (int k = 0; k < cnt; ++k) hr[k] *= rho;
+                *modified = true;
+            }
+            return;
+        }
+        for (int k = 0; k < cnt; ++k) {
+            const long i = (long)k * kThreads + threadIdx.x;
+            const double hv = static_cast<double>(hr[k]);
+            const double dv = d_eff * static_cast<double>(vs[i]);
+            const double pj = hv - proj_scale * dv;
+            hr[k] = static_cast<float>(a_v * dv + a_p * pj);
+        }
+        *modified = true;
+        return;
+    }
     float dr[kMaxReg];
     float ss_h = 0.0f, ss_d = 0.0f, dot_hd = 0.0f;
     for (int k = 0; k < cnt; ++k) {
@@ -230,21 +363,6 @@ __device__ __forceinline__ void hc_steer_reg(float hr[kMaxReg], int cnt,
             for (int k = 0; k < cnt; ++k) hr[k] *= rho;
             *modified = true;
         }
-        return;
-    }
-    if (mode == 3) {
-        float ga = 1.0f, gb = 0.0f;
-        if (!hc_geodesic_coeffs(tot_h, tot_d, tot_dot, target, is_cos, &ga, &gb)) {
-            if (fabsf(rho - 1.0f) > 1e-6f) {
-                for (int k = 0; k < cnt; ++k) hr[k] *= rho;
-                *modified = true;
-            }
-            return;
-        }
-        ga *= rho;
-        gb *= rho;
-        for (int k = 0; k < cnt; ++k) hr[k] = ga * hr[k] + gb * dr[k];
-        *modified = true;
         return;
     }
     const float L_h = sqrtf(tot_h);
@@ -281,6 +399,7 @@ __device__ __forceinline__ void hc_steer_mem(uint16_t* __restrict__ hp, long n,
                                              const float* __restrict__ vs, float scale,
                                              int mode, float target, int is_cos,
                                              float s_red[3][kMaxWaves],
+                                             double s_red_f64[3][kMaxWaves],
                                              float rho = 1.0f, float stream_scale = 1.0f) {
     if (!isfinite(rho) || rho <= 0.0f) rho = 1.0f;
     if (!isfinite(stream_scale)) stream_scale = 1.0f;
@@ -303,6 +422,53 @@ __device__ __forceinline__ void hc_steer_mem(uint16_t* __restrict__ hp, long n,
         }
         return;
     }
+    if (mode == 3) {
+        const double d_eff = static_cast<double>(eff_scale);
+        const double d_rho = static_cast<double>(rho);
+        double ss_h = 0.0, ss_d = 0.0, dot_hd = 0.0;
+        for (long i = threadIdx.x; i < n; i += kThreads) {
+            const double hv = static_cast<double>(bf2f(hp[i]));
+            const double dv = d_eff * static_cast<double>(vs[i]);
+            ss_h   += hv * hv;
+            ss_d   += dv * dv;
+            dot_hd += hv * dv;
+        }
+        double tot_h = 0.0, tot_d = 0.0, tot_dot = 0.0;
+        hc_red3_f64(ss_h, ss_d, dot_hd, s_red_f64, &tot_h, &tot_d, &tot_dot);
+        if (!isfinite(tot_h) || !isfinite(tot_d) || !isfinite(tot_dot) ||
+            tot_h <= 1e-24 || tot_d <= 1e-24) {
+            if (fabsf(rho - 1.0f) > 1e-6f) {
+                for (long i = threadIdx.x; i < n; i += kThreads)
+                    hp[i] = f2bf(bf2f(hp[i]) * rho);
+            }
+            return;
+        }
+        const double proj_scale = tot_dot / tot_d;
+        double l_psq = 0.0;
+        for (long i = threadIdx.x; i < n; i += kThreads) {
+            const double hv = static_cast<double>(bf2f(hp[i]));
+            const double dv = d_eff * static_cast<double>(vs[i]);
+            const double pj = hv - proj_scale * dv;
+            l_psq += pj * pj;
+        }
+        const double perp_sq = hc_red1_f64(l_psq, s_red_f64[0]);
+        double a_v = 0.0, a_p = 0.0;
+        if (!hc_geodesic_ortho_step(tot_h, tot_d, tot_dot, perp_sq,
+                                    static_cast<double>(target), is_cos, d_rho, &a_v, &a_p)) {
+            if (fabsf(rho - 1.0f) > 1e-6f) {
+                for (long i = threadIdx.x; i < n; i += kThreads)
+                    hp[i] = f2bf(bf2f(hp[i]) * rho);
+            }
+            return;
+        }
+        for (long i = threadIdx.x; i < n; i += kThreads) {
+            const double hv = static_cast<double>(bf2f(hp[i]));
+            const double dv = d_eff * static_cast<double>(vs[i]);
+            const double pj = hv - proj_scale * dv;
+            hp[i] = f2bf(static_cast<float>(a_v * dv + a_p * pj));
+        }
+        return;
+    }
     float ss_h = 0.0f, ss_d = 0.0f, dot_hd = 0.0f;
     for (long i = threadIdx.x; i < n; i += kThreads) {
         const float hv = bf2f(hp[i]);
@@ -318,21 +484,6 @@ __device__ __forceinline__ void hc_steer_mem(uint16_t* __restrict__ hp, long n,
             for (long i = threadIdx.x; i < n; i += kThreads)
                 hp[i] = f2bf(bf2f(hp[i]) * rho);
         }
-        return;
-    }
-    if (mode == 3) {
-        float ga = 1.0f, gb = 0.0f;
-        if (!hc_geodesic_coeffs(tot_h, tot_d, tot_dot, target, is_cos, &ga, &gb)) {
-            if (fabsf(rho - 1.0f) > 1e-6f) {
-                for (long i = threadIdx.x; i < n; i += kThreads)
-                    hp[i] = f2bf(bf2f(hp[i]) * rho);
-            }
-            return;
-        }
-        ga *= rho;
-        gb *= rho;
-        for (long i = threadIdx.x; i < n; i += kThreads)
-            hp[i] = f2bf(ga * bf2f(hp[i]) + gb * eff_scale * vs[i]);
         return;
     }
     const float L_h = sqrtf(tot_h);
@@ -694,6 +845,7 @@ void ocast_cast_add_kernel(uint16_t* __restrict__ h,
     const float ss_s  = exp_sscale ? exp_sscale[(long)expert * hc + s] : 1.0f;
 
     __shared__ float s_red[3][kMaxWaves];
+    __shared__ double s_red_f64[3][kMaxWaves];
     constexpr int kMaxReg = 16;
     if (n <= (long)kMaxReg * kThreads) {
         float hr[kMaxReg];
@@ -708,8 +860,8 @@ void ocast_cast_add_kernel(uint16_t* __restrict__ h,
                                               &modified, rho_s, ss_s);
             }
         } else {
-            hc_steer_reg<kMaxReg>(hr, cnt, vs, sc_eff, mode, target, is_cos, s_red, &modified,
-                                  rho_s, ss_s);
+            hc_steer_reg<kMaxReg>(hr, cnt, vs, sc_eff, mode, target, is_cos, s_red, s_red_f64,
+                                  &modified, rho_s, ss_s);
         }
         if (modified) {
             cnt = 0;
@@ -724,7 +876,7 @@ void ocast_cast_add_kernel(uint16_t* __restrict__ h,
                                      rho_s, ss_s);
             }
         } else {
-            hc_steer_mem(hp, n, vs, sc_eff, mode, target, is_cos, s_red, rho_s, ss_s);
+            hc_steer_mem(hp, n, vs, sc_eff, mode, target, is_cos, s_red, s_red_f64, rho_s, ss_s);
         }
     }
 }
@@ -1082,6 +1234,7 @@ void ocast_cast_tgate_add_kernel(uint16_t* __restrict__ h,
     const long s = (long)blockIdx.x;
     uint16_t* hp = h + r * hrow + s * n;
     __shared__ float s_red[3][kMaxWaves];
+    __shared__ double s_red_f64[3][kMaxWaves];
     constexpr int kMaxReg = 16;
 
     if (n <= (long)kMaxReg * kThreads) {
@@ -1104,8 +1257,8 @@ void ocast_cast_tgate_add_kernel(uint16_t* __restrict__ h,
                 }
             } else {
                 const float* vs = v + ((long)expert * hc + s) * n;
-                hc_steer_reg<kMaxReg>(hr, cnt, vs, sc_eff, mode, target, is_cos, s_red, &modified,
-                                      rho_s, ss_s);
+                hc_steer_reg<kMaxReg>(hr, cnt, vs, sc_eff, mode, target, is_cos, s_red, s_red_f64,
+                                      &modified, rho_s, ss_s);
             }
         }
         if (any_tg) {
@@ -1117,8 +1270,8 @@ void ocast_cast_tgate_add_kernel(uint16_t* __restrict__ h,
                 const float* vg    = tv + ((long)g * hc + s) * n;
                 const float rho_s  = gate_rho    ? gate_rho[(long)g * hc + s]    : 1.0f;
                 const float ss_s   = gate_sscale ? gate_sscale[(long)g * hc + s] : 1.0f;
-                hc_steer_reg<kMaxReg>(hr, cnt, vg, tscale * alpha[g], mode, target, is_cos, s_red,
-                                      &modified, rho_s, ss_s);
+                hc_steer_reg<kMaxReg>(hr, cnt, vg, tscale * alpha[g], mode, target, is_cos,
+                                      s_red, s_red_f64, &modified, rho_s, ss_s);
             }
         }
         if (modified) {
@@ -1141,7 +1294,8 @@ void ocast_cast_tgate_add_kernel(uint16_t* __restrict__ h,
                 }
             } else {
                 const float* vs = v + ((long)expert * hc + s) * n;
-                hc_steer_mem(hp, n, vs, sc_eff, mode, target, is_cos, s_red, rho_s, ss_s);
+                hc_steer_mem(hp, n, vs, sc_eff, mode, target, is_cos, s_red, s_red_f64,
+                             rho_s, ss_s);
             }
         }
         if (any_tg) {
@@ -1153,7 +1307,7 @@ void ocast_cast_tgate_add_kernel(uint16_t* __restrict__ h,
                 const float* vg    = tv + ((long)g * hc + s) * n;
                 const float rho_s  = gate_rho    ? gate_rho[(long)g * hc + s]    : 1.0f;
                 const float ss_s   = gate_sscale ? gate_sscale[(long)g * hc + s] : 1.0f;
-                hc_steer_mem(hp, n, vg, tscale * alpha[g], mode, target, is_cos, s_red,
+                hc_steer_mem(hp, n, vg, tscale * alpha[g], mode, target, is_cos, s_red, s_red_f64,
                              rho_s, ss_s);
             }
         }
@@ -1242,6 +1396,7 @@ ocast_token_gate_add_kernel(uint16_t* __restrict__ h,
     if (s >= hc || row >= rows) return;
 
     __shared__ float s_red[3][kMaxWaves];
+    __shared__ double s_red_f64[3][kMaxWaves];
     uint16_t* hp = h + row * hrow + (long)s * n;
     const float* rg = row_gates + row * rgrow;
     const long hn = (long)hc * n;
@@ -1268,8 +1423,8 @@ ocast_token_gate_add_kernel(uint16_t* __restrict__ h,
             const int is_cos    = gsteer ? (int)gsteer[g * 4 + 3] : 0;
             const float rho_s   = gate_rho    ? gate_rho[(long)g * hc + s]    : 1.0f;
             const float ss_s    = gate_sscale ? gate_sscale[(long)g * hc + s] : 1.0f;
-            hc_steer_reg<kMaxReg>(hr, cnt, vg, eff, gmode, gtarget, is_cos, s_red, &modified,
-                                  rho_s, ss_s);
+            hc_steer_reg<kMaxReg>(hr, cnt, vg, eff, gmode, gtarget, is_cos, s_red, s_red_f64,
+                                  &modified, rho_s, ss_s);
         }
         if (modified) {
             cnt = 0;
@@ -1287,7 +1442,7 @@ ocast_token_gate_add_kernel(uint16_t* __restrict__ h,
             const int is_cos    = gsteer ? (int)gsteer[g * 4 + 3] : 0;
             const float rho_s   = gate_rho    ? gate_rho[(long)g * hc + s]    : 1.0f;
             const float ss_s    = gate_sscale ? gate_sscale[(long)g * hc + s] : 1.0f;
-            hc_steer_mem(hp, n, vg, eff, gmode, gtarget, is_cos, s_red, rho_s, ss_s);
+            hc_steer_mem(hp, n, vg, eff, gmode, gtarget, is_cos, s_red, s_red_f64, rho_s, ss_s);
         }
     }
 }
