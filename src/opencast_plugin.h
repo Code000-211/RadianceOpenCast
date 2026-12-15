@@ -11,6 +11,9 @@
 #define OPENCAST_LOOP_RING_LEN 128
 #define OPENCAST_MAX_ROW_FP 65536
 #define OPENCAST_MAX_MODEL_LAYERS 256
+#define OPENCAST_MLP_MAX_PROJ 64
+#define OPENCAST_MLP_MAX_HID 128
+#define OPENCAST_MLP_MAX_CTX 16
 
 int                  opencast_schema_count();
 const RadOpSchema*   opencast_schema_at(int i);
@@ -228,7 +231,29 @@ struct BoundOpInstance {
     int32_t         has_think_router      = 0;
     const float*    d_think_rtbl          = nullptr; /* [(1 + n_routes) * hn + n_routes] */
     int32_t*        d_slot_think_route    = nullptr; /* [OPENCAST_MAX_PLUGIN_SLOTS] */
+
+    /* v6.5 Multi-View SiLU Residual-MLP router, Top-2 geodesic soft-blending, and Difficulty Value-Head. */
+    int32_t         has_ml_router         = 0;
+    int32_t         mlp_d_proj            = 0;
+    int32_t         mlp_d_hid             = 0;
+    int32_t         mlp_ctx_samples       = 16;
+    int32_t         mlp_has_val_head      = 0;
+    int32_t         mlp_soft_topk         = 1;
+    int32_t         mlp_has_min_active    = 0;
+    float           mlp_scale             = 1.0f;
+    float           mlp_soft_temp         = 1.0f;
+    float           mlp_soft_min_prob     = 0.22f;
+    float           mlp_min_active_score  = 0.0f;
+    float           mlp_unstarve_thresh   = 0.0f;
+    const float*    d_mlp_tbl             = nullptr; /* packed [P, W1, b1, W2, b2, val_w, val_b, short_pen] */
+    int32_t*        d_slot_blend_route2   = nullptr; /* [OPENCAST_MAX_PLUGIN_SLOTS] */
+    float*          d_slot_blend_w2       = nullptr; /* [OPENCAST_MAX_PLUGIN_SLOTS] */
+    float*          d_slot_difficulty     = nullptr; /* [OPENCAST_MAX_PLUGIN_SLOTS] */
 };
+
+/* Pack v6.5 ML router tensors & short-route difficulty penalties into contiguous F32 table. */
+bool pack_ml_router_table(const BundleFile& bf, int64_t hn, std::vector<float>* out_tbl,
+                          int32_t* out_d_proj, int32_t* out_d_hid, bool* out_has_val);
 
 const RuntimeBundle& runtime_bundle();
 int                  plugin_open();

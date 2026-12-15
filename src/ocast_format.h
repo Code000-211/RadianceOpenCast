@@ -40,6 +40,7 @@ inline constexpr uint32_t kFlagMpGates      = 1u << 1;
 inline constexpr uint32_t kFlagMultiProfile = 1u << 2;
 inline constexpr uint32_t kFlagV2Ext        = 1u << 3;
 inline constexpr uint32_t kFlagV64Ext       = 1u << 4;
+inline constexpr uint32_t kFlagV65MlRouter  = 1u << 5;
 
 enum class Dtype : uint8_t {
     F32  = 0,
@@ -216,6 +217,24 @@ struct TokenGatePolicy {
     std::map<std::string, float> inhibit_by_name;
 };
 
+struct MlRouterPolicy {
+    bool    enabled                 = false;
+    int32_t d_proj                  = 0;     /* bottleneck PCA dim per view [1..64] */
+    int32_t d_hid                   = 0;     /* Layer-1 SiLU hidden dim [1..128] */
+    int32_t ctx_samples             = 16;    /* prefill context tokens pooled [1..16] */
+    float   mlp_scale               = 1.0f;  /* residual MLP logit multiplier */
+    int32_t soft_topk               = 1;     /* 1 = top-1, 2 = top-2 orthogonal soft blend */
+    float   soft_temp               = 1.0f;  /* softmax temperature for top-2 blend */
+    float   soft_min_prob           = 0.22f; /* min secondary prob p2 to activate blend */
+    float   min_active_score        = 0.0f;  /* score floor replacing tie-abstention when soft_topk>=2 */
+    bool    has_min_active_score    = false;
+    bool    has_val_head            = false;
+    float   val_bias                = 0.0f;
+    float   unstarve_hard_threshold = 0.0f;  /* >0: unstarve <think> & penalize short routes when q_hard >= thresh */
+    float   short_route_penalty     = 1.5f;  /* logit penalty per (q_hard - thresh) on short-budget routes */
+    float   ttc_min_difficulty      = 0.0f;  /* >0: gateway skips 3-stream TTC when q_hard < ttc_min_difficulty */
+};
+
 struct BundlePolicy {
     std::string                      mode = "cast";
     std::string                      arch_hint;
@@ -258,6 +277,7 @@ struct BundlePolicy {
     TempAlphaScalingPolicy                      temp_alpha_scaling;
     EntropyBackoffPolicy                        entropy_backoff;
     MultiStreamTtcPolicy                        multi_stream_ttc;
+    MlRouterPolicy                              ml_router;
 
     std::string route_name_at(int32_t route_idx) const {
         if (route_idx < 0 || (size_t)route_idx >= route_names.size()) return {};
@@ -324,5 +344,9 @@ int load_file(const std::string& path, BundleFile* out, std::string* err);
 /* Decode tensor payload into contiguous F32 vector and check every element is finite. */
 int read_tensor_f32(const BundleFile& f, const TensorEntry& t,
                     std::vector<float>* out, std::string* err);
+
+/* Pack v6.5 ML router tensors & short-route difficulty penalties into contiguous F32 table. */
+bool pack_ml_router_table(const BundleFile& bf, int64_t hn, std::vector<float>* out_tbl,
+                          int32_t* out_d_proj, int32_t* out_d_hid, bool* out_has_val);
 
 }  /* namespace ocast */

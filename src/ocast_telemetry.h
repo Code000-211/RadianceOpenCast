@@ -25,13 +25,16 @@
 namespace ocast {
 
 struct RouteTelemetryEvent {
-    uint32_t seq;         /* 1-based monotonic commit stamp; written last with release semantics */
-    int32_t  slot;        /* scheduler slot [0..max_slots) */
-    int32_t  batch_rows;  /* batch rows in prefill launch */
-    int32_t  route;       /* latched primary/answer route index [0..n_routes) or -1 on abstain */
-    int32_t  think_route; /* latched thinking-phase route index [0..n_routes) or -1 on abstain */
-    int32_t  forced;      /* 1 if pinned via RequestTicket/JudgePinTicket, 0 if natural router */
-    uint32_t guard_flags; /* latched OCAST_GUARD_* bitmask for this slot */
+    uint32_t seq;          /* 1-based monotonic commit stamp; written last with release semantics */
+    int32_t  slot;         /* scheduler slot [0..max_slots) */
+    int32_t  batch_rows;   /* batch rows in prefill launch */
+    int32_t  route;        /* latched primary/answer route index [0..n_routes) or -1 on abstain */
+    int32_t  think_route;  /* latched thinking-phase route index [0..n_routes) or -1 on abstain */
+    int32_t  forced;       /* 1 if pinned via RequestTicket/JudgePinTicket, 0 if natural router */
+    uint32_t guard_flags;  /* latched OCAST_GUARD_* bitmask for this slot */
+    int32_t  blend_route2; /* v6.5 secondary soft-blend route index [0..n_routes) or -1 */
+    uint16_t blend_w2_q;   /* v6.5 secondary soft-blend weight in permille [0..1000] */
+    uint16_t difficulty_q; /* v6.5 predicted reasoning difficulty in permille [0..1000] */
 };
 
 struct RouteTelemetryShared {

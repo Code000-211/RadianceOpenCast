@@ -278,6 +278,14 @@ class TestOcastCli(unittest.TestCase):
                     "expert_guard_suspend_mask": [["has_tools", "has_grammar"]],
                     "require_cond_latch": True,
                     "cond_mode": "or",
+                    "ml_router": {
+                        "enabled": True,
+                        "d_proj": 4,
+                        "d_hid": 8,
+                        "soft_topk": 2,
+                        "has_val_head": True,
+                        "unstarve_hard_threshold": 0.55,
+                    },
                 },
                 "token_gates": {
                     "scale": 1.0,
@@ -313,6 +321,12 @@ class TestOcastCli(unittest.TestCase):
                 "router.mu": ((hc, E), struct.pack(f"<{hn}f", *[0.1] * hn)),
                 "router.w": ((2, hc, E), struct.pack(f"<{2 * hn}f", *[0.2] * (2 * hn))),
                 "router.think_w": ((2, hc, E), struct.pack(f"<{2 * hn}f", *[0.3] * (2 * hn))),
+                "router.mlp_p": ((4, hc, E), struct.pack(f"<{4 * hn}f", *[0.05] * (4 * hn))),
+                "router.mlp_w1": ((8, 8), struct.pack("<64f", *[0.1] * 64)),
+                "router.mlp_b1": ((8,), struct.pack("<8f", *[0.0] * 8)),
+                "router.mlp_w2": ((2, 8), struct.pack("<16f", *[0.1] * 16)),
+                "router.mlp_b2": ((2,), struct.pack("<2f", *[0.0] * 2)),
+                "router.mlp_val_w": ((8,), struct.pack("<8f", *[0.2] * 8)),
                 "lowrank.u.10": ((1, hc, 2, E), struct.pack(f"<{2 * hn}f", *[0.5] * (2 * hn))),
                 "tgate.mu": ((G, hc, E), struct.pack(f"<{G * hn}f", *[0.1] * (G * hn))),
                 "tgate.c": ((G, hc, E), struct.pack(f"<{G * hn}f", *[1.0 / math.sqrt(hn)] * (G * hn))),
@@ -323,7 +337,11 @@ class TestOcastCli(unittest.TestCase):
             oc_p = tmp / "v64.ocast"
             sh_p = tmp / "v64.shim.gguf"
             ocast_cli._write_ocast_container(
-                oc_p, pol, ts, version=2, flags=ocast_cli.OCAST_FLAG_V2_EXT | ocast_cli.OCAST_FLAG_V64_EXT
+                oc_p,
+                pol,
+                ts,
+                version=2,
+                flags=ocast_cli.OCAST_FLAG_V2_EXT | ocast_cli.OCAST_FLAG_V64_EXT | ocast_cli.OCAST_FLAG_V65_ML_ROUTER,
             )
             self.assertEqual(ocast_cli.main(["verify", str(oc_p)]), 0)
             self.assertEqual(ocast_cli.main(["emit-shim", str(oc_p), "-o", str(sh_p)]), 0)
@@ -333,12 +351,14 @@ class TestOcastCli(unittest.TestCase):
             self.assertIn("direction.10", smap)
             self.assertEqual(smap["direction.10"][0], (E, hc))
             self.assertNotIn("router.think_w", smap)
+            self.assertNotIn("router.mlp_p", smap)
+            self.assertNotIn("router.mlp_w1", smap)
             self.assertNotIn("tgate.dir2.g1.10", smap)
 
             shim_j = json.loads(sh_p.with_suffix(".json").read_text(encoding="utf-8"))
             self.assertEqual(shim_j["cast"]["expert_inject_mode"], ["geodesic_cosine_clamp"])
             self.assertEqual(shim_j["cast"]["expert_target_cos"], [0.15])
-            for stripped in ("think_router_bias", "require_cond_latch", "cond_mode", "expert_guard_suspend_mask"):
+            for stripped in ("think_router_bias", "require_cond_latch", "cond_mode", "expert_guard_suspend_mask", "ml_router"):
                 self.assertNotIn(stripped, shim_j["cast"])
             g0, g1 = shim_j["token_gates"]["gates"]
             self.assertIn("pid", g0)

@@ -3,6 +3,13 @@
 #include "opencast_plugin.h"
 #include "ocast_ttc_gateway.h"
 
+#if defined(__has_include)
+#if __has_include("rad_op_schemas.h")
+#include "rad_op_schemas.h"
+#define OPENCAST_HAVE_RAD_OP_SCHEMAS 1
+#endif
+#endif
+
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -226,7 +233,12 @@ int shape_cast_add(const RadParam* p, int np, int opd, RadOpdDesc* out) {
         case 2: return set_opd(out, RAD_I32, M, 0, RAD_FILL_INDEX, 1, 0);
         case 3: return set_opd(out, RAD_I32, ms, 0, RAD_FILL_INDEX, nr, -1);
         case 4: return set_opd(out, RAD_I32, nr * 3, 0, RAD_FILL_INDEX, ne, -1);
-        case 5: return set_absent(out);
+        case 5:
+        case 6:
+        case 7:
+        case 8:
+        case 9:
+        case 10: return set_absent(out);
         default: return RAD_E_UNSUPPORTED;
     }
 }
@@ -257,7 +269,9 @@ int shape_tgate_add(const RadParam* p, int np, int opd, RadOpdDesc* out) {
         case 0: return set_opd(out, dt, M, hc * n);
         case 1: return set_opd(out, RAD_F32, ng * hc, n);
         case 2: return set_opd(out, RAD_F32, M, ng);
-        case 3: return set_absent(out);
+        case 3:
+        case 4:
+        case 5: return set_absent(out);
         default: return RAD_E_UNSUPPORTED;
     }
 }
@@ -278,8 +292,15 @@ int shape_cast_tgate_add(const RadParam* p, int np, int opd, RadOpdDesc* out) {
         case 4: return set_opd(out, RAD_I32, nr * 3, 0, RAD_FILL_INDEX, ne, -1);
         case 5: return set_opd(out, RAD_F32, ng * hc, n);
         case 6: return set_opd(out, RAD_F32, M, ng);
-        case 7: return set_absent(out);
-        case 8: return set_absent(out);
+        case 7:
+        case 8:
+        case 9:
+        case 10:
+        case 11:
+        case 12:
+        case 13:
+        case 14:
+        case 15: return set_absent(out);
         default: return RAD_E_UNSUPPORTED;
     }
 }
@@ -538,6 +559,23 @@ struct DeviceBundle {
     int32_t                         has_think_router     = 0;
     float*                          d_think_rtbl         = nullptr;
     int32_t*                        d_slot_think_route   = nullptr;
+    /* v6.5 Multi-View SiLU Residual-MLP router, Top-2 geodesic soft-blending, and Difficulty Value-Head. */
+    int32_t                         has_ml_router        = 0;
+    int32_t                         mlp_d_proj           = 0;
+    int32_t                         mlp_d_hid            = 0;
+    int32_t                         mlp_ctx_samples      = 16;
+    int32_t                         mlp_has_val_head     = 0;
+    int32_t                         mlp_soft_topk        = 1;
+    int32_t                         mlp_has_min_active   = 0;
+    float                           mlp_scale            = 1.0f;
+    float                           mlp_soft_temp        = 1.0f;
+    float                           mlp_soft_min_prob    = 0.22f;
+    float                           mlp_min_active_score = 0.0f;
+    float                           mlp_unstarve_thresh  = 0.0f;
+    float*                          d_mlp_tbl            = nullptr;
+    int32_t*                        d_slot_blend_route2  = nullptr;
+    float*                          d_slot_blend_w2      = nullptr;
+    float*                          d_slot_difficulty    = nullptr;
     std::map<int32_t, LayerGpuBuffers> layers;
     /* Ascending layer schedules per op kind (exact match to Radiance HcProject::declare). */
     std::vector<int32_t>            op_layers[OPENCAST_N_OPS];
@@ -604,8 +642,12 @@ void free_device_bundle(DeviceBundle* db) {
     if (db->d_gate_guard_mask)  (void)hipFree(db->d_gate_guard_mask);
     if (db->d_slot_guard_flags) (void)hipFree(db->d_slot_guard_flags);
     if (db->d_gate_inhibit)     (void)hipFree(db->d_gate_inhibit);
-    if (db->d_think_rtbl)       (void)hipFree(db->d_think_rtbl);
-    if (db->d_slot_think_route) (void)hipFree(db->d_slot_think_route);
+    if (db->d_think_rtbl)        (void)hipFree(db->d_think_rtbl);
+    if (db->d_slot_think_route)  (void)hipFree(db->d_slot_think_route);
+    if (db->d_mlp_tbl)           (void)hipFree(db->d_mlp_tbl);
+    if (db->d_slot_blend_route2) (void)hipFree(db->d_slot_blend_route2);
+    if (db->d_slot_blend_w2)     (void)hipFree(db->d_slot_blend_w2);
+    if (db->d_slot_difficulty)   (void)hipFree(db->d_slot_difficulty);
     for (auto& kv : db->layers) {
         auto& lb = kv.second;
         if (lb.d_v)          (void)hipFree(lb.d_v);
@@ -712,6 +754,36 @@ DeviceBundle* get_or_upload_device_bundle(int dev) {
     if (ois) {
         std::vector<float> v;
         if (ocast::read_tensor_f32(bf, *ois, &v, &err) == 0) db->d_ood_is = hip_upload_f32(v);
+    }
+    /* v6.5 Multi-View SiLU Residual-MLP router + Top-2 Soft-Blending + Difficulty Value-Head. */
+    if (pol.ml_router.enabled || bf.find("router.mlp_p") != nullptr) {
+        std::vector<float> mlp_tbl;
+        int32_t dp = 0, dh = 0;
+        bool has_val = false;
+        if (ocast::pack_ml_router_table(bf, hn, &mlp_tbl, &dp, &dh, &has_val)) {
+            db->d_mlp_tbl = hip_upload_f32(mlp_tbl);
+            if (db->d_mlp_tbl != nullptr) {
+                db->has_ml_router        = 1;
+                db->mlp_d_proj           = dp;
+                db->mlp_d_hid            = dh;
+                db->mlp_ctx_samples      = std::max<int32_t>(1, std::min<int32_t>(OPENCAST_MLP_MAX_CTX, pol.ml_router.ctx_samples));
+                db->mlp_has_val_head     = has_val ? 1 : 0;
+                db->mlp_soft_topk        = pol.ml_router.soft_topk;
+                db->mlp_has_min_active   = pol.ml_router.has_min_active_score ? 1 : 0;
+                db->mlp_scale            = pol.ml_router.mlp_scale;
+                db->mlp_soft_temp        = pol.ml_router.soft_temp > 0.0f ? pol.ml_router.soft_temp : 1.0f;
+                db->mlp_soft_min_prob    = pol.ml_router.soft_min_prob;
+                db->mlp_min_active_score = pol.ml_router.min_active_score;
+                db->mlp_unstarve_thresh  = pol.ml_router.unstarve_hard_threshold;
+            }
+        } else if (pol.ml_router.soft_topk >= 2 || pol.ml_router.has_min_active_score) {
+            /* Allow Top-2 soft-blending / min_active_score even without MLP weights if requested. */
+            db->mlp_soft_topk        = pol.ml_router.soft_topk;
+            db->mlp_has_min_active   = pol.ml_router.has_min_active_score ? 1 : 0;
+            db->mlp_soft_temp        = pol.ml_router.soft_temp > 0.0f ? pol.ml_router.soft_temp : 1.0f;
+            db->mlp_soft_min_prob    = pol.ml_router.soft_min_prob;
+            db->mlp_min_active_score = pol.ml_router.min_active_score;
+        }
     }
 
     /* 2. Upload multi-prototype token-gate table: [mu (G, hn), c_mp (K, G, hn)] + gcfg (G, 5) */
@@ -891,6 +963,16 @@ DeviceBundle* get_or_upload_device_bundle(int dev) {
                 (void)hipMemcpy(db->d_slot_think_route, neg_ones.data(),
                                 neg_ones.size() * sizeof(int32_t), hipMemcpyHostToDevice);
             }
+            if (hipMalloc(&db->d_slot_blend_route2, neg_ones.size() * sizeof(int32_t)) == hipSuccess) {
+                (void)hipMemcpy(db->d_slot_blend_route2, neg_ones.data(),
+                                neg_ones.size() * sizeof(int32_t), hipMemcpyHostToDevice);
+            }
+        }
+        if (hipMalloc(&db->d_slot_blend_w2, (size_t)OPENCAST_MAX_PLUGIN_SLOTS * sizeof(float)) == hipSuccess) {
+            (void)hipMemset(db->d_slot_blend_w2, 0, (size_t)OPENCAST_MAX_PLUGIN_SLOTS * sizeof(float));
+        }
+        if (hipMalloc(&db->d_slot_difficulty, (size_t)OPENCAST_MAX_PLUGIN_SLOTS * sizeof(float)) == hipSuccess) {
+            (void)hipMemset(db->d_slot_difficulty, 0, (size_t)OPENCAST_MAX_PLUGIN_SLOTS * sizeof(float));
         }
         const size_t true_pid_elems = (size_t)OPENCAST_MAX_PLUGIN_SLOTS * (size_t)OPENCAST_PID_HIST_CAP * 2u;
         if (hipMalloc(&db->d_slot_true_pid, true_pid_elems * sizeof(float)) == hipSuccess) {
@@ -1202,6 +1284,22 @@ int opencast_init_dev_op(const RadParam* p, int np, int rank, int /*world*/, voi
     bi->has_think_router     = db->has_think_router;
     bi->d_think_rtbl         = db->d_think_rtbl;
     bi->d_slot_think_route   = db->d_slot_think_route;
+    bi->has_ml_router        = db->has_ml_router;
+    bi->mlp_d_proj           = db->mlp_d_proj;
+    bi->mlp_d_hid            = db->mlp_d_hid;
+    bi->mlp_ctx_samples      = db->mlp_ctx_samples;
+    bi->mlp_has_val_head     = db->mlp_has_val_head;
+    bi->mlp_soft_topk        = db->mlp_soft_topk;
+    bi->mlp_has_min_active   = db->mlp_has_min_active;
+    bi->mlp_scale            = db->mlp_scale;
+    bi->mlp_soft_temp        = db->mlp_soft_temp;
+    bi->mlp_soft_min_prob    = db->mlp_soft_min_prob;
+    bi->mlp_min_active_score = db->mlp_min_active_score;
+    bi->mlp_unstarve_thresh  = db->mlp_unstarve_thresh;
+    bi->d_mlp_tbl            = db->d_mlp_tbl;
+    bi->d_slot_blend_route2  = db->d_slot_blend_route2;
+    bi->d_slot_blend_w2      = db->d_slot_blend_w2;
+    bi->d_slot_difficulty    = db->d_slot_difficulty;
 
     if (OP_KIND == 0) {
         bi->layer         = (bi->explicit_layer >= 0) ? bi->explicit_layer : pol.router_layer;
@@ -1312,7 +1410,17 @@ void opencast_fini_host_op(void* /*inst*/) {}
 int opencast_schema_count() { return OPENCAST_N_OPS; }
 
 const RadOpSchema* opencast_schema_at(int i) {
-    return (i >= 0 && i < OPENCAST_N_OPS) ? &kSchemas[i] : nullptr;
+    if (i < 0 || i >= OPENCAST_N_OPS) return nullptr;
+#ifdef OPENCAST_HAVE_RAD_OP_SCHEMAS
+    static constexpr const char* kCanonicalOpNames[OPENCAST_N_OPS] = {
+        "hc_cast_route", "hc_cast_add", "hc_token_gate_eval",
+        "hc_token_gate_add", "hc_cast_tgate_add", "hc_token_gate_pid"
+    };
+    if (const RadOpSchema* sc = rad_op_schema_find(kCanonicalOpNames[i])) {
+        return sc;
+    }
+#endif
+    return &kSchemas[i];
 }
 
 int opencast_option_count() { return kNumPluginOptions; }

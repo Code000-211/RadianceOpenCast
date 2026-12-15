@@ -14,8 +14,8 @@ namespace {
 const RadPluginInfo kInfo = {
     RAD_PLUGIN_KERNEL,
     "opencast",
-    "6.4.0",
-    "CAST v6.4 out-of-tree plugin: Subspace Project, Dual-Probe Latch, Rollback EMA/Hysteresis, Gate Inhibition, Dual Think/Answer Router, TTC Gateway",
+    "6.5.0",
+    "CAST v6.5 out-of-tree plugin: Multi-View SiLU Residual-MLP Router, Top-2 Geodesic Soft-Blending, Difficulty Value-Head, TTC Gateway",
     OPENCAST_BUILD_TARGET,
 };
 }  /* namespace */

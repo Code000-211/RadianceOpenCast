@@ -1834,7 +1834,7 @@ struct TtcGateway::Impl {
 
     void handle_stats_endpoint(int client_fd) {
         JsonVal o = JsonVal::make_obj();
-        o.set("version", JsonVal::make_str("6.4.0"));
+        o.set("version", JsonVal::make_str("6.5.0"));
         o.set("in_process_telemetry", JsonVal::make_bool(cfg.in_process_telemetry));
         o.set("backend", JsonVal::make_str(backend_host_hdr()));
         o.set("ttc_enabled", JsonVal::make_bool(policy.multi_stream_ttc.enabled));
@@ -1989,8 +1989,10 @@ struct TtcGateway::Impl {
         std::string cerr;
         BackendHttpStream s0_stream(-1, &stopping);
         StreamCapture cap0;
-        int32_t latched_route = -1;
-        bool    got_telem     = false;
+        int32_t latched_route   = -1;
+        float   latched_diff    = 1.0f;
+        bool    latched_forced  = false;
+        bool    got_telem       = false;
 
         {
             std::lock_guard<std::mutex> hlk(prefill_handshake_mu);
@@ -2031,14 +2033,18 @@ struct TtcGateway::Impl {
                 cap0.ingest_event(ev, /*keep_raw_events=*/true);
                 RouteTelemetryEvent tev{};
                 if (cfg.in_process_telemetry && telemetry_read_after(cur0, &tev)) {
-                    latched_route = tev.route;
-                    got_telem     = true;
+                    latched_route  = tev.route;
+                    latched_diff   = (float)tev.difficulty_q * 0.001f;
+                    latched_forced = (tev.forced != 0);
+                    got_telem      = true;
                     break;
                 }
                 if (cap0.n_tokens >= 1 || cap0.had_error) {
                     if (cfg.in_process_telemetry && telemetry_read_after(cur0, &tev)) {
-                        latched_route = tev.route;
-                        got_telem     = true;
+                        latched_route  = tev.route;
+                        latched_diff   = (float)tev.difficulty_q * 0.001f;
+                        latched_forced = (tev.forced != 0);
+                        got_telem      = true;
                     }
                     break;
                 }
@@ -2062,8 +2068,13 @@ struct TtcGateway::Impl {
             }
         }
 
-        /* 2. Light / non-TTC route -> 0% overhead single-stream pass-through! */
-        if (!ttc.matches_route(rname)) {
+        /* 2. Light / non-TTC route (or v6.5 ML Value-Head easy-prompt fast-path) -> single-stream! */
+        const bool easy_value_bypass =
+            (got_telem && !latched_forced && hdr_override.empty() &&
+             policy.ml_router.enabled && policy.ml_router.has_val_head &&
+             policy.ml_router.ttc_min_difficulty > 0.0f &&
+             latched_diff < policy.ml_router.ttc_min_difficulty);
+        if (!ttc.matches_route(rname) || easy_value_bypass) {
             st_ttc_fast_exit_light.fetch_add(1, std::memory_order_relaxed);
             deliver_captured_stream(client_fd, &s0_stream, cap0, client_wants_stream,
                                     auto_injected_logprobs, client_include_usage,

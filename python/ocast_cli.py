@@ -48,6 +48,7 @@ OCAST_FLAG_MP_GATES = 1 << 1
 OCAST_FLAG_MULTI_PROFILE = 1 << 2
 OCAST_FLAG_V2_EXT = 1 << 3
 OCAST_FLAG_V64_EXT = 1 << 4
+OCAST_FLAG_V65_ML_ROUTER = 1 << 5
 
 DTYPE_INFO: dict[int, tuple[str, int]] = {
     0: ("F32", 4),
@@ -72,12 +73,15 @@ def _decode_flags(flags: int) -> list[str]:
         names.append("v2_ext")
     if flags & OCAST_FLAG_V64_EXT:
         names.append("v64_ext")
+    if flags & OCAST_FLAG_V65_ML_ROUTER:
+        names.append("v65_ml_router")
     known = (
         OCAST_FLAG_LOW_RANK
         | OCAST_FLAG_MP_GATES
         | OCAST_FLAG_MULTI_PROFILE
         | OCAST_FLAG_V2_EXT
         | OCAST_FLAG_V64_EXT
+        | OCAST_FLAG_V65_ML_ROUTER
     )
     unknown = flags & ~known
     if unknown:
@@ -829,6 +833,7 @@ def cmd_emit_shim(args: argparse.Namespace) -> int:
         "require_cond_latch",
         "cond_mode",
         "expert_guard_suspend_mask",
+        "ml_router",
     ):
         cast.pop(k, None)
 

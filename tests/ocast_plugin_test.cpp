@@ -1377,7 +1377,7 @@ void test_v63_plugin_options_abi() {
     if (info_fn) {
         const RadPluginInfo* info = info_fn();
         CHECK(info != nullptr);
-        if (info) CHECK(std::strcmp(info->version, "6.4.0") == 0);
+        if (info) CHECK(std::strcmp(info->version, "6.5.0") == 0);
     }
     if (opt_n_fn && opt_at) {
         CHECK(opt_n_fn() == 5);
@@ -2598,6 +2598,230 @@ void test_v64_dual_think_router_guards_and_gate_inhibition() {
     CHECK_NEAR(h_th_guarded[2], 2.00f, 1e-6);  /* Expert 1 unaffected! */
 }
 
+void test_v65_multiview_mlp_router_soft_blend_and_difficulty_head() {
+    /* Verify:
+     *  1. Multi-view context pooling (`z_last` + `z_ctx`) rescues long-context prompts where the
+     *     final token `h[-1]` looks like generic concise QA (`dim 0`), while the prompt context
+     *     `h[0..2]` carries deep math/code intent (`dim 1`).
+     *  2. Top-2 Soft-Blending activates BOTH primary and secondary orthogonal experts (`w1 + w2 = 1`)
+     *     in Phase 4 (`hc_cast_add` & `hc_cast_tgate_add`) instead of destructive tie-abstention!
+     *  3. Difficulty Value-Head (`q_hard >= unstarve_thresh`) penalizes short-budget routes AND
+     *     unstarves `<think>` token caps in `hc_token_gate_pid` + skips `<think>` `anti_overthink`.
+     */
+    const int64_t n = 4, hc = 1, n_routes = 3, n_experts = 3, ms = 4;
+    /* Routes:
+     *   0 = concise_direct (short-budget: think=0 anti_overthink, ans=-1, max_think=512)
+     *   1 = python_backend (think=-1, ans=1)
+     *   2 = math_formal    (think=-1, ans=2)
+     */
+    std::vector<float> rtbl((size_t)((1 + n_routes) * n + n_routes), 0.0f);
+    /* Linear router W: route 0 looks at dim 0; route 1 at dim 1; route 2 at dim 2. */
+    rtbl[1 * n + 0] = 1.0f;
+    rtbl[2 * n + 1] = 1.0f;
+    rtbl[3 * n + 2] = 1.0f;
+
+    /* Packed MLP table: d_proj = 3 (projects dims 0,1,2), d_hid = 2:
+     *  - Hidden unit 0 fires on context dim 1 (`p_ctx[1]`, weight +4.0) -> boosts route 1 (+2.0) & difficulty!
+     *  - Hidden unit 1 fires on context dim 2 (`p_ctx[2]`, weight +4.0) -> boosts route 2 (+1.9)!
+     */
+    const int32_t dp = 3, dh = 2;
+    std::vector<float> mlp_tbl;
+    /* P [3, 4]: identity on dims 0..2 */
+    std::vector<float> P = {
+        1, 0, 0, 0,
+        0, 1, 0, 0,
+        0, 0, 1, 0,
+    };
+    /* W1 [2, 6]: inputs are [p_last(0..2), p_ctx(0..2)] */
+    std::vector<float> W1 = {
+        0, 0, 0,   0, 6.0f, 0,   /* u0 = SiLU(6 * p_ctx[1]) */
+        0, 0, 0,   0, 0, 6.0f,   /* u1 = SiLU(6 * p_ctx[2]) */
+    };
+    std::vector<float> b1 = { 0.0f, 0.0f };
+    /* W2 [3, 2]: u0 boosts route 1, u1 boosts route 2 */
+    std::vector<float> W2 = {
+        0.0f,  0.0f,
+        0.55f, 0.0f,
+        0.0f,  0.52f,
+    };
+    std::vector<float> b2 = { 0.0f, 0.0f, 0.0f };
+    std::vector<float> val_w = { 2.0f, 2.0f };
+    float val_b = -1.0f;
+    std::vector<float> short_pen = { 1.5f, 0.0f, 0.0f };
+
+    mlp_tbl.insert(mlp_tbl.end(), P.begin(), P.end());
+    mlp_tbl.insert(mlp_tbl.end(), W1.begin(), W1.end());
+    mlp_tbl.insert(mlp_tbl.end(), b1.begin(), b1.end());
+    mlp_tbl.insert(mlp_tbl.end(), W2.begin(), W2.end());
+    mlp_tbl.insert(mlp_tbl.end(), b2.begin(), b2.end());
+    mlp_tbl.insert(mlp_tbl.end(), val_w.begin(), val_w.end());
+    mlp_tbl.push_back(val_b);
+    mlp_tbl.insert(mlp_tbl.end(), short_pen.begin(), short_pen.end());
+
+    ocast::RouteTelemetryShared tshm{};
+    ocast::reset_route_telemetry(&tshm);
+    ocast::RouteTelemetryShared* prev_telem = ocast::active_route_telemetry();
+    ocast::set_active_route_telemetry(&tshm);
+    std::vector<int32_t> slot_rt(OPENCAST_MAX_PLUGIN_SLOTS, -1);
+    std::vector<int32_t> slot_br2(OPENCAST_MAX_PLUGIN_SLOTS, -1);
+    std::vector<float>   slot_bw2(OPENCAST_MAX_PLUGIN_SLOTS, 0.0f);
+    std::vector<float>   slot_diff(OPENCAST_MAX_PLUGIN_SLOTS, 0.0f);
+    std::vector<float>   slot_true_pid((size_t)OPENCAST_MAX_PLUGIN_SLOTS * OPENCAST_PID_HIST_CAP * 2u, 0.0f);
+    std::vector<float>   route_te_cfg(OPENCAST_MAX_ROUTES * 4, 0.0f);
+    /* Route 0 has max_think = 10 tokens! */
+    route_te_cfg[0 * 4 + 0] = 2.0f;
+    route_te_cfg[0 * 4 + 1] = 10.0f;
+    route_te_cfg[0 * 4 + 2] = 0.40f;
+    route_te_cfg[0 * 4 + 3] = 0.90f;
+
+    ocast::BoundOpInstance bi{};
+    bi.d_rtbl               = rtbl.data();
+    bi.min_margin           = 0.30f; /* Huge min_margin that WOULD force -1 abstention without v6.5! */
+    bi.has_ml_router        = 1;
+    bi.mlp_d_proj           = dp;
+    bi.mlp_d_hid            = dh;
+    bi.mlp_ctx_samples      = 16;
+    bi.mlp_has_val_head     = 1;
+    bi.mlp_soft_topk        = 2;
+    bi.mlp_has_min_active   = 1;
+    bi.mlp_scale            = 1.0f;
+    bi.mlp_soft_temp        = 0.5f;
+    bi.mlp_soft_min_prob    = 0.20f;
+    bi.mlp_min_active_score = 0.15f;
+    bi.mlp_unstarve_thresh  = 0.60f;
+    bi.d_mlp_tbl            = mlp_tbl.data();
+    bi.d_slot_route         = slot_rt.data();
+    bi.d_slot_blend_route2  = slot_br2.data();
+    bi.d_slot_blend_w2      = slot_bw2.data();
+    bi.d_slot_difficulty    = slot_diff.data();
+    bi.d_telem              = &tshm;
+    bi.has_route_te         = 1;
+    bi.d_route_te_cfg       = route_te_cfg.data();
+    bi.d_slot_true_pid      = slot_true_pid.data();
+    bi.base_te_min          = 2;
+    bi.base_te_max          = 0;
+    bi.base_te_ramp         = 4;
+    bi.base_te_thresh       = 1.35f;
+    bi.base_te_full         = 1.40f;
+
+    /* 4-token prefill for slot 0:
+     * Tokens 0, 1, 2 carry hybrid Python (dim 1) + Math (dim 2) problem statement!
+     * Final Token 3 ("Please proceed.") only has dim 0 = 1.0 (which linear router alone routes to Route 0!). */
+    std::vector<float> h_pf = {
+        0.0f, 1.0f, 0.9f, 0.0f,
+        0.0f, 1.0f, 0.95f, 0.0f,
+        0.0f, 1.0f, 0.92f, 0.0f,
+        1.0f, 0.0f, 0.0f, 0.0f,
+    };
+    std::vector<int32_t> on_pf(4, (0 << 8) | 1);
+    std::vector<int32_t> sr(ms, -2);
+    RadParam rp[] = {
+        pi("M", 4), pi("n", n), pi("hc", hc), pi("n_routes", n_routes),
+        pi("max_slots", ms), pf("min_margin", 0.30), ps("dtype", "f32"),
+    };
+    {
+        RadTensor ts[] = {
+            make_t(h_pf.data(), RAD_F32, 4, n),
+            make_t(rtbl.data(), RAD_F32, (int64_t)rtbl.size()),
+            make_t(on_pf.data(), RAD_I32, 4),
+            make_t(sr.data(), RAD_I32, ms),
+        };
+        RadArgs a{}; a.t = ts; a.n_t = 4; a.p = rp; a.n_p = 7; a.instance = &bi;
+        CHECK(ocast_hc_cast_route_host(&a, nullptr) == RAD_OK);
+    }
+    /* Multi-View MLP + Value-Head penalty overturned deceptive final token (Route 0), picked Route 1
+     * (`python_backend`), AND latched Route 2 (`math_formal`) as Top-2 soft-blend with high difficulty! */
+    CHECK(sr[0] == 1);
+    CHECK(slot_br2[0] == 2);
+    CHECK(slot_bw2[0] > 0.25f && slot_bw2[0] <= 0.50f);
+    CHECK(slot_diff[0] > 0.85f);
+
+    ocast::RouteTelemetryEvent tev{};
+    CHECK(ocast::telemetry_read_after(0u, &tev));
+    CHECK(tev.route == 1 && tev.blend_route2 == 2 && tev.blend_w2_q > 250 && tev.difficulty_q > 850);
+    ocast::set_active_route_telemetry(prev_telem);
+
+    /* Verify Top-2 Soft-Blending in Phase 4 `hc_cast_add`: both Expert 1 (dim 1) and Expert 2 (dim 2)
+     * contribute proportionally (`1 - w2` and `w2`)! */
+    std::vector<float> v_exp = {
+        1, 0, 0, 0,  /* expert 0: anti_overthink */
+        0, 2, 0, 0,  /* expert 1: python_backend */
+        0, 0, 2, 0,  /* expert 2: math_formal */
+    };
+    std::vector<int32_t> rmap = {
+        -1,  0, -1,
+        -1, -1,  1,
+        -1, -1,  2,
+    };
+    bi.d_v = v_exp.data();
+    std::vector<float> h_ans = { 0, 0, 0, 1 };
+    int32_t on_ans = (0 << 8) | 4;
+    RadParam cp[] = {
+        pi("M", 1), pi("n", n), pi("hc", hc), pi("n_routes", n_routes),
+        pi("n_experts", n_experts), pi("max_slots", ms), pf("scale", 1.0), ps("dtype", "f32"),
+    };
+    {
+        RadTensor ts[] = {
+            make_t(h_ans.data(), RAD_F32, 1, n),
+            make_t(v_exp.data(), RAD_F32, n_experts * hc, n),
+            make_t(&on_ans, RAD_I32, 1),
+            make_t(sr.data(), RAD_I32, ms),
+            make_t(rmap.data(), RAD_I32, n_routes * 3),
+        };
+        RadArgs a{}; a.t = ts; a.n_t = 5; a.p = cp; a.n_p = 8; a.instance = &bi;
+        CHECK(ocast_hc_cast_add_host(&a, nullptr) == RAD_OK);
+    }
+    const float exp_w2 = slot_bw2[0];
+    const float exp_w1 = 1.0f - exp_w2;
+    CHECK_NEAR(h_ans[1], 2.0f * exp_w1, 1e-5);
+    CHECK_NEAR(h_ans[2], 2.0f * exp_w2, 1e-5);
+
+    /* Verify Difficulty Value-Head unstarvation: even if slot 0 is placed on short-budget Route 0
+     * (`max_think = 10` tokens, `think expert = 0`), high `slot_diff[0] > 0.60` suppresses `<think>`
+     * `anti_overthink` AND prevents the 10-token PID cutoff at step 15! */
+    sr[0]      = 0;
+    slot_rt[0] = 0;
+    std::vector<float> h_th = { 0, 0, 0, 1 };
+    int32_t on_th = (0 << 8) | 3;
+    {
+        RadTensor ts[] = {
+            make_t(h_th.data(), RAD_F32, 1, n),
+            make_t(v_exp.data(), RAD_F32, n_experts * hc, n),
+            make_t(&on_th, RAD_I32, 1),
+            make_t(sr.data(), RAD_I32, ms),
+            make_t(rmap.data(), RAD_I32, n_routes * 3),
+        };
+        RadArgs a{}; a.t = ts; a.n_t = 5; a.p = cp; a.n_p = 8; a.instance = &bi;
+        CHECK(ocast_hc_cast_add_host(&a, nullptr) == RAD_OK);
+    }
+    CHECK_NEAR(h_th[0], 0.0f, 1e-6); /* `<think>` anti_overthink suppressed by high difficulty! */
+
+    std::vector<float> pid_cfg = { 0.0f, 1.0f, 0.0f, 0.90f, 2.0f };
+    std::vector<float> gcfg    = { 0.3f, 0.6f, 1.0f, 1.0f, 7.0f };
+    std::vector<float> pid_st((size_t)ms * 1 * 65 * 2, 0.0f);
+    std::vector<int32_t> slot_pos(OPENCAST_MAX_PLUGIN_SLOTS, 25); /* 25 tokens > Route 0's 10-tok cap! */
+    std::vector<int32_t> slot_prop(OPENCAST_MAX_PLUGIN_SLOTS, 1);
+    bi.d_gcfg          = gcfg.data();
+    bi.d_slot_pos      = slot_pos.data();
+    bi.d_slot_proposed = slot_prop.data();
+    float rg_val = 0.0f;
+    int32_t cu[2] = { 0, 1 };
+    int32_t nacc = 1;
+    RadParam pp[] = { pi("M", 1), pi("n_gates", 1), pi("max_slots", ms), pi("pid_hist", 65) };
+    {
+        RadTensor ts[] = {
+            make_t(&rg_val, RAD_F32, 1, 1), make_t(pid_cfg.data(), RAD_F32, 1, 5),
+            make_t(gcfg.data(), RAD_F32, 1, 5), make_t(&on_th, RAD_I32, 1),
+            make_t(cu, RAD_I32, 2), make_t(&nacc, RAD_I32, 1),
+            make_t(pid_st.data(), RAD_F32, (int64_t)pid_st.size()),
+        };
+        RadArgs a{}; a.t = ts; a.n_t = 7; a.p = pp; a.n_p = 4; a.instance = &bi;
+        CHECK(ocast_hc_token_gate_pid_host(&a, nullptr) == RAD_OK);
+    }
+    /* Because `slot_diff[0] = 0.9+ >= 0.60`, `pid_st[0]` was NOT spiked past `base_te_thresh (1.35)`! */
+    CHECK(pid_st[0] < 0.80f);
+}
+
 }  /* namespace */
 
 int main(int argc, char** argv) {
@@ -2622,6 +2846,7 @@ int main(int argc, char** argv) {
     test_v64_split_layer_dual_probe_cond_latch();
     test_v64_rollback_exact_ema_and_hysteresis();
     test_v64_dual_think_router_guards_and_gate_inhibition();
+    test_v65_multiview_mlp_router_soft_blend_and_difficulty_head();
 
     if (argc > 1 && argv[1] && argv[1][0]) {
         test_multiband_bundle_and_device_schedule(argv[1]);

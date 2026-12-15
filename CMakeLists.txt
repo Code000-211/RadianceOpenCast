@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(RadianceOpenCast VERSION 6.4.0 LANGUAGES CXX)
+project(RadianceOpenCast VERSION 6.5.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -30,13 +30,19 @@ if(NOT OPENCAST_USE_RAD_PLUGIN_MACRO)
   if(NOT RADIANCE_SRC_DIR)
     message(FATAL_ERROR
       "RadianceOpenCast: pass -Dradiance_DIR=<installed radiance cmake dir> OR "
-      "-DRADIANCE_SRC_DIR=<path to Radiance source tree containing abi/rad_abi.h>.")
+      "-DRADIANCE_SRC_DIR=<path to Radiance source tree or SDK root>.")
   endif()
-  if(NOT EXISTS "${RADIANCE_SRC_DIR}/abi/rad_abi.h")
+  if(EXISTS "${RADIANCE_SRC_DIR}/abi/rad_abi.h")
+    set(OPENCAST_ABI_INCLUDE_DIR "${RADIANCE_SRC_DIR}/abi")
+  elseif(EXISTS "${RADIANCE_SRC_DIR}/include/radiance/rad_abi.h")
+    set(OPENCAST_ABI_INCLUDE_DIR "${RADIANCE_SRC_DIR}/include/radiance")
+  elseif(EXISTS "${RADIANCE_SRC_DIR}/rad_abi.h")
+    set(OPENCAST_ABI_INCLUDE_DIR "${RADIANCE_SRC_DIR}")
+  else()
     message(FATAL_ERROR
-      "RadianceOpenCast: ${RADIANCE_SRC_DIR}/abi/rad_abi.h not found.")
+      "RadianceOpenCast: rad_abi.h not found under ${RADIANCE_SRC_DIR} "
+      "(checked abi/, include/radiance/, and root).")
   endif()
-  set(OPENCAST_ABI_INCLUDE_DIR "${RADIANCE_SRC_DIR}/abi")
 endif()
 
 # 2. Detect HIP toolchain when requested.
@@ -104,6 +110,9 @@ else()
       OCAST_WITH_HIP=1
       OPENCAST_HAVE_HIP=1
       OPENCAST_BUILD_TARGET="${OPENCAST_BUILD_TARGET}")
+    if(NOT GPU_TARGETS)
+      set(GPU_TARGETS "${OPENCAST_GPU_TARGETS}")
+    endif()
     find_package(hip QUIET PATHS /opt/rocm /opt/rocm/lib/cmake/hip)
     if(TARGET hip::host)
       target_link_libraries(opencast PRIVATE hip::host)

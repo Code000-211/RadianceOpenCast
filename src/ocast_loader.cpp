@@ -462,6 +462,63 @@ bool parse_policy_json(const std::string& text, BundlePolicy* out, std::string* 
         };
         parse_tas(cj->get("temp_alpha_scaling"));
         parse_eb(cj->get("entropy_backoff"));
+        if (const JVal* mlr = cj->get("ml_router"); mlr && mlr->type == JVal::Obj) {
+            auto& mr = out->ml_router;
+            mr.enabled = true;
+            if (const JVal* v = mlr->get("enabled"); v && v->type == JVal::Bool) mr.enabled = v->b;
+            if (const JVal* v = mlr->get("d_proj"); v && v->type == JVal::Num) {
+                mr.d_proj = (int32_t)v->num;
+                if (mr.d_proj < 0 || mr.d_proj > 64) return bad("cast.ml_router.d_proj out of range [0, 64]");
+            }
+            if (const JVal* v = mlr->get("d_hid"); v && v->type == JVal::Num) {
+                mr.d_hid = (int32_t)v->num;
+                if (mr.d_hid < 0 || mr.d_hid > 128) return bad("cast.ml_router.d_hid out of range [0, 128]");
+            }
+            if (const JVal* v = mlr->get("ctx_samples"); v && v->type == JVal::Num) {
+                mr.ctx_samples = (int32_t)v->num;
+                if (mr.ctx_samples < 1) mr.ctx_samples = 1;
+                if (mr.ctx_samples > 16) mr.ctx_samples = 16;
+            }
+            if (const JVal* v = mlr->get("mlp_scale"); v && v->type == JVal::Num) {
+                if (!to_f32(v->num, &mr.mlp_scale)) return bad("non-finite cast.ml_router.mlp_scale");
+            }
+            if (const JVal* v = mlr->get("soft_topk"); v && v->type == JVal::Num) {
+                mr.soft_topk = (int32_t)v->num;
+                if (mr.soft_topk < 1) mr.soft_topk = 1;
+                if (mr.soft_topk > 2) mr.soft_topk = 2;
+            }
+            if (const JVal* v = mlr->get("soft_temp"); v && v->type == JVal::Num) {
+                if (!to_f32(v->num, &mr.soft_temp) || mr.soft_temp <= 0.0f)
+                    return bad("cast.ml_router.soft_temp must be > 0");
+            }
+            if (const JVal* v = mlr->get("soft_min_prob"); v && v->type == JVal::Num) {
+                if (!to_f32(v->num, &mr.soft_min_prob) || mr.soft_min_prob < 0.0f || mr.soft_min_prob > 1.0f)
+                    return bad("cast.ml_router.soft_min_prob out of range [0, 1]");
+            }
+            if (const JVal* v = mlr->get("min_active_score"); v && v->type == JVal::Num) {
+                if (!to_f32(v->num, &mr.min_active_score)) return bad("non-finite cast.ml_router.min_active_score");
+                mr.has_min_active_score = true;
+            }
+            if (const JVal* v = mlr->get("has_val_head"); v && v->type == JVal::Bool)
+                mr.has_val_head = v->b;
+            if (const JVal* v = mlr->get("val_bias"); v && v->type == JVal::Num) {
+                if (!to_f32(v->num, &mr.val_bias)) return bad("non-finite cast.ml_router.val_bias");
+            }
+            if (const JVal* v = mlr->get("unstarve_hard_threshold"); v && v->type == JVal::Num) {
+                if (!to_f32(v->num, &mr.unstarve_hard_threshold) || mr.unstarve_hard_threshold < 0.0f ||
+                    mr.unstarve_hard_threshold > 1.0f)
+                    return bad("cast.ml_router.unstarve_hard_threshold out of range [0, 1]");
+            }
+            if (const JVal* v = mlr->get("short_route_penalty"); v && v->type == JVal::Num) {
+                if (!to_f32(v->num, &mr.short_route_penalty) || mr.short_route_penalty < 0.0f)
+                    return bad("cast.ml_router.short_route_penalty must be >= 0");
+            }
+            if (const JVal* v = mlr->get("ttc_min_difficulty"); v && v->type == JVal::Num) {
+                if (!to_f32(v->num, &mr.ttc_min_difficulty) || mr.ttc_min_difficulty < 0.0f ||
+                    mr.ttc_min_difficulty > 1.0f)
+                    return bad("cast.ml_router.ttc_min_difficulty out of range [0, 1]");
+            }
+        }
     }
     auto parse_ttc_obj = [&](const JVal* ttc) {
         if (!ttc || ttc->type != JVal::Obj) return;
@@ -1133,6 +1190,94 @@ int read_tensor_f32(const BundleFile& f, const TensorEntry& t,
         }
     }
     return 0;
+}
+
+bool pack_ml_router_table(const BundleFile& bf, int64_t hn, std::vector<float>* out_tbl,
+                          int32_t* out_d_proj, int32_t* out_d_hid, bool* out_has_val) {
+    if (!out_tbl || !out_d_proj || !out_d_hid || !out_has_val || hn <= 0) return false;
+    out_tbl->clear();
+    *out_d_proj  = 0;
+    *out_d_hid   = 0;
+    *out_has_val = false;
+    const BundlePolicy& pol = bf.policy;
+    if (pol.n_routes <= 0 || pol.n_routes > 16) return false;
+    if (!bf.find("router.mlp_p") && !pol.ml_router.enabled) return false;
+
+    const auto* t_p  = bf.find("router.mlp_p");
+    const auto* t_w1 = bf.find("router.mlp_w1");
+    const auto* t_b1 = bf.find("router.mlp_b1");
+    const auto* t_w2 = bf.find("router.mlp_w2");
+    const auto* t_b2 = bf.find("router.mlp_b2");
+    if (!t_p || !t_w1 || !t_b1 || !t_w2 || !t_b2) return false;
+
+    std::string err;
+    std::vector<float> p_v, w1_v, b1_v, w2_v, b2_v;
+    if (read_tensor_f32(bf, *t_p,  &p_v,  &err) != 0 ||
+        read_tensor_f32(bf, *t_w1, &w1_v, &err) != 0 ||
+        read_tensor_f32(bf, *t_b1, &b1_v, &err) != 0 ||
+        read_tensor_f32(bf, *t_w2, &w2_v, &err) != 0 ||
+        read_tensor_f32(bf, *t_b2, &b2_v, &err) != 0) {
+        return false;
+    }
+    if (p_v.empty() || (p_v.size() % (size_t)hn) != 0) return false;
+    const int32_t dp = (int32_t)(p_v.size() / (size_t)hn);
+    const int32_t dh = (int32_t)b1_v.size();
+    if (dp < 1 || dp > 64 || dh < 1 || dh > 128) return false;
+    if (pol.ml_router.d_proj > 0 && pol.ml_router.d_proj != dp) return false;
+    if (pol.ml_router.d_hid  > 0 && pol.ml_router.d_hid  != dh) return false;
+    if (w1_v.size() != (size_t)dh * (size_t)(2 * dp)) return false;
+    if (w2_v.size() != (size_t)pol.n_routes * (size_t)dh) return false;
+    if (b2_v.size() != (size_t)pol.n_routes) return false;
+
+    std::vector<float> val_w((size_t)dh, 0.0f);
+    float val_b = pol.ml_router.val_bias;
+    bool has_val = false;
+    if (const auto* t_vw = bf.find("router.mlp_val_w")) {
+        std::vector<float> vw_tmp;
+        if (read_tensor_f32(bf, *t_vw, &vw_tmp, &err) == 0 && vw_tmp.size() == (size_t)dh) {
+            val_w   = std::move(vw_tmp);
+            has_val = true;
+        }
+    }
+    if (const auto* t_vb = bf.find("router.mlp_val_b")) {
+        std::vector<float> vb_tmp;
+        if (read_tensor_f32(bf, *t_vb, &vb_tmp, &err) == 0 && vb_tmp.size() == 1) {
+            val_b = vb_tmp[0];
+        }
+    }
+    if (pol.ml_router.has_val_head && !bf.find("router.mlp_val_w")) {
+        has_val = false;
+    }
+
+    std::vector<float> short_pen((size_t)pol.n_routes, 0.0f);
+    const float pen_base = std::max(0.0f, pol.ml_router.short_route_penalty);
+    for (int32_t r = 0; r < pol.n_routes; ++r) {
+        const std::string rname = pol.route_name_at(r);
+        if (rname == "anti_overthink") {
+            short_pen[(size_t)r] = pen_base;
+        } else if (const auto* tep = pol.resolve_think_exit_route(rname); tep && tep->max_think_tokens > 0) {
+            const float ratio = 1.0f - ((float)tep->max_think_tokens / 12288.0f);
+            const float w     = std::max(0.25f, std::min(1.0f, ratio));
+            short_pen[(size_t)r] = pen_base * w;
+        }
+    }
+
+    const size_t total = p_v.size() + w1_v.size() + b1_v.size() + w2_v.size() + b2_v.size() +
+                         val_w.size() + 1u + short_pen.size();
+    out_tbl->reserve(total);
+    out_tbl->insert(out_tbl->end(), p_v.begin(), p_v.end());
+    out_tbl->insert(out_tbl->end(), w1_v.begin(), w1_v.end());
+    out_tbl->insert(out_tbl->end(), b1_v.begin(), b1_v.end());
+    out_tbl->insert(out_tbl->end(), w2_v.begin(), w2_v.end());
+    out_tbl->insert(out_tbl->end(), b2_v.begin(), b2_v.end());
+    out_tbl->insert(out_tbl->end(), val_w.begin(), val_w.end());
+    out_tbl->push_back(val_b);
+    out_tbl->insert(out_tbl->end(), short_pen.begin(), short_pen.end());
+
+    *out_d_proj  = dp;
+    *out_d_hid   = dh;
+    *out_has_val = has_val;
+    return true;
 }
 
 }  /* namespace ocast */
