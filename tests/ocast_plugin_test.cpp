@@ -1240,8 +1240,8 @@ void test_host_fused_multigate_and_instance_binding() {
     };
     const auto h_full = run_fused(1.0f);
     const auto h_half = run_fused(0.5f);
-    CHECK_NEAR(h_full[5], 0.2f, 1e-5); /* gate 4 fired */
-    CHECK_NEAR(h_half[5], 0.2f, 1e-5);
+    CHECK_NEAR(h_full[5], 0.2f, 1e-5); /* gate 4 fired at full alpha_scale=1.0 */
+    CHECK_NEAR(h_half[5], 0.1f, 1e-5); /* gate 4 also scales linearly by alpha_scale=0.5 */
     /* Linear alpha_scale=0.5 should yield ~0.5x angular displacement (not 0.25x from squaring). */
     const double th_full = std::atan2((double)h_full[1], (double)h_full[0]);
     const double th_half = std::atan2((double)h_half[1], (double)h_half[0]);

@@ -582,7 +582,6 @@ extern "C" int ocast_hc_cast_route_host(const RadArgs* a, RadStream) {
         if (n_routes > 1 && margin < min_margin) { best = -1; abstained = 1; }
         if (check_ood && ood_dist > ood_max) { best = -1; abstained = 2; }
         sr[slot] = best;
-        const auto* bi = static_cast<const ocast::BoundOpInstance*>(a->instance);
         float* slot_ood_sc = (bi && bi->d_slot_ood_scale) ? bi->d_slot_ood_scale
                                                           : g_host_state.slot_ood_scale.data();
         if (slot_ood_sc && slot >= 0 && slot < OPENCAST_MAX_PLUGIN_SLOTS) {
@@ -750,7 +749,6 @@ extern "C" int ocast_hc_token_gate_eval_host(const RadArgs* a, RadStream) {
     const float*   cfg = (bi && bi->d_gcfg) ? bi->d_gcfg : static_cast<const float*>(gcfg->data);
     const int32_t* of  = static_cast<const int32_t*>(on->data);
     float*         rg  = static_cast<float*>(row_gates->data);
-    const auto*    bi  = static_cast<const ocast::BoundOpInstance*>(a->instance);
     float*         row_fp = (bi && bi->d_row_fp) ? bi->d_row_fp : g_host_state.row_fp.data();
     const int64_t  loop_g = bi ? (int64_t)bi->loop_pid_gate : 0;
 

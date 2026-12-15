@@ -87,11 +87,11 @@ Existing `.ocast` v1/v2 bundles and `.gguf`+`.json` control vectors continue to 
 
 ## Summary Priority Table
 
-| # | Extension | Primary Benefit | ABI-49 Backwards Compatible? |
-| --- | --- | --- | :---: |
-| 1 | `layer_idx` (`RAD_OPTIONAL`) | Eliminates fragile `M <= last_M` layer cursor | **Yes** |
-| 2 | Domain-checked `cast_think_exit_bias` op | Eliminates cross-domain `dlsym` CPU/GPU pointer hazard | **Yes** |
-| 3 | `hc_project` `slot_ids` + `dir2` + `cond_state` | Unlocks Rank-2 orthogonal projection & dual-probe conditional latching | **Yes** |
-| 4 | Tap hook + commit/rollback `row_flags` | Unlocks spec-decode-safe EMA + hysteresis soft-shielding | **Yes** |
-| 5 | `row_guard_flags` (`tools`/`grammar`/`fence`/`tool_call`) | Unlocks zero-overhead tool-schema & code-block steering guards | **Yes** |
-| 6 | Dual-slot `seq_route` + 4-bit `turn_ctx` | Unlocks factorized think/output routing & multi-turn awareness | **Yes** |
+| # | Extension | Primary Benefit | Status (`2.9.0` / `v6.2.2`) | ABI-49 Backwards Compatible? |
+| --- | --- | --- | --- | :---: |
+| 1 | `layer_idx` (`RAD_OPTIONAL`) | Eliminates fragile `M <= last_M` layer cursor | Open proposal | **Yes** |
+| 2 | Domain-checked `cast_think_exit_bias` op | Eliminates cross-domain `dlsym` CPU/GPU pointer hazard | **Resolved upstream in Radiance `2.9.0`** (`sample_logit_bias` op) + host-build guard in `exports.cpp` | **Yes** |
+| 3 | `hc_project` `slot_ids` + `dir2` + `cond_state` | Unlocks Rank-2 orthogonal projection & dual-probe conditional latching | Open proposal | **Yes** |
+| 4 | Tap hook + commit/rollback `row_flags` | Unlocks spec-decode-safe EMA + hysteresis soft-shielding | **Partially resolved in `v6.2.2`** (`hc_token_gate_pid` receives rollback-exact `accepted_len`) | **Yes** |
+| 5 | `row_guard_flags` (`tools`/`grammar`/`fence`/`tool_call`) | Unlocks zero-overhead tool-schema & code-block steering guards | Open proposal (`skip_answer_on_tools` landed in `2.9.0`) | **Yes** |
+| 6 | Dual-slot `seq_route` + 4-bit `turn_ctx` | Unlocks factorized think/output routing & multi-turn awareness | Open proposal | **Yes** |
