@@ -252,6 +252,103 @@ class TestOcastCli(unittest.TestCase):
             self.assertEqual(smap["tgate.mu"][0], (E, hc * G))
             self.assertEqual(smap["tgate.mu"][1], shared_mu * G)
 
+    def test_v64_emit_shim_strips_extensions_and_injects_noop_pid_for_ema(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            E = 16
+            hc = 2
+            hn = hc * E
+            G = 2
+            pol = {
+                "mode": "cast",
+                "arch_hint": "qwen4exp",
+                "hc": hc,
+                "scale": 1.0,
+                "layer_range": [10, 10],
+                "cast": {
+                    "router_layer": 10,
+                    "n_routes": 2,
+                    "n_experts": 1,
+                    "low_rank_rank": 2,
+                    "router_bias": [0.0, 0.0],
+                    "think_router_bias": [0.2, -0.2],
+                    "route_map": [[0, 0, 0], [0, 0, 0]],
+                    "route_names": ["r0", "r1"],
+                    "expert_inject_mode": ["subspace_project"],
+                    "expert_guard_suspend_mask": [["has_tools", "has_grammar"]],
+                    "require_cond_latch": True,
+                    "cond_mode": "or",
+                },
+                "token_gates": {
+                    "scale": 1.0,
+                    "cond_mode": "or",
+                    "layer_range": [10, 10],
+                    "gates": [
+                        {
+                            "name": "probe",
+                            "gate_layer": 10,
+                            "layer_range": [10, 10],
+                            "tau_lo": 0.2,
+                            "tau_hi": 0.4,
+                            "cond_probe": True,
+                            "inhibit": {"prose": 1.0},
+                        },
+                        {
+                            "name": "prose",
+                            "gate_layer": 10,
+                            "layer_range": [10, 10],
+                            "tau_lo": 0.2,
+                            "tau_hi": 0.5,
+                            "inject_mode": "subspace_project",
+                            "require_cond_latch": True,
+                            "ema_alpha": 0.4,
+                            "hyst_tau_on": 0.6,
+                            "hyst_tau_off": 0.3,
+                            "guard_suspend_mask": ["has_grammar"],
+                        },
+                    ],
+                },
+            }
+            ts = {
+                "router.mu": ((hc, E), struct.pack(f"<{hn}f", *[0.1] * hn)),
+                "router.w": ((2, hc, E), struct.pack(f"<{2 * hn}f", *[0.2] * (2 * hn))),
+                "router.think_w": ((2, hc, E), struct.pack(f"<{2 * hn}f", *[0.3] * (2 * hn))),
+                "lowrank.u.10": ((1, hc, 2, E), struct.pack(f"<{2 * hn}f", *[0.5] * (2 * hn))),
+                "tgate.mu": ((G, hc, E), struct.pack(f"<{G * hn}f", *[0.1] * (G * hn))),
+                "tgate.c": ((G, hc, E), struct.pack(f"<{G * hn}f", *[1.0 / math.sqrt(hn)] * (G * hn))),
+                "tgate.dir.g0.10": ((hc, E), struct.pack(f"<{hn}f", *[0.2] * hn)),
+                "tgate.dir.g1.10": ((hc, E), struct.pack(f"<{hn}f", *[0.3] * hn)),
+                "tgate.dir2.g1.10": ((hc, E), struct.pack(f"<{hn}f", *[0.4] * hn)),
+            }
+            oc_p = tmp / "v64.ocast"
+            sh_p = tmp / "v64.shim.gguf"
+            ocast_cli._write_ocast_container(
+                oc_p, pol, ts, version=2, flags=ocast_cli.OCAST_FLAG_V2_EXT | ocast_cli.OCAST_FLAG_V64_EXT
+            )
+            self.assertEqual(ocast_cli.main(["verify", str(oc_p)]), 0)
+            self.assertEqual(ocast_cli.main(["emit-shim", str(oc_p), "-o", str(sh_p)]), 0)
+
+            _, sts = ocast_cli._parse_gguf_file(sh_p)
+            smap = {nm: (ne, raw) for nm, ne, raw in sts}
+            self.assertIn("direction.10", smap)
+            self.assertEqual(smap["direction.10"][0], (E, hc))
+            self.assertNotIn("router.think_w", smap)
+            self.assertNotIn("tgate.dir2.g1.10", smap)
+
+            shim_j = json.loads(sh_p.with_suffix(".json").read_text(encoding="utf-8"))
+            self.assertEqual(shim_j["cast"]["expert_inject_mode"], ["geodesic_cosine_clamp"])
+            self.assertEqual(shim_j["cast"]["expert_target_cos"], [0.15])
+            for stripped in ("think_router_bias", "require_cond_latch", "cond_mode", "expert_guard_suspend_mask"):
+                self.assertNotIn(stripped, shim_j["cast"])
+            g0, g1 = shim_j["token_gates"]["gates"]
+            self.assertIn("pid", g0)
+            self.assertEqual(g0["pid"]["i_max"], 1.0)
+            self.assertEqual(g0["pid"]["ki"], 0.0)
+            self.assertEqual(g1["inject_mode"], "geodesic_cosine_clamp")
+            for gobj in (g0, g1):
+                for gk in ("cond_probe", "require_cond_latch", "ema_alpha", "hyst_tau_on", "hyst_tau_off", "guard_suspend_mask", "inhibit"):
+                    self.assertNotIn(gk, gobj)
+
 
 if __name__ == "__main__":
     unittest.main()

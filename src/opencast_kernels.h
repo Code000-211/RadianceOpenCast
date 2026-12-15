@@ -50,6 +50,9 @@ int ocast_host_lowrank_steer_v2_f32(float* h, const float* lr_u, const float* lr
 int ocast_host_mp_tgate_eval_f32(const float* h, const float* mu, const float* c_mp,
                                  int64_t n, int64_t hc, int64_t k_protos,
                                  int stream_mean_cos, float* out_score);
+int ocast_host_subspace_project_f32(float* h, const float* basis_u, int64_t n, int64_t hc,
+                                    int64_t rank, float lambda, int norm_preserve,
+                                    const float* rho_per_stream);
 
 /* HIP device launchers (src/opencast_hip.hip, compiled when OCAST_WITH_HIP=1 or OPENCAST_HAVE_HIP=1) */
 #if defined(OCAST_WITH_HIP) || defined(OPENCAST_HAVE_HIP)

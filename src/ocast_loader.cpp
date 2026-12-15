@@ -1,6 +1,7 @@
 /* ocast_loader.cpp -- Standalone `.ocast` v1 single-file loader, FIPS 180-4 SHA-256 verifier,
  * and zero-dependency embedded policy JSON parser. */
 #include "ocast_format.h"
+#include "ocast_telemetry.h"
 
 #include <algorithm>
 #include <cctype>
@@ -234,6 +235,41 @@ bool parse_policy_json(const std::string& text, BundlePolicy* out, std::string* 
         *dst = f;
         return true;
     };
+    auto parse_guard_mask = [&](const JVal& jv, uint32_t* out_mask) -> bool {
+        if (jv.type == JVal::Num) {
+            if (!std::isfinite(jv.num) || jv.num < 0.0 || jv.num > 4294967295.0) return false;
+            *out_mask = (uint32_t)jv.num;
+            return true;
+        }
+        if (jv.type == JVal::Arr) {
+            uint32_t m = 0;
+            for (const JVal& item : jv.arr) {
+                if (item.type == JVal::Num) {
+                    if (!std::isfinite(item.num) || item.num < 0.0 || item.num > 31.0) return false;
+                    m |= (1u << (uint32_t)item.num);
+                } else if (item.type == JVal::Str) {
+                    const std::string k = to_lower(item.str);
+                    if (k == "has_tools" || k == "tools") m |= OCAST_GUARD_HAS_TOOLS;
+                    else if (k == "has_grammar" || k == "grammar" || k == "json_schema")
+                        m |= OCAST_GUARD_HAS_GRAMMAR;
+                    else if (k == "turn_multi" || k == "multi_turn") m |= OCAST_GUARD_TURN_MULTI;
+                    else if (k == "turn_tool_result" || k == "has_tool_result")
+                        m |= OCAST_GUARD_TURN_TOOL_RESULT;
+                    else if (k == "turn_tool_error" || k == "has_tool_error")
+                        m |= OCAST_GUARD_TURN_TOOL_ERROR;
+                    else if (k == "turn_boundary" || k == "user_turn_boundary")
+                        m |= OCAST_GUARD_TURN_BOUNDARY;
+                    else if (k == "force_close_hint") m |= OCAST_GUARD_FORCE_CLOSE_HINT;
+                    else return false;
+                } else {
+                    return false;
+                }
+            }
+            *out_mask = m;
+            return true;
+        }
+        return false;
+    };
 
     if (const JVal* v = root.get("mode"); v && v->type == JVal::Str) out->mode = v->str;
     if (const JVal* v = root.get("arch_hint"); v && v->type == JVal::Str) out->arch_hint = v->str;
@@ -287,6 +323,29 @@ bool parse_policy_json(const std::string& text, BundlePolicy* out, std::string* 
                     if (!to_f32(x.num, &fv)) return bad("non-finite cast.router_bias");
                     out->router_bias.push_back(fv);
                 }
+            }
+        }
+        if (const JVal* trb = cj->get("think_router_bias"); trb && trb->type == JVal::Arr) {
+            for (const JVal& x : trb->arr) {
+                if (x.type == JVal::Num) {
+                    float fv = 0.0f;
+                    if (!to_f32(x.num, &fv)) return bad("non-finite cast.think_router_bias");
+                    out->think_router_bias.push_back(fv);
+                }
+            }
+        }
+        if (const JVal* rcl = cj->get("require_cond_latch"); rcl && rcl->type == JVal::Bool)
+            out->require_cond_latch = rcl->b;
+        if (const JVal* cm = cj->get("cond_mode"); cm && cm->type == JVal::Str) {
+            const std::string m = to_lower(cm->str);
+            if (m != "or" && m != "and") return bad("cast.cond_mode must be 'or' or 'and'");
+            out->cond_mode = m;
+        }
+        if (const JVal* egm = cj->get("expert_guard_suspend_mask"); egm && egm->type == JVal::Arr) {
+            for (const JVal& x : egm->arr) {
+                uint32_t gm = 0;
+                if (!parse_guard_mask(x, &gm)) return bad("invalid cast.expert_guard_suspend_mask entry");
+                out->expert_guard_suspend_mask.push_back(gm);
             }
         }
         if (const JVal* rm = cj->get("route_map"); rm && rm->type == JVal::Arr) {
@@ -494,6 +553,30 @@ bool parse_policy_json(const std::string& text, BundlePolicy* out, std::string* 
             if (tlr->arr[0].type == JVal::Num) out->tgate_layer_first = (int32_t)tlr->arr[0].num;
             if (tlr->arr[1].type == JVal::Num) out->tgate_layer_last  = (int32_t)tlr->arr[1].num;
         }
+        if (const JVal* cm = tg->get("cond_mode"); cm && cm->type == JVal::Str) {
+            const std::string m = to_lower(cm->str);
+            if (m != "or" && m != "and") return bad("token_gates.cond_mode must be 'or' or 'and'");
+            out->cond_mode = m;
+        }
+        if (const JVal* im = tg->get("inhibit_matrix"); im && im->type == JVal::Arr) {
+            for (const JVal& row : im->arr) {
+                if (row.type == JVal::Arr) {
+                    for (const JVal& cell : row.arr) {
+                        float fv = 0.0f;
+                        if (cell.type != JVal::Num || !to_f32(cell.num, &fv) || fv < 0.0f)
+                            return bad("invalid token_gates.inhibit_matrix entry");
+                        out->gate_inhibit_matrix.push_back(fv);
+                    }
+                } else if (row.type == JVal::Num) {
+                    float fv = 0.0f;
+                    if (!to_f32(row.num, &fv) || fv < 0.0f)
+                        return bad("invalid token_gates.inhibit_matrix entry");
+                    out->gate_inhibit_matrix.push_back(fv);
+                } else {
+                    return bad("invalid token_gates.inhibit_matrix entry");
+                }
+            }
+        }
         if (const JVal* gs = tg->get("gates"); gs && gs->type == JVal::Arr) {
             for (const JVal& gx : gs->arr) {
                 if (gx.type != JVal::Obj) continue;
@@ -533,6 +616,41 @@ bool parse_policy_json(const std::string& text, BundlePolicy* out, std::string* 
                     if (const JVal* v = pj->get("kd"); v && v->type == JVal::Num) gp.pid_kd = (float)v->num;
                     if (const JVal* v = pj->get("gamma"); v && v->type == JVal::Num) gp.pid_gamma = (float)v->num;
                     if (const JVal* v = pj->get("i_max"); v && v->type == JVal::Num) gp.pid_i_max = (float)v->num;
+                }
+                if (const JVal* v = gx.get("cond_probe"); v && v->type == JVal::Bool)
+                    gp.cond_probe = v->b;
+                if (const JVal* v = gx.get("require_cond_latch"); v && v->type == JVal::Bool)
+                    gp.require_cond_latch = v->b;
+                if (const JVal* v = gx.get("ema_alpha"); v && v->type == JVal::Num) {
+                    if (!to_f32(v->num, &gp.ema_alpha) || gp.ema_alpha < 0.0f || gp.ema_alpha > 1.0f)
+                        return bad("gate ema_alpha out of range [0, 1]");
+                }
+                const JVal* h_on  = gx.get("hyst_tau_on");
+                const JVal* h_off = gx.get("hyst_tau_off");
+                if (h_on || h_off) {
+                    gp.has_hysteresis = true;
+                    if (h_on && h_on->type == JVal::Num) {
+                        if (!to_f32(h_on->num, &gp.hyst_tau_on)) return bad("non-finite gate hyst_tau_on");
+                    }
+                    if (h_off && h_off->type == JVal::Num) {
+                        if (!to_f32(h_off->num, &gp.hyst_tau_off)) return bad("non-finite gate hyst_tau_off");
+                    } else {
+                        gp.hyst_tau_off = gp.hyst_tau_on;
+                    }
+                    if (gp.hyst_tau_off < 0.0f || gp.hyst_tau_on > 1.0f || gp.hyst_tau_off > gp.hyst_tau_on)
+                        return bad("gate hysteresis requires 0 <= hyst_tau_off <= hyst_tau_on <= 1");
+                }
+                if (const JVal* gm = gx.get("guard_suspend_mask"); gm) {
+                    if (!parse_guard_mask(*gm, &gp.guard_suspend_mask))
+                        return bad("invalid gate guard_suspend_mask");
+                }
+                if (const JVal* inh = gx.get("inhibit"); inh && inh->type == JVal::Obj) {
+                    for (const auto& ikv : inh->obj) {
+                        float w = 0.0f;
+                        if (ikv.second.type != JVal::Num || !to_f32(ikv.second.num, &w) || w < 0.0f)
+                            return bad("invalid gate inhibit weight");
+                        gp.inhibit_by_name[ikv.first] = w;
+                    }
                 }
                 out->token_gates.push_back(std::move(gp));
             }
@@ -671,6 +789,61 @@ std::vector<int32_t> BundlePolicy::scheduled_layers_for_op(int op_kind) const {
         else if (op_kind == 3 && !has_cast && has_tg) out.push_back(lid);
     }
     return out;
+}
+
+uint32_t BundlePolicy::cond_probe_gate_mask() const {
+    uint32_t m = 0;
+    for (size_t g = 0; g < token_gates.size() && g < 8; ++g) {
+        if (token_gates[g].cond_probe) m |= (1u << (uint32_t)g);
+    }
+    return m;
+}
+
+uint32_t BundlePolicy::require_cond_gate_mask() const {
+    uint32_t m = 0;
+    for (size_t g = 0; g < token_gates.size() && g < 8; ++g) {
+        if (token_gates[g].require_cond_latch) m |= (1u << (uint32_t)g);
+    }
+    return m;
+}
+
+bool BundlePolicy::any_gate_ema_or_hysteresis() const {
+    for (const auto& gp : token_gates) {
+        if ((gp.ema_alpha > 0.0f && gp.ema_alpha < 1.0f) || gp.has_hysteresis) return true;
+    }
+    return false;
+}
+
+std::vector<float> BundlePolicy::resolved_gate_inhibit_matrix() const {
+    const size_t G = token_gates.size();
+    if (G == 0) return {};
+    std::vector<float> mat(G * G, 0.0f);
+    if (gate_inhibit_matrix.size() == G * G) {
+        mat = gate_inhibit_matrix;
+    }
+    for (size_t src = 0; src < G; ++src) {
+        for (const auto& kv : token_gates[src].inhibit_by_name) {
+            int dst_idx = -1;
+            for (size_t d = 0; d < G; ++d) {
+                if (token_gates[d].name == kv.first) {
+                    dst_idx = (int)d;
+                    break;
+                }
+            }
+            if (dst_idx < 0 && !kv.first.empty()) {
+                char* endp = nullptr;
+                const long parsed = std::strtol(kv.first.c_str(), &endp, 10);
+                if (endp && *endp == '\0' && parsed >= 0 && (size_t)parsed < G) {
+                    dst_idx = (int)parsed;
+                }
+            }
+            if (dst_idx >= 0 && (size_t)dst_idx != src && kv.second > 0.0f) {
+                mat[src * G + (size_t)dst_idx] = kv.second;
+            }
+        }
+    }
+    for (size_t i = 0; i < G; ++i) mat[i * G + i] = 0.0f;
+    return mat;
 }
 
 void sha256(const uint8_t* data, size_t len, uint8_t out[32]) {

@@ -33,6 +33,11 @@ std::string ttc_canonicalize_answer(const std::string& ans, const std::string& r
 bool        ttc_python_code_syntax_sane(const std::string& code);
 std::string ttc_classify_route_fallback(const std::string& prompt_text, const BundlePolicy& pol);
 
+/* Inspect an OpenAI chat/completions JSON request body and return its OCAST_GUARD_* bitmask
+ * (HAS_TOOLS, HAS_GRAMMAR, 4-bit turn context: TURN_MULTI, TURN_TOOL_RESULT, TURN_TOOL_ERROR,
+ * TURN_BOUNDARY, plus optional FORCE_CLOSE_HINT). */
+uint32_t    extract_request_guard_flags_json(const std::string& json_body);
+
 struct TtcGatewayConfig {
     std::string listen_host          = "127.0.0.1";
     int         listen_port          = 0;           /* 0 = ephemeral OS port (query bound_port()) */

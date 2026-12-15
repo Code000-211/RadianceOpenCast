@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(RadianceOpenCast VERSION 6.3.1 LANGUAGES CXX)
+project(RadianceOpenCast VERSION 6.4.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -154,7 +154,8 @@ if(OPENCAST_BUILD_TESTS)
     target_link_libraries(ocast_plugin_test PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
   endif()
   target_compile_definitions(ocast_plugin_test PRIVATE
-    OPENCAST_PLUGIN_SO="$<TARGET_FILE:opencast>")
+    OPENCAST_PLUGIN_SO="$<TARGET_FILE:opencast>"
+    OPENCAST_PLUGIN_HAS_HIP=$<BOOL:${OPENCAST_HIP_ENABLED}>)
   target_compile_options(ocast_plugin_test PRIVATE -ffp-contract=off)
   add_dependencies(ocast_plugin_test opencast)
   add_test(NAME ocast_plugin_test COMMAND ocast_plugin_test)

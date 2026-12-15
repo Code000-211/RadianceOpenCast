@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -480,6 +481,7 @@ struct LayerGpuBuffers {
     float* d_exp_rho    = nullptr;
     float* d_exp_sscale = nullptr;
     float* d_tv         = nullptr;
+    float* d_tv2        = nullptr;
     float* d_gsteer     = nullptr;
 };
 
@@ -519,10 +521,27 @@ struct DeviceBundle {
     int32_t*                        d_slot_skip_answer = nullptr;
     float*                          d_slot_true_pid    = nullptr;
     ocast::RouteTelemetryShared*    d_telem            = nullptr;
+    /* v6.4 deterministic layer stride table, dual-probe latch, EMA/hysteresis, guards, inhibition, dual router. */
+    ocast::LayerStrideTable         layer_table;
+    uint32_t                        cond_probe_mask      = 0;
+    uint32_t                        require_cond_gmask   = 0;
+    int32_t                         require_cond_experts = 0;
+    int32_t                         cond_mode_and        = 0;
+    uint32_t*                       d_slot_cond_latch    = nullptr;
+    int32_t                         has_gate_ema         = 0;
+    float*                          d_gate_ema_cfg       = nullptr;
+    float*                          d_slot_ema_hist      = nullptr;
+    uint32_t*                       d_exp_guard_mask     = nullptr;
+    uint32_t*                       d_gate_guard_mask    = nullptr;
+    uint32_t*                       d_slot_guard_flags   = nullptr;
+    float*                          d_gate_inhibit       = nullptr;
+    int32_t                         has_think_router     = 0;
+    float*                          d_think_rtbl         = nullptr;
+    int32_t*                        d_slot_think_route   = nullptr;
     std::map<int32_t, LayerGpuBuffers> layers;
     /* Ascending layer schedules per op kind (exact match to Radiance HcProject::declare). */
     std::vector<int32_t>            op_layers[OPENCAST_N_OPS];
-    /* Per-op layer cursor for ascending-layer declaration order across M-bands. */
+    /* Per-op layer cursor fallback when explicit layer_idx & device stride are absent. */
     int32_t                         next_layer_idx[OPENCAST_N_OPS] = { 0, 0, 0, 0, 0, 0 };
     int64_t                         last_M[OPENCAST_N_OPS]         = { -1, -1, -1, -1, -1, -1 };
     int                             refcount   = 0;
@@ -535,6 +554,18 @@ float* hip_upload_f32(const std::vector<float>& host) {
     if (host.empty()) return nullptr;
     float* d = nullptr;
     const size_t bytes = host.size() * sizeof(float);
+    if (hipMalloc(&d, bytes) != hipSuccess) return nullptr;
+    if (hipMemcpy(d, host.data(), bytes, hipMemcpyHostToDevice) != hipSuccess) {
+        (void)hipFree(d);
+        return nullptr;
+    }
+    return d;
+}
+
+uint32_t* hip_upload_u32(const std::vector<uint32_t>& host) {
+    if (host.empty()) return nullptr;
+    uint32_t* d = nullptr;
+    const size_t bytes = host.size() * sizeof(uint32_t);
     if (hipMalloc(&d, bytes) != hipSuccess) return nullptr;
     if (hipMemcpy(d, host.data(), bytes, hipMemcpyHostToDevice) != hipSuccess) {
         (void)hipFree(d);
@@ -566,6 +597,15 @@ void free_device_bundle(DeviceBundle* db) {
     if (db->d_slot_route)       (void)hipFree(db->d_slot_route);
     if (db->d_slot_skip_answer) (void)hipFree(db->d_slot_skip_answer);
     if (db->d_slot_true_pid)    (void)hipFree(db->d_slot_true_pid);
+    if (db->d_slot_cond_latch)  (void)hipFree(db->d_slot_cond_latch);
+    if (db->d_gate_ema_cfg)     (void)hipFree(db->d_gate_ema_cfg);
+    if (db->d_slot_ema_hist)    (void)hipFree(db->d_slot_ema_hist);
+    if (db->d_exp_guard_mask)   (void)hipFree(db->d_exp_guard_mask);
+    if (db->d_gate_guard_mask)  (void)hipFree(db->d_gate_guard_mask);
+    if (db->d_slot_guard_flags) (void)hipFree(db->d_slot_guard_flags);
+    if (db->d_gate_inhibit)     (void)hipFree(db->d_gate_inhibit);
+    if (db->d_think_rtbl)       (void)hipFree(db->d_think_rtbl);
+    if (db->d_slot_think_route) (void)hipFree(db->d_slot_think_route);
     for (auto& kv : db->layers) {
         auto& lb = kv.second;
         if (lb.d_v)          (void)hipFree(lb.d_v);
@@ -576,6 +616,7 @@ void free_device_bundle(DeviceBundle* db) {
         if (lb.d_exp_rho)    (void)hipFree(lb.d_exp_rho);
         if (lb.d_exp_sscale) (void)hipFree(lb.d_exp_sscale);
         if (lb.d_tv)         (void)hipFree(lb.d_tv);
+        if (lb.d_tv2)        (void)hipFree(lb.d_tv2);
         if (lb.d_gsteer)     (void)hipFree(lb.d_gsteer);
     }
     if (prev >= 0 && prev != db->device_id) (void)hipSetDevice(prev);
@@ -583,6 +624,9 @@ void free_device_bundle(DeviceBundle* db) {
 }
 
 int parse_inject_mode_code(const std::string& s) {
+    if (s == "subspace_project" || s == "subspace_project_norm" ||
+        s == "ortho_project" || s == "rank2_ortho_project")
+        return 5;
     if (s == "lowrank_geodesic")        return 4;
     if (s == "geodesic_cosine_clamp")   return 3;
     if (s == "clamped_norm_preserving") return 2;
@@ -635,6 +679,28 @@ DeviceBundle* get_or_upload_device_bundle(int dev) {
                 rtbl.push_back(r < (int32_t)pol.router_bias.size() ? pol.router_bias[r] : 0.0f);
             }
             db->d_rtbl = hip_upload_f32(rtbl);
+        }
+    }
+    /* v6.4 optional factorized thinking-phase router table: [think_mu (hn), think_w (n_routes*hn), think_bias (n_routes)] */
+    if (const auto* r_tw_t = bf.find("router.think_w"); r_tw_t && db->n_routes > 0) {
+        const auto* r_tmu_t = bf.find("router.think_mu");
+        if (!r_tmu_t) r_tmu_t = r_mu_t;
+        std::vector<float> tmu_v, tw_v;
+        if (r_tmu_t &&
+            ocast::read_tensor_f32(bf, *r_tmu_t, &tmu_v, &err) == 0 &&
+            ocast::read_tensor_f32(bf, *r_tw_t, &tw_v, &err) == 0 &&
+            tmu_v.size() == (size_t)hn &&
+            tw_v.size() == (size_t)db->n_routes * (size_t)hn) {
+            std::vector<float> trtbl;
+            trtbl.reserve((size_t)((1 + db->n_routes) * hn + db->n_routes));
+            trtbl.insert(trtbl.end(), tmu_v.begin(), tmu_v.end());
+            trtbl.insert(trtbl.end(), tw_v.begin(), tw_v.end());
+            const auto& tb_src = !pol.think_router_bias.empty() ? pol.think_router_bias : pol.router_bias;
+            for (int32_t r = 0; r < db->n_routes; ++r) {
+                trtbl.push_back(r < (int32_t)tb_src.size() ? tb_src[r] : 0.0f);
+            }
+            db->d_think_rtbl     = hip_upload_f32(trtbl);
+            db->has_think_router = (db->d_think_rtbl != nullptr) ? 1 : 0;
         }
     }
     if (const auto* ob = bf.find("router.ood_basis"); ob && db->ood_rank > 0) {
@@ -717,7 +783,63 @@ DeviceBundle* get_or_upload_device_bundle(int dev) {
                                 pol.think_exit.pid_gate_index < db->n_gates)
                                    ? pol.think_exit.pid_gate_index
                                    : 0;
+
+        /* v6.4 gate EMA + hysteresis config, guard masks, and cross-gate inhibition matrix. */
+        if (pol.any_gate_ema_or_hysteresis()) {
+            std::vector<float> ema_cfg((size_t)db->n_gates * 4u, 0.0f);
+            for (int32_t g = 0; g < db->n_gates; ++g) {
+                const auto& gp = pol.token_gates[(size_t)g];
+                ema_cfg[(size_t)g * 4u + 0u] = gp.ema_alpha;
+                ema_cfg[(size_t)g * 4u + 1u] = gp.has_hysteresis ? 1.0f : 0.0f;
+                ema_cfg[(size_t)g * 4u + 2u] = gp.hyst_tau_on;
+                ema_cfg[(size_t)g * 4u + 3u] = gp.hyst_tau_off;
+            }
+            db->d_gate_ema_cfg = hip_upload_f32(ema_cfg);
+            const size_t ema_elems = (size_t)OPENCAST_MAX_PLUGIN_SLOTS *
+                                     (size_t)RAD_CONTROL_VECTOR_MAX_TOKEN_GATES *
+                                     (size_t)OPENCAST_PID_HIST_CAP * 2u;
+            if (hipMalloc(&db->d_slot_ema_hist, ema_elems * sizeof(float)) == hipSuccess) {
+                (void)hipMemset(db->d_slot_ema_hist, 0, ema_elems * sizeof(float));
+            }
+            db->has_gate_ema = (db->d_gate_ema_cfg != nullptr && db->d_slot_ema_hist != nullptr) ? 1 : 0;
+        }
+
+        bool any_gate_guard = false;
+        std::vector<uint32_t> gguard((size_t)db->n_gates, 0u);
+        for (int32_t g = 0; g < db->n_gates; ++g) {
+            gguard[(size_t)g] = pol.token_gates[(size_t)g].guard_suspend_mask;
+            if (gguard[(size_t)g] != 0u) any_gate_guard = true;
+        }
+        if (any_gate_guard) db->d_gate_guard_mask = hip_upload_u32(gguard);
+
+        std::vector<float> inh_mat = pol.resolved_gate_inhibit_matrix();
+        bool any_inh = false;
+        for (size_t src = 0; src < (size_t)db->n_gates; ++src) {
+            const float denom = std::max(std::fabs(pol.token_gates[src].scale), 1e-6f);
+            for (size_t dst = 0; dst < (size_t)db->n_gates; ++dst) {
+                float& w = inh_mat[src * (size_t)db->n_gates + dst];
+                if (w > 0.0f) {
+                    w /= denom;
+                    any_inh = true;
+                }
+            }
+        }
+        if (any_inh) db->d_gate_inhibit = hip_upload_f32(inh_mat);
     }
+
+    if (db->n_experts > 0 && !pol.expert_guard_suspend_mask.empty()) {
+        std::vector<uint32_t> eguard((size_t)db->n_experts, 0u);
+        bool any_exp_guard = false;
+        for (int32_t e = 0; e < db->n_experts && (size_t)e < pol.expert_guard_suspend_mask.size(); ++e) {
+            eguard[(size_t)e] = pol.expert_guard_suspend_mask[(size_t)e];
+            if (eguard[(size_t)e] != 0u) any_exp_guard = true;
+        }
+        if (any_exp_guard) db->d_exp_guard_mask = hip_upload_u32(eguard);
+    }
+    db->cond_probe_mask      = pol.cond_probe_gate_mask();
+    db->require_cond_gmask   = pol.require_cond_gate_mask();
+    db->require_cond_experts = pol.require_cond_latch ? 1 : 0;
+    db->cond_mode_and        = (pol.cond_mode == "and") ? 1 : 0;
 
     /* Allocate zero-copy mapped telemetry ring once per process for embedded TTC gateway. */
     if (!g_telem_host) {
@@ -744,6 +866,12 @@ DeviceBundle* get_or_upload_device_bundle(int dev) {
             if (hipMemset(d, 0, cnt * sizeof(int32_t)) != hipSuccess) { (void)hipFree(d); return nullptr; }
             return d;
         };
+        auto hip_alloc_zero_u32 = [](size_t cnt) -> uint32_t* {
+            uint32_t* d = nullptr;
+            if (hipMalloc(&d, cnt * sizeof(uint32_t)) != hipSuccess) return nullptr;
+            if (hipMemset(d, 0, cnt * sizeof(uint32_t)) != hipSuccess) { (void)hipFree(d); return nullptr; }
+            return d;
+        };
         std::vector<float> ones((size_t)OPENCAST_MAX_PLUGIN_SLOTS, 1.0f);
         db->d_slot_ood_scale   = hip_upload_f32(ones);
         db->d_slot_pos         = hip_alloc_zero_i32((size_t)OPENCAST_MAX_PLUGIN_SLOTS);
@@ -751,10 +879,16 @@ DeviceBundle* get_or_upload_device_bundle(int dev) {
         db->d_slot_fp_len      = hip_alloc_zero_i32((size_t)OPENCAST_MAX_PLUGIN_SLOTS);
         db->d_slot_fp_proposed = hip_alloc_zero_i32((size_t)OPENCAST_MAX_PLUGIN_SLOTS);
         db->d_slot_skip_answer = hip_alloc_zero_i32((size_t)OPENCAST_MAX_PLUGIN_SLOTS);
+        db->d_slot_cond_latch  = hip_alloc_zero_u32((size_t)OPENCAST_MAX_PLUGIN_SLOTS);
+        db->d_slot_guard_flags = hip_alloc_zero_u32((size_t)OPENCAST_MAX_PLUGIN_SLOTS);
         {
             std::vector<int32_t> neg_ones((size_t)OPENCAST_MAX_PLUGIN_SLOTS, -1);
             if (hipMalloc(&db->d_slot_route, neg_ones.size() * sizeof(int32_t)) == hipSuccess) {
                 (void)hipMemcpy(db->d_slot_route, neg_ones.data(),
+                                neg_ones.size() * sizeof(int32_t), hipMemcpyHostToDevice);
+            }
+            if (hipMalloc(&db->d_slot_think_route, neg_ones.size() * sizeof(int32_t)) == hipSuccess) {
+                (void)hipMemcpy(db->d_slot_think_route, neg_ones.data(),
                                 neg_ones.size() * sizeof(int32_t), hipMemcpyHostToDevice);
             }
         }
@@ -856,20 +990,32 @@ DeviceBundle* get_or_upload_device_bundle(int dev) {
             if (db->n_experts > 0) {
                 std::vector<float> ecfg((size_t)db->n_experts * 4, 0.0f);
                 for (int32_t e = 0; e < db->n_experts; ++e) {
-                    const int mode = (e < (int32_t)pol.expert_inject_mode.size())
-                                         ? parse_inject_mode_code(pol.expert_inject_mode[e])
-                                         : 0;
+                    const std::string mode_str = (e < (int32_t)pol.expert_inject_mode.size())
+                                                     ? pol.expert_inject_mode[e]
+                                                     : std::string();
+                    const int mode = !mode_str.empty() ? parse_inject_mode_code(mode_str) : 0;
                     float tcos = 0.0f;
                     if (e < (int32_t)pol.expert_target_cos.size() && !pol.expert_target_cos[e].empty()) {
                         const auto& row = pol.expert_target_cos[e];
                         tcos = (cast_li >= 0 && cast_li < (int32_t)row.size()) ? row[cast_li] : row[0];
                     }
-                    const float ealpha = (e < (int32_t)pol.expert_alpha.size()) ? pol.expert_alpha[e] : 0.06f;
-                    /* Kernel ecfg layout: [mode, target (raw ealpha for mode==4, target_cos for mode==2/3), is_cos, active].
-                     * Profile alpha_scale is applied once at launch via bi->alpha_scale (avoiding alpha_scale^2). */
-                    const float target = (mode == 4) ? ealpha
-                                                     : ((mode == 2 || mode == 3) ? tcos : 0.0f);
-                    const float is_cos = (mode == 2 || mode == 3) ? 1.0f : 0.0f;
+                    const bool has_ea = (e < (int32_t)pol.expert_alpha.size());
+                    const float ealpha = has_ea ? pol.expert_alpha[e] : 0.06f;
+                    /* Kernel ecfg layout: [mode, target, is_cos, active].
+                     *   mode 4: target = raw ealpha
+                     *   mode 5: target = projection strength lambda (ealpha if set, else tcos if >0, else 1.0),
+                     *           is_cos = 1.0 for norm-preserving ("subspace_project_norm"), 0.0 for linear. */
+                    float target = 0.0f;
+                    float is_cos = 0.0f;
+                    if (mode == 4) {
+                        target = ealpha;
+                    } else if (mode == 5) {
+                        target = has_ea ? ealpha : (tcos > 0.0f ? tcos : 1.0f);
+                        is_cos = (mode_str == "subspace_project_norm") ? 1.0f : 0.0f;
+                    } else if (mode == 2 || mode == 3) {
+                        target = tcos;
+                        is_cos = 1.0f;
+                    }
                     ecfg[e * 4 + 0] = (float)mode;
                     ecfg[e * 4 + 1] = target;
                     ecfg[e * 4 + 2] = is_cos;
@@ -882,6 +1028,8 @@ DeviceBundle* get_or_upload_device_bundle(int dev) {
         }
         if (has_tg && db->n_gates > 0) {
             std::vector<float> tv((size_t)db->n_gates * (size_t)hn, 0.0f);
+            std::vector<float> tv2((size_t)db->n_gates * (size_t)hn, 0.0f);
+            bool any_tv2 = false;
             std::vector<float> gsteer((size_t)db->n_gates * 4, 0.0f);
             std::vector<float> combined_dv;
             bool has_combined = false;
@@ -910,22 +1058,60 @@ DeviceBundle* get_or_upload_device_bundle(int dev) {
                                 (size_t)hn * sizeof(float));
                     has_dir = true;
                 }
+                if (in_band) {
+                    if (const auto* dt2 = bf.find("tgate.dir2.g" + std::to_string(g) + "." + std::to_string(lid))) {
+                        std::vector<float> dv2;
+                        if (ocast::read_tensor_f32(bf, *dt2, &dv2, &err) == 0 && dv2.size() == (size_t)hn) {
+                            std::memcpy(tv2.data() + (size_t)g * (size_t)hn, dv2.data(), (size_t)hn * sizeof(float));
+                            any_tv2 = true;
+                        }
+                    }
+                }
                 /* Kernel gsteer layout: [active, mode, target, is_cos]. */
                 const int gmode = parse_inject_mode_code(gp.inject_mode);
-                const bool g_is_cos = (gmode == 2 || gmode == 3) && (gp.has_target_cos || !gp.has_target_proj);
+                float g_tgt = 0.0f;
+                float g_cos = 0.0f;
+                if (gmode == 5) {
+                    g_tgt = gp.has_target_cos ? gp.target_cos : (gp.has_target_proj ? gp.target_proj : 1.0f);
+                    g_cos = (gp.inject_mode == "subspace_project_norm") ? 1.0f : 0.0f;
+                } else {
+                    const bool g_is_cos = (gmode == 2 || gmode == 3) && (gp.has_target_cos || !gp.has_target_proj);
+                    g_tgt = g_is_cos ? gp.target_cos : gp.target_proj;
+                    g_cos = g_is_cos ? 1.0f : 0.0f;
+                }
                 gsteer[g * 4 + 0] = (in_band && has_dir) ? 1.0f : 0.0f;
                 gsteer[g * 4 + 1] = (float)gmode;
-                gsteer[g * 4 + 2] = g_is_cos ? gp.target_cos : gp.target_proj;
-                gsteer[g * 4 + 3] = g_is_cos ? 1.0f : 0.0f;
+                gsteer[g * 4 + 2] = g_tgt;
+                gsteer[g * 4 + 3] = g_cos;
             }
             lb.d_tv     = hip_upload_f32(tv);
+            if (any_tv2) lb.d_tv2 = hip_upload_f32(tv2);
             lb.d_gsteer = hip_upload_f32(gsteer);
         }
         db->layers[lid] = lb;
+        if (lid >= 0 && lid < OPENCAST_MAX_MODEL_LAYERS) {
+            auto& lv      = db->layer_table.layers[lid];
+            lv.present    = true;
+            lv.d_v        = lb.d_v;
+            lv.d_ecfg     = lb.d_ecfg;
+            lv.d_lr_u     = lb.d_lr_u;
+            lv.d_lr_v     = lb.d_lr_v;
+            lv.d_lr_b     = lb.d_lr_b;
+            lv.d_exp_rho  = lb.d_exp_rho;
+            lv.d_exp_sscale = lb.d_exp_sscale;
+            lv.d_tv       = lb.d_tv;
+            lv.d_tv2      = lb.d_tv2;
+            lv.d_gsteer   = lb.d_gsteer;
+        }
         if (has_cast && has_tg)      db->op_layers[4].push_back(lid);
         else if (has_cast)           db->op_layers[1].push_back(lid);
         else if (has_tg)             db->op_layers[3].push_back(lid);
     }
+
+    db->layer_table.cast_layer_first   = pol.layer_first;
+    db->layer_table.tgate_layer_first  = tg_min;
+    db->layer_table.cast_stride_bytes  = (db->n_experts > 0) ? ((size_t)db->n_experts * (size_t)hn * sizeof(float)) : 0;
+    db->layer_table.tgate_stride_bytes = (db->n_gates > 0)   ? ((size_t)db->n_gates   * (size_t)hn * sizeof(float)) : 0;
 
     g_dev_bundles[dev] = db;
     std::fprintf(stderr,
@@ -968,40 +1154,57 @@ int opencast_init_dev_op(const RadParam* p, int np, int rank, int /*world*/, voi
     ensure_ttc_gateway_started_locked(p, np, rank);
 
     auto* bi = new ocast::BoundOpInstance();
-    bi->op_kind            = OP_KIND;
-    bi->device_id          = dev;
-    bi->lr_rank            = db->lr_rank;
-    bi->k_protos           = db->k_protos;
-    bi->stream_mean_cos    = pol.use_stream_mean_cos ? 1 : 0;
-    bi->ood_rank           = db->ood_rank;
-    bi->primary_pid_gate   = db->primary_pid_gate;
-    bi->loop_pid_gate      = db->loop_pid_gate;
-    bi->ood_max_dist       = db->ood_max;
-    bi->min_margin         = db->min_margin;
-    bi->alpha_scale        = g_rt_bundle.profile.alpha_scale;
-    bi->skip_answer        = g_rt_bundle.profile.skip_answer ? 1 : 0;
-    bi->skip_think         = g_rt_bundle.profile.skip_think_steering ? 1 : 0;
-    bi->d_slot_ood_scale   = db->d_slot_ood_scale;
-    bi->d_slot_pos         = db->d_slot_pos;
-    bi->d_slot_proposed    = db->d_slot_proposed;
-    bi->d_row_fp           = db->d_row_fp;
-    bi->d_slot_fp_ring     = db->d_slot_fp_ring;
-    bi->d_slot_fp_len      = db->d_slot_fp_len;
-    bi->d_slot_fp_proposed = db->d_slot_fp_proposed;
-    bi->has_route_te       = db->has_route_te;
-    bi->base_te_min        = pol.think_exit.min_think_tokens;
-    bi->base_te_max        = pol.think_exit.max_think_tokens;
-    bi->base_te_ramp       = pol.think_exit.ramp_tokens;
-    bi->base_te_thresh     = pol.think_exit.pid_threshold;
-    bi->base_te_full       = pol.think_exit.pid_full;
-    bi->d_route_te_cfg     = db->d_route_te_cfg;
-    bi->d_slot_route       = db->d_slot_route;
-    bi->d_slot_skip_answer = db->d_slot_skip_answer;
-    bi->d_slot_true_pid    = db->d_slot_true_pid;
-    bi->d_telem            = db->d_telem;
+    bi->op_kind              = OP_KIND;
+    bi->device_id            = dev;
+    bi->explicit_layer       = (int32_t)param_i(p, np, "layer_idx", -1);
+    bi->layer_table          = &db->layer_table;
+    bi->lr_rank              = db->lr_rank;
+    bi->k_protos             = db->k_protos;
+    bi->stream_mean_cos      = pol.use_stream_mean_cos ? 1 : 0;
+    bi->ood_rank             = db->ood_rank;
+    bi->primary_pid_gate     = db->primary_pid_gate;
+    bi->loop_pid_gate        = db->loop_pid_gate;
+    bi->ood_max_dist         = db->ood_max;
+    bi->min_margin           = db->min_margin;
+    bi->alpha_scale          = g_rt_bundle.profile.alpha_scale;
+    bi->skip_answer          = g_rt_bundle.profile.skip_answer ? 1 : 0;
+    bi->skip_think           = g_rt_bundle.profile.skip_think_steering ? 1 : 0;
+    bi->d_slot_ood_scale     = db->d_slot_ood_scale;
+    bi->d_slot_pos           = db->d_slot_pos;
+    bi->d_slot_proposed      = db->d_slot_proposed;
+    bi->d_row_fp             = db->d_row_fp;
+    bi->d_slot_fp_ring       = db->d_slot_fp_ring;
+    bi->d_slot_fp_len        = db->d_slot_fp_len;
+    bi->d_slot_fp_proposed   = db->d_slot_fp_proposed;
+    bi->has_route_te         = db->has_route_te;
+    bi->base_te_min          = pol.think_exit.min_think_tokens;
+    bi->base_te_max          = pol.think_exit.max_think_tokens;
+    bi->base_te_ramp         = pol.think_exit.ramp_tokens;
+    bi->base_te_thresh       = pol.think_exit.pid_threshold;
+    bi->base_te_full         = pol.think_exit.pid_full;
+    bi->d_route_te_cfg       = db->d_route_te_cfg;
+    bi->d_slot_route         = db->d_slot_route;
+    bi->d_slot_skip_answer   = db->d_slot_skip_answer;
+    bi->d_slot_true_pid      = db->d_slot_true_pid;
+    bi->d_telem              = db->d_telem;
+    bi->cond_probe_mask      = db->cond_probe_mask;
+    bi->require_cond_gmask   = db->require_cond_gmask;
+    bi->require_cond_experts = db->require_cond_experts;
+    bi->cond_mode_and        = db->cond_mode_and;
+    bi->d_slot_cond_latch    = db->d_slot_cond_latch;
+    bi->has_gate_ema         = db->has_gate_ema;
+    bi->d_gate_ema_cfg       = db->d_gate_ema_cfg;
+    bi->d_slot_ema_hist      = db->d_slot_ema_hist;
+    bi->d_exp_guard_mask     = db->d_exp_guard_mask;
+    bi->d_gate_guard_mask    = db->d_gate_guard_mask;
+    bi->d_slot_guard_flags   = db->d_slot_guard_flags;
+    bi->d_gate_inhibit       = db->d_gate_inhibit;
+    bi->has_think_router     = db->has_think_router;
+    bi->d_think_rtbl         = db->d_think_rtbl;
+    bi->d_slot_think_route   = db->d_slot_think_route;
 
     if (OP_KIND == 0) {
-        bi->layer         = pol.router_layer;
+        bi->layer         = (bi->explicit_layer >= 0) ? bi->explicit_layer : pol.router_layer;
         bi->d_rtbl        = db->d_rtbl;
         bi->d_ood_basis   = db->d_ood_b;
         bi->d_ood_inv_std = db->d_ood_is;
@@ -1015,17 +1218,19 @@ int opencast_init_dev_op(const RadParam* p, int np, int rank, int /*world*/, voi
                 break;
             }
         }
-        bi->layer  = ev_lid;
+        bi->layer  = (bi->explicit_layer >= 0) ? bi->explicit_layer : ev_lid;
         bi->d_gtbl = db->d_gtbl;
         bi->d_gcfg = db->d_gcfg;
     } else {
         /* Layer-wise ops (cast_add=1, tgate_add=3, cast_tgate_add=4):
-         * Builder initializes all M-bands of layer l in ascending order before moving to the next
-         * scheduled layer for this op kind, so when M wraps back to <= last_M, advance the cursor.
-         * For tgate_add / cast_tgate_add, also reconcile against `gate_mask` if present. */
+         * Prefer explicit `PIO("layer_idx")` when provided; otherwise initialize fallback cursor
+         * and resolve exact layer_idx deterministically at launch via `db->layer_table` device
+         * pointer stride arithmetic (`cv->dir` / `cv->tgate_dir`). */
         const auto& sched = db->op_layers[OP_KIND];
         int32_t lid = pol.layer_first;
-        if (!sched.empty()) {
+        if (bi->explicit_layer >= 0) {
+            lid = bi->explicit_layer;
+        } else if (!sched.empty()) {
             const int32_t n_sched = (int32_t)sched.size();
             if (db->last_M[OP_KIND] >= 0 && M <= db->last_M[OP_KIND]) {
                 db->next_layer_idx[OP_KIND] = (db->next_layer_idx[OP_KIND] + 1) % n_sched;
@@ -1066,6 +1271,7 @@ int opencast_init_dev_op(const RadParam* p, int np, int rank, int /*world*/, voi
             bi->d_exp_rho    = lit->second.d_exp_rho;
             bi->d_exp_sscale = lit->second.d_exp_sscale;
             bi->d_tv         = lit->second.d_tv;
+            bi->d_tv2        = lit->second.d_tv2;
             bi->d_gsteer     = lit->second.d_gsteer;
         }
         bi->d_gate_rho    = db->d_gate_rho;

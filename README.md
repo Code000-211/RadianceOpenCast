@@ -1,13 +1,19 @@
 # RadianceOpenCast
 
-Standalone out-of-tree **CAST v6.3** kernel plugin (`opencast.so`), embedded/standalone **Multi-Stream TTC Gateway** (`ocast-ttc-proxy`), and `.ocast` v1/v2 CLI for **unmodified Stock Radiance 2.7.0 – 2.9.0+** (ABI 49 / ABI 50).
+Standalone out-of-tree **CAST v6.4** (`v6.4.0`) kernel plugin (`opencast.so`), embedded/standalone **Multi-Stream TTC Gateway** (`ocast-ttc-proxy`), and `.ocast` v1/v2 CLI for **unmodified Stock Radiance 2.7.0 – 2.9.0+** (ABI 49 / ABI 50).
 
-RadianceOpenCast brings 100% of the OpenCAST v6.2/v6.3 stack—**Low-Rank (`r=4`) conditional geodesic steering**, **FP64 orthogonal-residual geodesic rotation**, **Multi-Prototype (`K=4`) per-token behavioral gates**, **`>64k`/OOD long-context attenuation**, **periodic residual loop-breaking**, **per-route `think_exit_by_route` budgets**, and **3-Stream Parallel Decode + DeepConf `W=2048` + Focused Differential Judge TTC**—to unmodified Stock Radiance with zero Radiance source patches.
+RadianceOpenCast brings 100% of the OpenCAST v6.2–v6.4 stack—**Low-Rank (`r=4`) conditional geodesic steering**, **FP64 orthogonal-residual geodesic rotation & `mode == 5` FP64 subspace orthogonal projection**, **split-layer dual-probe conditional latching**, **SpecDec-rollback-exact EMA + Schmitt-trigger hysteresis**, **structural tool/JSON-schema guards & cross-gate inhibition**, **factorized dual think-vs-answer routing**, **Multi-Prototype (`K=4`) per-token behavioral gates**, **`>64k`/OOD long-context attenuation**, **periodic residual loop-breaking**, **per-route `think_exit_by_route` budgets**, and **3-Stream Parallel Decode + DeepConf `W=2048` + Focused Differential Judge TTC**—to unmodified Stock Radiance with zero Radiance source patches.
 
 ## Key Features
 
 - **Single-File `.ocast` v1/v2 Binary Format**: Self-contained container with a 64-byte header, embedded UTF-8 Policy JSON, 256-byte aligned tensor payloads (`F32`/`F16`/`BF16`), optional v2 per-stream `exp.rho` / `exp.stream_scale` / `gate.rho` / `gate.stream_scale` tensors, `think_exit_by_route` & `multi_stream_ttc` policies, and a mandatory 32-byte raw SHA-256 EOF trailer verified before trusting any field.
-- **Low-Rank `r=4` & FP64 Orthogonal Geodesic Steering (`mode == 3/4`)**: Per-stream (`hc >= 1`, e.g. Qwen4 `hc=4`) conditional geodesic steering and singularity-free FP64 orthogonal-residual SLERP rotation.
+- **Low-Rank `r=4`, FP64 Orthogonal Geodesic (`mode == 3/4`), & `v6.4.0` FP64 Subspace Projection (`mode == 5`)**: Per-stream (`hc >= 1`, e.g. Qwen4 `hc=4`) conditional geodesic steering, singularity-free FP64 orthogonal-residual SLERP rotation, and `mode == 5` (`subspace_project` / `subspace_project_norm`) FP64 multi-direction subspace orthogonal projection (`r <= 8` expert basis vectors via `lowrank.u.<l>` or Rank-2 gate projection via `tgate.dir2.g<g>.<l>`).
+- **`v6.4.0` Deterministic `LayerStrideTable`, Dual-Probe Latch, Rollback-Exact EMA/Hysteresis, Structural Guards & Dual Think/Answer Router**:
+  - **Lock-Free O(1) `LayerStrideTable`**: Deterministically resolves per-layer `.ocast` tensors from Stock Radiance's contiguous `cv->dir` / `cv->tgate_dir` device pointers (plus optional `PIO("layer_idx")`), eliminating `M <= last_M` cursor fragility.
+  - **Split-Layer Dual-Probe Conditional Latching**: `cond_probe` gates evaluate on the final prefill token (`phase == 1`) into per-slot `d_slot_cond_latch`, gating decode experts and gates (`require_cond_latch`, `cond_mode: "or" | "and"`).
+  - **SpecDec-Rollback-Exact EMA + Schmitt-Trigger Hysteresis**: Per-`(slot, gate)` `ema_alpha` smoothing and `hyst_tau_on` / `hyst_tau_off` latching indexed by `accepted_len` inside `hc_token_gate_pid` (`emit-shim` auto-injects a no-op `pid` when needed).
+  - **Structural Tool/Grammar Guards & Cross-Gate Inhibition**: Gateway `OCAST_GUARD_*` request tickets (`HAS_TOOLS`, `HAS_GRAMMAR`, 4-bit turn context, `FORCE_CLOSE_HINT`) suspend specified experts/gates on strict tool/JSON-schema turns, while `inhibit` / `inhibit_matrix` multiplicatively suppresses conflicting behavioral gates across bands.
+  - **Factorized Dual Think-vs-Answer Routing**: Optional `router.think_w` / `router.think_mu` / `cast.think_router_bias` latches a dedicated `<think>` route (`phase == 2 || 3`) separate from the `phase == 4` answer route (`seq_route`).
 - **Multi-Prototype `K=4` Per-Token Gates (`stream_mean_cos`)**: Evaluates `score_g = max_k mean_s cos(h_s - mu_s, c_{g,k,s})` across valid Hyper-Connection streams, driving smooth ramp + leaky-PID loop braking without loud-stream dominance.
 - **`v6.3.0` Kernel-Level `think_exit_by_route` + `>64k`/OOD Attenuation + Residual Loop-Breaker**: Enforces per-route `min_think_tokens`, `max_think_tokens`, `pid_threshold`, and `pid_full` directly inside `hc_token_gate_pid` (e.g. `128..512` tokens on `concise_direct` vs. uncapped deep reasoning on `python_backend` / `math_formal`), while maintaining an isolated unpolluted leaky-PID state for `row_gates`, smooth `64k..192k` context attenuation, and a rollback-exact 128-entry periodic residual `<think>` loop-breaker (`p = 1..20`).
 - **`v6.3.0` Out-of-Tree Multi-Stream TTC Gateway (Embedded via `plugin-options:` or Standalone `ocast-ttc-proxy`)**:
@@ -37,7 +43,7 @@ This produces `build/opencast.so`, the standalone TTC proxy `build/ocast-ttc-pro
 ## Drop-In Usage with Unmodified Stock Radiance 2.7.0 – 2.9.0+
 
 1. Copy `build/opencast.so` into your Radiance `kernels/` directory (e.g., `$RADIANCE_HOME/kernels/opencast.so`).
-2. Generate the lightweight Stock Radiance GGUF+JSON shim from your `.ocast` bundle (this tells stock Radiance to schedule the CAST/token-gate ops in the graph while `opencast.so` uploads and runs the full CAST v6.3 tensors and per-route `think_exit_by_route` budgets on GPU):
+2. Generate the lightweight Stock Radiance GGUF+JSON shim from your `.ocast` bundle (this tells stock Radiance to schedule the CAST/token-gate ops in the graph while `opencast.so` uploads and runs the full CAST v6.4 tensors and per-route `think_exit_by_route` budgets on GPU):
 
 ```bash
 # Native CAST v4 .ocast bundle -> Stock Radiance GGUF+JSON shim:

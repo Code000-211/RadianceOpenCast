@@ -115,17 +115,24 @@ bool telemetry_read_after(uint32_t prev_cursor, RouteTelemetryEvent* out_ev) {
     return false;
 }
 
-uint32_t telemetry_arm_judge_pin(int32_t forced_route, bool skip_answer) {
+uint32_t telemetry_arm_request_ticket(int32_t forced_route, bool skip_answer,
+                                      uint32_t guard_flags, int32_t forced_think_route) {
     RouteTelemetryShared* t = active_route_telemetry();
     const uint32_t cur_req = __atomic_load_n(&t->judge_req_seq, __ATOMIC_ACQUIRE);
     for (int rk = 0; rk < OPENCAST_MAX_TP_RANKS; ++rk) {
         __atomic_store_n(&t->judge_ack_seq[rk], cur_req, __ATOMIC_RELAXED);
     }
     __atomic_store_n(&t->judge_forced_route, forced_route, __ATOMIC_RELAXED);
+    __atomic_store_n(&t->judge_forced_think_route, forced_think_route, __ATOMIC_RELAXED);
     __atomic_store_n(&t->judge_skip_answer, skip_answer ? 1 : 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&t->judge_guard_flags, guard_flags, __ATOMIC_RELAXED);
     const uint32_t next_req = cur_req + 1u;
     __atomic_store_n(&t->judge_req_seq, next_req, __ATOMIC_RELEASE);
     return next_req;
+}
+
+uint32_t telemetry_arm_judge_pin(int32_t forced_route, bool skip_answer) {
+    return telemetry_arm_request_ticket(forced_route, skip_answer, 0u, -1);
 }
 
 void telemetry_disarm_judge_pin(uint32_t armed_seq) {
@@ -1442,6 +1449,81 @@ std::string extract_orig_user_prompt(const JsonVal& req_j) {
     return acc;
 }
 
+uint32_t compute_guard_flags_json(const JsonVal& j) {
+    if (j.type != JsonVal::Obj) return 0u;
+    uint32_t flags = 0u;
+    if (const JsonVal* tl = j.get("tools"); tl && tl->type == JsonVal::Arr && !tl->arr.empty())
+        flags |= OCAST_GUARD_HAS_TOOLS;
+    if (const JsonVal* fn = j.get("functions"); fn && fn->type == JsonVal::Arr && !fn->arr.empty())
+        flags |= OCAST_GUARD_HAS_TOOLS;
+    if (const JsonVal* gr = j.get("grammar"); gr && gr->type == JsonVal::Str && !gr->str.empty())
+        flags |= OCAST_GUARD_HAS_GRAMMAR;
+    if (const JsonVal* js = j.get("json_schema"); js && js->type != JsonVal::Null)
+        flags |= OCAST_GUARD_HAS_GRAMMAR;
+    if (const JsonVal* rf = j.get("response_format"); rf && rf->type == JsonVal::Obj) {
+        const JsonVal* tp = rf->get("type");
+        if (tp && tp->type == JsonVal::Str && !tp->str.empty() && tp->str != "text")
+            flags |= OCAST_GUARD_HAS_GRAMMAR;
+    }
+    if (const JsonVal* fc = j.get("opencast_force_close_hint"); fc && fc->type == JsonVal::Bool && fc->b)
+        flags |= OCAST_GUARD_FORCE_CLOSE_HINT;
+
+    if (const JsonVal* msgs = j.get("messages"); msgs && msgs->type == JsonVal::Arr && !msgs->arr.empty()) {
+        int ua_turns = 0;
+        std::string last_role;
+        std::string latest_tool_text;
+        bool latest_tool_err_bool = false;
+        for (const JsonVal& m : msgs->arr) {
+            if (m.type != JsonVal::Obj) continue;
+            const JsonVal* rv = m.get("role");
+            if (!rv || rv->type != JsonVal::Str) continue;
+            last_role = rv->str;
+            if (rv->str == "user" || rv->str == "assistant") {
+                ++ua_turns;
+            } else if (rv->str == "tool" || rv->str == "function") {
+                flags |= OCAST_GUARD_TURN_TOOL_RESULT;
+                latest_tool_err_bool = false;
+                if (const JsonVal* ie = m.get("is_error"); ie && ie->type == JsonVal::Bool && ie->b)
+                    latest_tool_err_bool = true;
+                if (const JsonVal* cv = m.get("content"))
+                    latest_tool_text = extract_content_text_json(*cv);
+                else
+                    latest_tool_text.clear();
+            }
+        }
+        if (ua_turns > 1) flags |= OCAST_GUARD_TURN_MULTI;
+        if (last_role == "user") flags |= OCAST_GUARD_TURN_BOUNDARY;
+        if ((flags & OCAST_GUARD_TURN_TOOL_RESULT) != 0u) {
+            if (latest_tool_err_bool) {
+                flags |= OCAST_GUARD_TURN_TOOL_ERROR;
+            } else if (!latest_tool_text.empty()) {
+                const std::string low = ascii_lower(latest_tool_text);
+                if (low.find("traceback (most recent") != std::string::npos ||
+                    low.find("error:") != std::string::npos ||
+                    low.find("\"error\"") != std::string::npos ||
+                    low.find("exception:") != std::string::npos ||
+                    low.find("non-zero exit") != std::string::npos ||
+                    (low.find("exit code") != std::string::npos &&
+                     low.find("exit code 0") == std::string::npos &&
+                     low.find("exit code: 0") == std::string::npos)) {
+                    flags |= OCAST_GUARD_TURN_TOOL_ERROR;
+                }
+            }
+        }
+    }
+    return flags;
+}
+
+}  /* namespace */
+
+uint32_t extract_request_guard_flags_json(const std::string& json_body) {
+    JsonVal j;
+    if (!parse_json(json_body, &j)) return 0u;
+    return compute_guard_flags_json(j);
+}
+
+namespace {
+
 bool is_ttc_eligible_chat_json(const JsonVal& j) {
     if (j.type != JsonVal::Obj) return false;
     const JsonVal* msgs = j.get("messages");
@@ -1621,6 +1703,7 @@ struct TtcGateway::Impl {
     std::atomic<uint64_t> st_ttc_fast_exit_consensus{ 0 };
     std::atomic<uint64_t> st_ttc_synthesized{ 0 };
     std::atomic<uint64_t> st_judge_pins_armed{ 0 };
+    std::atomic<uint64_t> st_guard_tickets_armed{ 0 };
 
     std::string backend_host_hdr() const {
         return cfg.backend_host + ":" + std::to_string(cfg.backend_port);
@@ -1666,11 +1749,29 @@ struct TtcGateway::Impl {
         }
     }
 
-    void raw_proxy_request(int client_fd, const ParsedHttpReq& req) {
+    void raw_proxy_request(int client_fd, const ParsedHttpReq& req, uint32_t guard_flags = 0u) {
         st_passthrough_total.fetch_add(1, std::memory_order_relaxed);
+        const bool arm_guard = cfg.in_process_telemetry && (guard_flags != 0u);
+        std::unique_lock<std::mutex> hlk(prefill_handshake_mu, std::defer_lock);
+        uint32_t armed_seq = 0u;
+        uint32_t cur0      = 0u;
+        if (arm_guard) {
+            hlk.lock();
+            cur0 = telemetry_snapshot_cursor();
+            bool skip_ans = false;
+            if ((guard_flags & OCAST_GUARD_HAS_TOOLS) != 0u) {
+                if (const auto* tp = policy.resolve_profile("", /*has_tools=*/true, "")) {
+                    skip_ans = tp->skip_answer;
+                }
+            }
+            armed_seq = telemetry_arm_request_ticket(-1, skip_ans, guard_flags, -1);
+            st_guard_tickets_armed.fetch_add(1, std::memory_order_relaxed);
+        }
         std::string cerr;
         const int bfd = connect_tcp(cfg.backend_host, cfg.backend_port, &cerr);
         if (bfd < 0) {
+            if (armed_seq != 0u) telemetry_disarm_judge_pin(armed_seq);
+            if (hlk.owns_lock()) hlk.unlock();
             send_http_json(client_fd, 502, "Bad Gateway",
                            "{\"error\":{\"message\":\"opencast ttc gateway: backend unreachable\"}}");
             return;
@@ -1692,14 +1793,23 @@ struct TtcGateway::Impl {
         wire += "\r\n";
         wire += req.body;
         if (!send_str(bfd, wire, &stopping)) {
+            if (armed_seq != 0u) telemetry_disarm_judge_pin(armed_seq);
+            if (hlk.owns_lock()) hlk.unlock();
             ::close(bfd);
             return;
         }
         /* Stream raw HTTP response bytes straight through to client. */
         char buf[16384];
+        bool first_chunk = true;
         while (!stopping.load(std::memory_order_relaxed)) {
+            if (hlk.owns_lock()) {
+                RouteTelemetryEvent tev{};
+                if (telemetry_read_after(cur0, &tev)) {
+                    hlk.unlock();
+                }
+            }
             struct pollfd pfd{ bfd, POLLIN, 0 };
-            const int pr = ::poll(&pfd, 1, 200);
+            const int pr = ::poll(&pfd, 1, hlk.owns_lock() ? 20 : 200);
             if (pr == 0) continue;
             if (pr < 0) {
                 if (errno == EINTR) continue;
@@ -1707,15 +1817,24 @@ struct TtcGateway::Impl {
             }
             const ssize_t r = ::recv(bfd, buf, sizeof(buf), 0);
             if (r < 0 && errno == EINTR) continue;
+            if (first_chunk && hlk.owns_lock()) {
+                first_chunk = false;
+                if (armed_seq != 0u) telemetry_disarm_judge_pin(armed_seq);
+                hlk.unlock();
+            }
             if (r <= 0) break;
             if (!send_all(client_fd, buf, (size_t)r, &stopping)) break;
+        }
+        if (hlk.owns_lock()) {
+            if (armed_seq != 0u) telemetry_disarm_judge_pin(armed_seq);
+            hlk.unlock();
         }
         ::close(bfd);
     }
 
     void handle_stats_endpoint(int client_fd) {
         JsonVal o = JsonVal::make_obj();
-        o.set("version", JsonVal::make_str("6.3.0"));
+        o.set("version", JsonVal::make_str("6.4.0"));
         o.set("in_process_telemetry", JsonVal::make_bool(cfg.in_process_telemetry));
         o.set("backend", JsonVal::make_str(backend_host_hdr()));
         o.set("ttc_enabled", JsonVal::make_bool(policy.multi_stream_ttc.enabled));
@@ -1728,6 +1847,7 @@ struct TtcGateway::Impl {
         o.set("ttc_fast_exit_consensus", JsonVal::make_int((int64_t)st_ttc_fast_exit_consensus.load()));
         o.set("ttc_synthesized", JsonVal::make_int((int64_t)st_ttc_synthesized.load()));
         o.set("judge_pins_armed", JsonVal::make_int((int64_t)st_judge_pins_armed.load()));
+        o.set("guard_tickets_armed", JsonVal::make_int((int64_t)st_guard_tickets_armed.load()));
         send_http_json(client_fd, 200, "OK", dump_json(o));
     }
 
@@ -1744,21 +1864,28 @@ struct TtcGateway::Impl {
 
         const bool is_chat = (req.method == "POST") &&
                              (req.path == "/v1/chat/completions" || req.path == "/chat/completions");
-        if (!is_chat ||
-            !policy.multi_stream_ttc.enabled ||
-            policy.multi_stream_ttc.n_streams <= 1 ||
-            !req.headers.get("x-opencast-internal-ttc").empty()) {
-            raw_proxy_request(client_sock.fd, req);
+        if (!is_chat || !req.headers.get("x-opencast-internal-ttc").empty()) {
+            raw_proxy_request(client_sock.fd, req, 0u);
             return;
         }
 
         JsonVal req_j;
-        if (!parse_json(req.body, &req_j) || !is_ttc_eligible_chat_json(req_j)) {
-            raw_proxy_request(client_sock.fd, req);
+        const bool parsed_ok = parse_json(req.body, &req_j);
+        uint32_t gflags = parsed_ok ? compute_guard_flags_json(req_j) : 0u;
+        const std::string fc_hdr = trim_sv(req.headers.get("x-opencast-force-close"));
+        if (!fc_hdr.empty() && fc_hdr != "0" && ascii_lower(fc_hdr) != "false") {
+            gflags |= OCAST_GUARD_FORCE_CLOSE_HINT;
+        }
+
+        if (!parsed_ok ||
+            !policy.multi_stream_ttc.enabled ||
+            policy.multi_stream_ttc.n_streams <= 1 ||
+            !is_ttc_eligible_chat_json(req_j)) {
+            raw_proxy_request(client_sock.fd, req, gflags);
             return;
         }
 
-        handle_ttc_chat(client_sock.fd, req, req_j);
+        handle_ttc_chat(client_sock.fd, req, req_j, gflags);
     }
 
     void deliver_captured_stream(int client_fd,
@@ -1818,7 +1945,8 @@ struct TtcGateway::Impl {
         send_http_json(client_fd, 200, "OK", dump_json(out), route_name);
     }
 
-    void handle_ttc_chat(int client_fd, const ParsedHttpReq& req, const JsonVal& orig_j) {
+    void handle_ttc_chat(int client_fd, const ParsedHttpReq& req, const JsonVal& orig_j,
+                         uint32_t guard_flags = 0u) {
         const MultiStreamTtcPolicy& ttc = policy.multi_stream_ttc;
         st_ttc_probed.fetch_add(1, std::memory_order_relaxed);
 
@@ -1867,8 +1995,14 @@ struct TtcGateway::Impl {
         {
             std::lock_guard<std::mutex> hlk(prefill_handshake_mu);
             const uint32_t cur0 = telemetry_snapshot_cursor();
+            uint32_t armed_s0 = 0u;
+            if (cfg.in_process_telemetry && guard_flags != 0u) {
+                armed_s0 = telemetry_arm_request_ticket(-1, false, guard_flags, -1);
+                st_guard_tickets_armed.fetch_add(1, std::memory_order_relaxed);
+            }
             const int bfd = connect_tcp(cfg.backend_host, cfg.backend_port, &cerr);
             if (bfd < 0) {
+                if (armed_s0 != 0u) telemetry_disarm_judge_pin(armed_s0);
                 send_http_json(client_fd, 502, "Bad Gateway",
                                "{\"error\":{\"message\":\"opencast ttc gateway: backend unreachable\"}}");
                 return;
@@ -1877,11 +2011,13 @@ struct TtcGateway::Impl {
             const std::string wire = build_backend_http_post(
                 req.target, backend_host_hdr(), req.headers, dump_json(s0_j));
             if (!send_str(s0_stream.sock.fd, wire, &stopping) || !s0_stream.read_response_headers()) {
+                if (armed_s0 != 0u) telemetry_disarm_judge_pin(armed_s0);
                 send_http_json(client_fd, 502, "Bad Gateway",
                                "{\"error\":{\"message\":\"opencast ttc gateway: backend stream 0 failed\"}}");
                 return;
             }
             if (s0_stream.status_code != 200) {
+                if (armed_s0 != 0u) telemetry_disarm_judge_pin(armed_s0);
                 std::string err_body;
                 (void)s0_stream.read_full_body(&err_body);
                 send_http_json(client_fd, s0_stream.status_code, "Error", err_body);

@@ -47,6 +47,7 @@ OCAST_FLAG_LOW_RANK = 1 << 0
 OCAST_FLAG_MP_GATES = 1 << 1
 OCAST_FLAG_MULTI_PROFILE = 1 << 2
 OCAST_FLAG_V2_EXT = 1 << 3
+OCAST_FLAG_V64_EXT = 1 << 4
 
 DTYPE_INFO: dict[int, tuple[str, int]] = {
     0: ("F32", 4),
@@ -69,7 +70,15 @@ def _decode_flags(flags: int) -> list[str]:
         names.append("multi_profile")
     if flags & OCAST_FLAG_V2_EXT:
         names.append("v2_ext")
-    known = OCAST_FLAG_LOW_RANK | OCAST_FLAG_MP_GATES | OCAST_FLAG_MULTI_PROFILE | OCAST_FLAG_V2_EXT
+    if flags & OCAST_FLAG_V64_EXT:
+        names.append("v64_ext")
+    known = (
+        OCAST_FLAG_LOW_RANK
+        | OCAST_FLAG_MP_GATES
+        | OCAST_FLAG_MULTI_PROFILE
+        | OCAST_FLAG_V2_EXT
+        | OCAST_FLAG_V64_EXT
+    )
     unknown = flags & ~known
     if unknown:
         names.append(f"unknown(0x{unknown:x})")
@@ -643,10 +652,27 @@ def cmd_emit_shim(args: argparse.Namespace) -> int:
         t = tmap["router.ood_whiten"]
         gguf_tensors.append(("router.ood_whiten", _gguf_ne_2d(t.dims), _raw_f32(t)))
 
-    # Per-layer expert directions
+    # Per-layer expert directions (synthesize from lowrank.u.<l> slice 0 if direction.<l> is absent)
+    seen_dir_layers: set[int] = set()
     for t in parsed.tensors:
         if t.name.startswith("direction."):
+            seen_dir_layers.add(int(t.name.split(".", 1)[1]))
             gguf_tensors.append((t.name, _gguf_ne_2d(t.dims), _raw_f32(t)))
+    for t in parsed.tensors:
+        if t.name.startswith("lowrank.u."):
+            lid = int(t.name.split(".", 2)[2])
+            if lid not in seen_dir_layers and len(t.dims) == 4:
+                # lowrank.u.<l> has shape [n_experts, hc, r, E]; extract k=0 -> [E, n_experts * hc]
+                X, lhc, r_dim, E = (int(d) for d in t.dims)
+                raw_u = _raw_f32(t)
+                u0 = bytearray()
+                stride_s = r_dim * E * 4
+                slice_e = E * 4
+                for xh in range(X * lhc):
+                    off = xh * stride_s
+                    u0 += raw_u[off : off + slice_e]
+                gguf_tensors.append((f"direction.{lid}", (E, X * lhc), bytes(u0)))
+                seen_dir_layers.add(lid)
 
     # Token-gate tensors: lossless per-gate tgate.mu, unit-normalized tgate.c, and tgate.dir.*
     if "tgate.mu" in tmap:
@@ -700,7 +726,7 @@ def cmd_emit_shim(args: argparse.Namespace) -> int:
             gguf_tensors.append(("tgate.c", _gguf_ne_2d(t.dims), raw_c))
 
     for t in parsed.tensors:
-        if t.name.startswith("tgate.dir."):
+        if t.name.startswith("tgate.dir.") and not t.name.startswith("tgate.dir2."):
             gguf_tensors.append((t.name, _gguf_ne_2d(t.dims), _raw_f32(t)))
 
     # Minimal GGUF v3 header + metadata KVs matching Stock Radiance 2.7.0+ conventions.
@@ -776,22 +802,76 @@ def cmd_emit_shim(args: argparse.Namespace) -> int:
                         if min_rt < int(ec["min_think_tokens"]):
                             ec["min_think_tokens"] = min_rt
 
-    # Stock 2.7.0+ compatible sidecar JSON (map lowrank_geodesic -> geodesic_cosine_clamp;
-    # keep think_exit_by_route & multi_stream_ttc in `cast`, ignored on 2.7-2.9 and active on 2.9+ TTC)
+    # Stock 2.7.0+ compatible sidecar JSON (map v4/v6.4 modes -> geodesic_cosine_clamp;
+    # keep think_exit_by_route & multi_stream_ttc stripped from top-level shim JSON).
+    v64_modes = {
+        "lowrank_geodesic",
+        "subspace_project",
+        "subspace_project_norm",
+        "ortho_project",
+        "rank2_ortho_project",
+    }
     if "expert_inject_mode" in cast and isinstance(cast["expert_inject_mode"], list):
+        had_v64_exp = any(m in v64_modes for m in cast["expert_inject_mode"])
         cast["expert_inject_mode"] = [
-            "geodesic_cosine_clamp" if m == "lowrank_geodesic" else m
+            "geodesic_cosine_clamp" if m in v64_modes else m
             for m in cast["expert_inject_mode"]
         ]
+        if had_v64_exp and "expert_target_cos" not in cast:
+            cast["expert_target_cos"] = [0.15 for _ in cast["expert_inject_mode"]]
     for k in (
         "low_rank_rank",
         "expert_lowrank_alpha",
         "expert_alpha",
         "temp_alpha_scaling",
         "entropy_backoff",
+        "think_router_bias",
+        "require_cond_latch",
+        "cond_mode",
+        "expert_guard_suspend_mask",
     ):
         cast.pop(k, None)
-    for k in ("k_protos", "use_stream_mean_cos"):
+
+    gates_arr = tg.get("gates")
+    if isinstance(gates_arr, list):
+        any_ema_or_hyst = False
+        any_nondefault_pid = False
+        for gobj in gates_arr:
+            if not isinstance(gobj, dict):
+                continue
+            if float(gobj.get("ema_alpha", 0.0) or 0.0) > 0.0 or ("hyst_tau_on" in gobj) or ("hyst_tau_off" in gobj):
+                any_ema_or_hyst = True
+            pobj = gobj.get("pid")
+            if isinstance(pobj, dict) and (
+                float(pobj.get("kp", 1.0)) != 1.0
+                or float(pobj.get("ki", 0.0)) != 0.0
+                or float(pobj.get("kd", 0.0)) != 0.0
+                or float(pobj.get("gamma", 0.0)) != 0.0
+                or float(pobj.get("i_max", 0.0)) != 0.0
+            ):
+                any_nondefault_pid = True
+            if gobj.get("inject_mode") in v64_modes:
+                gobj["inject_mode"] = "geodesic_cosine_clamp"
+                if "target_cos" not in gobj and "target_proj" not in gobj:
+                    gobj["target_cos"] = 0.15
+            for gk in (
+                "cond_probe",
+                "require_cond_latch",
+                "ema_alpha",
+                "hyst_tau_on",
+                "hyst_tau_off",
+                "guard_suspend_mask",
+                "inhibit",
+            ):
+                gobj.pop(gk, None)
+        # Ensure Stock Radiance schedules hc_token_gate_pid when EMA/Hysteresis is used without PID.
+        if any_ema_or_hyst and not any_nondefault_pid and gates_arr and isinstance(gates_arr[0], dict):
+            gates_arr[0].setdefault(
+                "pid",
+                {"kp": 1.0, "ki": 0.0, "kd": 0.0, "gamma": 0.0, "i_max": 1.0},
+            )
+
+    for k in ("k_protos", "use_stream_mean_cos", "cond_mode", "inhibit_matrix"):
         tg.pop(k, None)
     for k in (
         "profiles",

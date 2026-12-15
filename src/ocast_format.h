@@ -39,6 +39,7 @@ inline constexpr uint32_t kFlagLowRank      = 1u << 0;
 inline constexpr uint32_t kFlagMpGates      = 1u << 1;
 inline constexpr uint32_t kFlagMultiProfile = 1u << 2;
 inline constexpr uint32_t kFlagV2Ext        = 1u << 3;
+inline constexpr uint32_t kFlagV64Ext       = 1u << 4;
 
 enum class Dtype : uint8_t {
     F32  = 0,
@@ -204,6 +205,15 @@ struct TokenGatePolicy {
     float       pid_kd          = 0.0f;
     float       pid_gamma       = 0.0f;
     float       pid_i_max       = 0.0f;
+    /* v6.4 out-of-tree conditional probe, rollback-exact EMA + hysteresis, guards & inhibition. */
+    bool                         cond_probe         = false;
+    bool                         require_cond_latch = false;
+    float                        ema_alpha          = 0.0f;
+    bool                         has_hysteresis     = false;
+    float                        hyst_tau_on        = 0.0f;
+    float                        hyst_tau_off       = 0.0f;
+    uint32_t                     guard_suspend_mask = 0;
+    std::map<std::string, float> inhibit_by_name;
 };
 
 struct BundlePolicy {
@@ -228,11 +238,16 @@ struct BundlePolicy {
     int32_t                          tgate_layer_first = 0;
     int32_t                          tgate_layer_last  = -1;
     std::vector<float>               router_bias;
+    std::vector<float>               think_router_bias;   /* v6.4 optional separate think-phase router bias */
     std::vector<int32_t>             route_map;           /* flat [n_routes * 3] */
     std::vector<std::string>         route_names;
     std::vector<float>               expert_alpha;
     std::vector<std::string>         expert_inject_mode;  /* [n_experts] */
     std::vector<std::vector<float>>  expert_target_cos;   /* [n_experts][n_layers] or [n_experts][1] */
+    std::vector<uint32_t>            expert_guard_suspend_mask; /* [n_experts] OCAST_GUARD_* bitmask */
+    bool                             require_cond_latch = false;
+    std::string                      cond_mode          = "or"; /* "or" (default) or "and" */
+    std::vector<float>               gate_inhibit_matrix;       /* optional flat [G * G] */
     std::vector<TokenGatePolicy>     token_gates;
     std::string                      default_profile         = "quality";
     std::string                      auto_tools_profile      = "agentic-safe";
@@ -264,6 +279,12 @@ struct BundlePolicy {
     bool cast_active_for_layer(int32_t lid) const;
     /* op_kind: 1=hc_cast_add, 3=hc_token_gate_add, 4=hc_cast_tgate_add. */
     std::vector<int32_t> scheduled_layers_for_op(int op_kind) const;
+
+    /* v6.4 conditional probe, EMA/hysteresis, and cross-gate inhibition helpers. */
+    uint32_t           cond_probe_gate_mask() const;
+    uint32_t           require_cond_gate_mask() const;
+    bool               any_gate_ema_or_hysteresis() const;
+    std::vector<float> resolved_gate_inhibit_matrix() const;
 };
 
 struct BundleFile {
