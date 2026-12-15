@@ -241,6 +241,7 @@ bool parse_policy_json(const std::string& text, BundlePolicy* out, std::string* 
         const int64_t hc = (int64_t)v->num;
         if (hc < 1 || hc > 64) return bad("policy hc out of range [1, 64]");
         out->hc = hc;
+        out->has_explicit_hc = true;
     }
     if (const JVal* v = root.get("scale"); v && v->type == JVal::Num) {
         if (!to_f32(v->num, &out->scale)) return bad("non-finite policy scale");
@@ -884,6 +885,23 @@ int parse_bytes(std::vector<uint8_t> bytes, const std::string& label,
             if (cur.data_offset < prev.data_offset + prev.byte_size) {
                 return fail("ocast " + label + ": overlapping tensor payloads between '" +
                             prev.name + "' and '" + cur.name + "'");
+            }
+        }
+    }
+
+    /* 5. Infer `policy.hc` from tensor shapes for v3-derived bundles whose policy JSON omitted `"hc"`. */
+    if (!out->policy.has_explicit_hc) {
+        if (const auto* rmu = out->find("router.mu"); rmu && rmu->ndim >= 2) {
+            const uint64_t e = rmu->dims[rmu->ndim - 1];
+            const uint64_t rows = (e > 0) ? (rmu->numel() / e) : 0;
+            if (rows >= 1 && rows <= 64) out->policy.hc = (int64_t)rows;
+        } else if (const auto* tmu = out->find("tgate.mu");
+                   tmu && tmu->ndim >= 2 && !out->policy.token_gates.empty()) {
+            const uint64_t e = tmu->dims[tmu->ndim - 1];
+            const uint64_t ng = (uint64_t)out->policy.token_gates.size();
+            const uint64_t rows = (e > 0) ? (tmu->numel() / e) : 0;
+            if (ng > 0 && rows >= ng && (rows % ng) == 0 && (rows / ng) <= 64) {
+                out->policy.hc = (int64_t)(rows / ng);
             }
         }
     }

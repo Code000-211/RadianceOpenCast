@@ -14,7 +14,7 @@ namespace {
 const RadPluginInfo kInfo = {
     RAD_PLUGIN_KERNEL,
     "opencast",
-    "6.3.0",
+    "6.3.1",
     "CAST v6.3 out-of-tree plugin: Low-Rank Geodesic, MP Gates, Per-Route Think-Exit, Embedded Multi-Stream TTC Gateway",
     OPENCAST_BUILD_TARGET,
 };

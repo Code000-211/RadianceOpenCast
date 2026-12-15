@@ -601,9 +601,10 @@ DeviceBundle* get_or_upload_device_bundle(int dev) {
     const ocast::BundleFile& bf = g_rt_bundle.file;
     const ocast::BundlePolicy& pol = bf.policy;
     const ocast::TensorEntry* r_mu_t = bf.find("router.mu");
-    if (!r_mu_t || r_mu_t->ndim < 1) return nullptr;
+    const ocast::TensorEntry* ref_t  = r_mu_t ? r_mu_t : bf.find("tgate.mu");
+    if (!ref_t || ref_t->ndim < 1) return nullptr;
     const int64_t hc = pol.hc > 0 ? pol.hc : 1;
-    const int64_t n  = (int64_t)r_mu_t->dims[r_mu_t->ndim - 1];
+    const int64_t n  = (int64_t)ref_t->dims[ref_t->ndim - 1];
     const int64_t hn = hc * n;
 
     auto* db = new DeviceBundle();
@@ -622,7 +623,7 @@ DeviceBundle* get_or_upload_device_bundle(int dev) {
 
     std::string err;
     /* 1. Upload router table: [mu (hn), w (n_routes * hn), bias (n_routes)] */
-    if (const auto* r_w_t = bf.find("router.w"); r_w_t && db->n_routes > 0) {
+    if (const auto* r_w_t = bf.find("router.w"); r_mu_t && r_w_t && db->n_routes > 0) {
         std::vector<float> mu_v, w_v;
         if (ocast::read_tensor_f32(bf, *r_mu_t, &mu_v, &err) == 0 &&
             ocast::read_tensor_f32(bf, *r_w_t, &w_v, &err) == 0) {
@@ -640,7 +641,9 @@ DeviceBundle* get_or_upload_device_bundle(int dev) {
         std::vector<float> v;
         if (ocast::read_tensor_f32(bf, *ob, &v, &err) == 0) db->d_ood_b = hip_upload_f32(v);
     }
-    if (const auto* ois = bf.find("router.ood_inv_std"); ois) {
+    const auto* ois = bf.find("router.ood_inv_std");
+    if (!ois) ois = bf.find("router.ood_whiten");
+    if (ois) {
         std::vector<float> v;
         if (ocast::read_tensor_f32(bf, *ois, &v, &err) == 0) db->d_ood_is = hip_upload_f32(v);
     }
@@ -880,6 +883,14 @@ DeviceBundle* get_or_upload_device_bundle(int dev) {
         if (has_tg && db->n_gates > 0) {
             std::vector<float> tv((size_t)db->n_gates * (size_t)hn, 0.0f);
             std::vector<float> gsteer((size_t)db->n_gates * 4, 0.0f);
+            std::vector<float> combined_dv;
+            bool has_combined = false;
+            if (const auto* cdt = bf.find("tgate.dir." + std::to_string(lid))) {
+                if (ocast::read_tensor_f32(bf, *cdt, &combined_dv, &err) == 0 &&
+                    combined_dv.size() == (size_t)db->n_gates * (size_t)hn) {
+                    has_combined = true;
+                }
+            }
             for (int32_t g = 0; g < db->n_gates; ++g) {
                 const auto& gp = pol.token_gates[g];
                 const bool in_band = ((gmask >> g) & 1) != 0;
@@ -893,6 +904,11 @@ DeviceBundle* get_or_upload_device_bundle(int dev) {
                         std::memcpy(tv.data() + (size_t)g * (size_t)hn, dv.data(), (size_t)hn * sizeof(float));
                         has_dir = true;
                     }
+                } else if (in_band && has_combined) {
+                    std::memcpy(tv.data() + (size_t)g * (size_t)hn,
+                                combined_dv.data() + (size_t)g * (size_t)hn,
+                                (size_t)hn * sizeof(float));
+                    has_dir = true;
                 }
                 /* Kernel gsteer layout: [active, mode, target, is_cos]. */
                 const int gmode = parse_inject_mode_code(gp.inject_mode);
@@ -932,9 +948,10 @@ int opencast_init_dev_op(const RadParam* p, int np, int rank, int /*world*/, voi
     const int64_t n  = param_i(p, np, "n", 0);
     const int64_t hc = param_i(p, np, "hc", 1);
     const auto& pol = g_rt_bundle.file.policy;
-    const auto* r_mu_t = g_rt_bundle.file.find("router.mu");
-    if (!r_mu_t) return RAD_OK;
-    const int64_t bn = (int64_t)r_mu_t->dims[r_mu_t->ndim - 1];
+    const auto* ref_t = g_rt_bundle.file.find("router.mu");
+    if (!ref_t) ref_t = g_rt_bundle.file.find("tgate.mu");
+    if (!ref_t || ref_t->ndim < 1) return RAD_OK;
+    const int64_t bn = (int64_t)ref_t->dims[ref_t->ndim - 1];
     if (OP_KIND == 5) {
         const int64_t ng = param_i(p, np, "n_gates", 0);
         if (ng != (int64_t)pol.token_gates.size()) return RAD_OK;

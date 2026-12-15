@@ -12,6 +12,13 @@ Subcommands:
   set-default-profile <file.ocast> <profile> -o <out.ocast>
       Update `default_profile` in the embedded Policy JSON, re-align tensor table & payloads
       to 256 B, and recompute the 32-B SHA-256 trailer cleanly.
+
+  from-gguf <in.gguf> [-j <in.json>] -o <out.ocast> [--emit-shim <out.shim.gguf>]
+      Losslessly convert a CAST v3 `.gguf` + `.json` bundle into a SHA-256-verified `.ocast`
+      bundle (preserving per-gate `tgate.mu`, `hc`, `arch_hint`, and multi-profile metadata).
+
+  emit-shim <file.ocast> -o <out.shim.gguf>
+      Emit a Stock Radiance 2.7.0-2.9.0+ compatible GGUF + JSON shim from a `.ocast` bundle.
 """
 from __future__ import annotations
 
@@ -529,10 +536,53 @@ def _align32(x: int) -> int:
     return (x + 31) & ~31
 
 
-def cmd_emit_shim(args: argparse.Namespace) -> int:
-    """Emit a Stock Radiance 2.7.0 compatible GGUF + JSON shim from a `.ocast` v1 bundle.
+def _normalize_gate_slices_f32(raw_bytes: bytes, n_gates: int, hn: int) -> bytes:
+    """Unit-normalize each gate's `[hc * E]` F32 condition slice if `|norm - 1| > 1e-6`."""
+    slice_len = hn * 4
+    if len(raw_bytes) != n_gates * slice_len or hn <= 0:
+        return raw_bytes
+    out = bytearray()
+    for g in range(n_gates):
+        off = g * slice_len
+        vals = struct.unpack_from(f"<{hn}f", raw_bytes, off)
+        norm = math.sqrt(sum(v * v for v in vals))
+        if norm > 1e-12 and abs(norm - 1.0) > 1e-6:
+            inv = 1.0 / norm
+            out += struct.pack(f"<{hn}f", *(v * inv for v in vals))
+        else:
+            out += raw_bytes[off : off + slice_len]
+    return bytes(out)
 
-    Stock Radiance 2.7.0 requires a GGUF sidecar to enable `--control-vector on` and schedule
+
+def _infer_bundle_hc(pol: dict[str, Any], tmap: dict[str, TensorEntry], n_gates: int) -> int:
+    """Infer `hc` (1 or 4) from policy JSON or tensor dimensions for v3-derived `.ocast` bundles."""
+    if pol.get("hc") is not None:
+        return int(pol["hc"])
+    if "router.mu" in tmap:
+        rt = tmap["router.mu"]
+        e_dim = int(rt.dims[-1])
+        numel = 1
+        for d in rt.dims:
+            numel *= int(d)
+        if e_dim > 0 and numel >= e_dim and (numel % e_dim) == 0:
+            return int(numel // e_dim)
+    if "tgate.mu" in tmap and n_gates >= 1:
+        tt = tmap["tgate.mu"]
+        e_dim = int(tt.dims[-1])
+        numel = 1
+        for d in tt.dims:
+            numel *= int(d)
+        if e_dim > 0 and numel >= e_dim and (numel % e_dim) == 0:
+            rows = numel // e_dim
+            if rows >= n_gates and (rows % n_gates) == 0:
+                return int(rows // n_gates)
+    return 1
+
+
+def cmd_emit_shim(args: argparse.Namespace) -> int:
+    """Emit a Stock Radiance 2.7.0+ compatible GGUF + JSON shim from a `.ocast` v1/v2 bundle.
+
+    Stock Radiance 2.7.0-2.9.0+ requires a GGUF sidecar to enable `--control-vector on` and schedule
     `hc_cast_*` / `hc_token_gate_*` ops. At runtime, `opencast.so` overrides those ops on GPU
     using the full CAST v4 tensors loaded from `OPENCAST_BUNDLE=<file.ocast>`.
     """
@@ -551,11 +601,12 @@ def cmd_emit_shim(args: argparse.Namespace) -> int:
     pol = json.loads(json.dumps(parsed.policy))
     cast = pol.get("cast") or {}
     tg = pol.get("token_gates") or {}
-    hc = int(pol.get("hc", 1))
+    tmap = {t.name: t for t in parsed.tensors}
+    n_gates = len(tg.get("gates") or [])
+    hc = _infer_bundle_hc(pol, tmap, n_gates)
 
     # Build list of (gguf_name, gguf_dims_reversed_ne, f32_bytes)
     # Note: GGUF stores dimensions inner-to-outer (ne[0] = E = innermost dim).
-    tmap = {t.name: t for t in parsed.tensors}
     gguf_tensors: list[tuple[str, tuple[int, ...], bytes]] = []
 
     def _raw_f32(t: TensorEntry) -> bytes:
@@ -580,31 +631,53 @@ def cmd_emit_shim(args: argparse.Namespace) -> int:
             outer *= int(d)
         return (int(dims[-1]), outer)
 
-    # Router & OOD tensors
-    for tname in ("router.mu", "router.w", "router.ood_basis", "router.ood_inv_std"):
+    # Router & OOD tensors (emit at most one of router.ood_inv_std / router.ood_whiten per cvec.cpp)
+    for tname in ("router.mu", "router.w", "router.ood_basis"):
         if tname in tmap:
             t = tmap[tname]
             gguf_tensors.append((tname, _gguf_ne_2d(t.dims), _raw_f32(t)))
+    if "router.ood_inv_std" in tmap:
+        t = tmap["router.ood_inv_std"]
+        gguf_tensors.append(("router.ood_inv_std", _gguf_ne_2d(t.dims), _raw_f32(t)))
+    elif "router.ood_whiten" in tmap:
+        t = tmap["router.ood_whiten"]
+        gguf_tensors.append(("router.ood_whiten", _gguf_ne_2d(t.dims), _raw_f32(t)))
 
     # Per-layer expert directions
     for t in parsed.tensors:
         if t.name.startswith("direction."):
             gguf_tensors.append((t.name, _gguf_ne_2d(t.dims), _raw_f32(t)))
 
-    # Token-gate tensors: tgate.mu, tgate.c (prototype 0 slice of tgate.c_mp, unit-normalized), tgate.dir.g<g>.<l>
-    n_gates = len(tg.get("gates") or [])
+    # Token-gate tensors: lossless per-gate tgate.mu, unit-normalized tgate.c, and tgate.dir.*
     if "tgate.mu" in tmap:
         t = tmap["tgate.mu"]
         raw_mu = _raw_f32(t)
-        if len(t.dims) == 2 and n_gates > 1:
-            # Broadcast shared [hc, E] mu to [E, hc * G] as required by Stock Radiance 2.7.0.
-            thc, E = int(t.dims[0]), int(t.dims[1])
-            gguf_tensors.append(("tgate.mu", (E, thc * n_gates), raw_mu * n_gates))
+        E = int(t.dims[-1])
+        numel_mu = len(raw_mu) // 4
+        if n_gates >= 1:
+            target_rows = hc * n_gates
+            if numel_mu == target_rows * E:
+                # Full per-gate tgate.mu (covers 3D [G, hc, E], v3-derived 2D [G*hc, E], and 1D [E] when G=1,hc=1).
+                gguf_tensors.append(("tgate.mu", (E, target_rows), raw_mu))
+            elif n_gates > 1 and numel_mu == hc * E:
+                # Shared [hc, E] (or 1D [E] when hc=1) mu broadcast across all G gates.
+                gguf_tensors.append(("tgate.mu", (E, target_rows), raw_mu * n_gates))
+            elif hc > 1 and numel_mu == E:
+                # Single-stream shared [E] mu broadcast across hc * G.
+                gguf_tensors.append(("tgate.mu", (E, target_rows), raw_mu * target_rows))
+            else:
+                print(
+                    f"FAIL: emit-shim: tgate.mu dims {t.dims} (numel={numel_mu}) incompatible with "
+                    f"hc={hc}, n_gates={n_gates}, E={E}",
+                    file=sys.stderr,
+                )
+                return 1
         else:
             gguf_tensors.append(("tgate.mu", _gguf_ne_2d(t.dims), raw_mu))
+
     if "tgate.c_mp" in tmap:
         t = tmap["tgate.c_mp"]  # shape [G, K, hc, E]
-        G, K, thc, E = t.dims
+        G, K, thc, E = (int(d) for d in t.dims)
         raw_mp = _raw_f32(t)
         proto0 = bytearray()
         hn = thc * E
@@ -612,30 +685,35 @@ def cmd_emit_shim(args: argparse.Namespace) -> int:
         slice_len = hn * 4
         for g in range(G):
             off = g * stride_g
-            vals = struct.unpack(f"<{hn}f", raw_mp[off : off + slice_len])
-            norm = math.sqrt(sum(v * v for v in vals))
-            if norm > 1e-12 and abs(norm - 1.0) > 1e-6:
-                inv = 1.0 / norm
-                proto0 += struct.pack(f"<{hn}f", *(v * inv for v in vals))
-            else:
-                proto0 += raw_mp[off : off + slice_len]
-        gguf_tensors.append(("tgate.c", (E, thc * G), bytes(proto0)))
+            proto0 += raw_mp[off : off + slice_len]
+        normed_p0 = _normalize_gate_slices_f32(bytes(proto0), G, hn)
+        gguf_tensors.append(("tgate.c", (E, thc * G), normed_p0))
     elif "tgate.c" in tmap:
         t = tmap["tgate.c"]
-        gguf_tensors.append(("tgate.c", _gguf_ne_2d(t.dims), _raw_f32(t)))
+        raw_c = _raw_f32(t)
+        E = int(t.dims[-1])
+        numel_c = len(raw_c) // 4
+        if n_gates >= 1 and numel_c == hc * n_gates * E:
+            normed_c = _normalize_gate_slices_f32(raw_c, n_gates, hc * E)
+            gguf_tensors.append(("tgate.c", (E, hc * n_gates), normed_c))
+        else:
+            gguf_tensors.append(("tgate.c", _gguf_ne_2d(t.dims), raw_c))
 
     for t in parsed.tensors:
-        if t.name.startswith("tgate.dir.g"):
+        if t.name.startswith("tgate.dir."):
             gguf_tensors.append((t.name, _gguf_ne_2d(t.dims), _raw_f32(t)))
 
-    # Minimal GGUF v3 header + metadata KVs matching Stock Radiance 2.7.0 conventions.
-    # Stock Radiance 2.7.0 requires controlvector.per_stream=1 for cast mode / token_gates (even when hc==1).
-    arch = str(pol.get("arch_hint") or "qwen4exp")
+    # Minimal GGUF v3 header + metadata KVs matching Stock Radiance 2.7.0+ conventions.
+    # Only emit controlvector.model_hint when arch_hint is explicitly present so non-Qwen4
+    # bundles without arch_hint are never mis-stamped as "qwen4exp".
+    raw_arch = pol.get("arch_hint")
+    arch = str(raw_arch).strip() if isinstance(raw_arch, str) else ""
     per_stream_val = 1 if (hc > 1 or pol.get("mode") == "cast" or bool(tg)) else 0
     str_kvs = [
         ("general.architecture", "controlvector"),
-        ("controlvector.model_hint", arch),
     ]
+    if arch:
+        str_kvs.append(("controlvector.model_hint", arch))
     u32_kvs = [
         ("controlvector.per_stream", per_stream_val),
     ]
@@ -732,8 +810,538 @@ def cmd_emit_shim(args: argparse.Namespace) -> int:
     return 0
 
 
+def _parse_gguf_file(path: Path) -> tuple[dict[str, Any], list[tuple[str, tuple[int, ...], bytes]]]:
+    """Zero-dependency GGUF v2/v3 reader returning `(metadata_kvs, [(name, ne_dims, f32_bytes), ...])`."""
+    data = path.read_bytes()
+    if len(data) < 24 or data[:4] != b"GGUF":
+        raise ValueError(f"{path}: not a GGUF file (bad magic or truncated header)")
+    version, n_tensors, n_kv = struct.unpack_from("<IQQ", data, 4)
+    if version not in (2, 3):
+        raise ValueError(f"{path}: unsupported GGUF version {version} (expected 2 or 3)")
+
+    off = 24
+
+    def _read_str() -> str:
+        nonlocal off
+        if off + 8 > len(data):
+            raise ValueError(f"{path}: truncated GGUF string length at offset {off}")
+        (slen,) = struct.unpack_from("<Q", data, off)
+        off += 8
+        if off + slen > len(data):
+            raise ValueError(f"{path}: truncated GGUF string payload at offset {off}")
+        s = data[off : off + slen].decode("utf-8", errors="replace")
+        off += slen
+        return s
+
+    scalar_fmts: dict[int, tuple[str, int]] = {
+        0: ("<B", 1),
+        1: ("<b", 1),
+        2: ("<H", 2),
+        3: ("<h", 2),
+        4: ("<I", 4),
+        5: ("<i", 4),
+        6: ("<f", 4),
+        7: ("<?", 1),
+        10: ("<Q", 8),
+        11: ("<q", 8),
+        12: ("<d", 8),
+    }
+
+    def _read_val(vtype: int) -> Any:
+        nonlocal off
+        if vtype == 8:
+            return _read_str()
+        if vtype == 9:
+            if off + 12 > len(data):
+                raise ValueError(f"{path}: truncated GGUF array header at offset {off}")
+            elem_type, count = struct.unpack_from("<IQ", data, off)
+            off += 12
+            return [_read_val(elem_type) for _ in range(count)]
+        if vtype not in scalar_fmts:
+            raise ValueError(f"{path}: unknown GGUF KV value type {vtype} at offset {off}")
+        fmt, sz = scalar_fmts[vtype]
+        if off + sz > len(data):
+            raise ValueError(f"{path}: truncated GGUF scalar value at offset {off}")
+        (val,) = struct.unpack_from(fmt, data, off)
+        off += sz
+        return val
+
+    kvs: dict[str, Any] = {}
+    for _ in range(n_kv):
+        key = _read_str()
+        if off + 4 > len(data):
+            raise ValueError(f"{path}: truncated GGUF KV type for '{key}'")
+        (vtype,) = struct.unpack_from("<I", data, off)
+        off += 4
+        kvs[key] = _read_val(vtype)
+
+    decls: list[tuple[str, tuple[int, ...], int, int]] = []
+    for _ in range(n_tensors):
+        tname = _read_str()
+        if off + 4 > len(data):
+            raise ValueError(f"{path}: truncated GGUF tensor ndims for '{tname}'")
+        (ndims,) = struct.unpack_from("<I", data, off)
+        off += 4
+        if ndims < 1 or ndims > 4 or off + 8 * ndims + 12 > len(data):
+            raise ValueError(f"{path}: invalid or truncated GGUF tensor header for '{tname}' (ndims={ndims})")
+        ne = tuple(int(x) for x in struct.unpack_from(f"<{ndims}Q", data, off))
+        off += 8 * ndims
+        ggml_type, rel_off = struct.unpack_from("<IQ", data, off)
+        off += 12
+        decls.append((tname, ne, int(ggml_type), int(rel_off)))
+
+    alignment = int(kvs.get("general.alignment", 32) or 32)
+    if alignment < 1:
+        alignment = 32
+    data_base = ((off + alignment - 1) // alignment) * alignment
+
+    mv = memoryview(data)
+    tensors_out: list[tuple[str, tuple[int, ...], bytes]] = []
+    for tname, ne, ggml_type, rel_off in decls:
+        numel = 1
+        for d in ne:
+            numel *= int(d)
+        abs_off = data_base + rel_off
+        if ggml_type == 0:  # F32
+            nbytes = numel * 4
+            if abs_off + nbytes > len(data):
+                raise ValueError(f"{path}: tensor '{tname}' F32 data out of bounds")
+            raw_f32 = bytes(mv[abs_off : abs_off + nbytes])
+        elif ggml_type == 1:  # F16 -> F32
+            nbytes = numel * 2
+            if abs_off + nbytes > len(data):
+                raise ValueError(f"{path}: tensor '{tname}' F16 data out of bounds")
+            vals = struct.unpack_from(f"<{numel}e", mv, abs_off)
+            raw_f32 = struct.pack(f"<{numel}f", *vals)
+        elif ggml_type == 30:  # BF16 -> F32
+            nbytes = numel * 2
+            if abs_off + nbytes > len(data):
+                raise ValueError(f"{path}: tensor '{tname}' BF16 data out of bounds")
+            u16s = struct.unpack_from(f"<{numel}H", mv, abs_off)
+            raw_f32 = struct.pack(f"<{numel}I", *(u << 16 for u in u16s))
+        else:
+            raise ValueError(f"{path}: tensor '{tname}' uses unsupported ggml_type {ggml_type} (expected F32/F16/BF16)")
+        ferr = _check_finite_bytes(memoryview(raw_f32), 0, tname)
+        if ferr:
+            raise ValueError(f"{path}: {ferr}")
+        tensors_out.append((tname, ne, raw_f32))
+
+    return kvs, tensors_out
+
+
+def _build_default_profiles(
+    cast_obj: dict[str, Any],
+    default_profile: str,
+) -> tuple[dict[str, dict[str, Any]], dict[str, str]]:
+    tebe = cast_obj.get("think_exit_by_effort")
+    te_map = tebe if isinstance(tebe, dict) else {}
+    te_low = dict(te_map.get("low") or {})
+    if te_low:
+        te_low["max_think_tokens"] = min(int(te_low.get("max_think_tokens", 1024)), 768)
+    te_high = dict(te_map.get("high") or te_map.get("medium") or (cast_obj.get("think_exit") or {}))
+    if not te_high:
+        te_high = {
+            "enabled": True,
+            "min_think_tokens": 1536,
+            "max_think_tokens": 4096,
+            "pid_gate_index": 0,
+            "pid_threshold": 0.40,
+            "pid_full": 1.10,
+            "reserve_output_tokens": 1024,
+            "ramp_tokens": 384,
+            "bias_start": 3.0,
+            "bias_max": 22.0,
+        }
+    else:
+        te_high["max_think_tokens"] = max(int(te_high.get("max_think_tokens", 4096)), 4096)
+
+    profiles: dict[str, dict[str, Any]] = {
+        "quality": {
+            "scale": 1.0,
+            "tgate_scale": 1.0,
+            "skip_answer": False,
+            "skip_think_steering": False,
+            "answer_steering": True,
+            "think_after": int(cast_obj.get("think_after", 192)),
+        },
+        "fast": {
+            "scale": 1.0,
+            "tgate_scale": 1.0,
+            "skip_answer": False,
+            "skip_think_steering": False,
+            "answer_steering": True,
+            "think_after": min(int(cast_obj.get("think_after", 192)), 96),
+            **({"think_exit": te_low} if te_low else {}),
+        },
+        "agentic-safe": {
+            "scale": 1.0,
+            "tgate_scale": 1.0,
+            "skip_answer": True,
+            "skip_think_steering": True,
+            "safety_only": True,
+            "answer_steering": False,
+            "think_after": int(cast_obj.get("think_after", 192)),
+            "think_exit": te_high,
+        },
+    }
+    auto_select = {
+        "tools": "agentic-safe",
+        "low_effort": "fast",
+        "default": default_profile,
+    }
+    return profiles, auto_select
+
+
+def _scrub_branding(obj: Any) -> Any:
+    if isinstance(obj, str):
+        # Keep exported .ocast policy JSON free of internal branding per format contract.
+        out = obj
+        for pat in ("OpenCAST", "OpenCast", "opencast", "OPENCAST"):
+            out = out.replace(pat, "CAST")
+        return out
+    if isinstance(obj, list):
+        return [_scrub_branding(x) for x in obj]
+    if isinstance(obj, dict):
+        return {_scrub_branding(str(k)): _scrub_branding(v) for k, v in obj.items()}
+    return obj
+
+
+def _write_ocast_container(
+    out_p: Path,
+    policy: dict[str, Any],
+    tensors: dict[str, tuple[tuple[int, ...], bytes]],
+    *,
+    version: int = OCAST_VERSION,
+    flags: int = 0,
+) -> ParsedOcast:
+    policy_bytes = json.dumps(policy, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    sorted_names = sorted(tensors.keys())
+    M = len(sorted_names)
+    policy_offset = OCAST_HEADER_SIZE
+    policy_size = len(policy_bytes)
+    tensor_table_offset = _align256(policy_offset + policy_size)
+    payload_offset = _align256(tensor_table_offset + M * OCAST_TENSOR_SIZE)
+
+    dir_entries = bytearray()
+    payload_chunks: list[bytes] = []
+    cur_rel = 0
+    for name in sorted_names:
+        nb = name.encode("ascii")
+        if not (1 <= len(nb) <= 27):
+            raise ValueError(f"tensor name '{name}' must be 1..27 ASCII bytes")
+        dims, raw = tensors[name]
+        if not (1 <= len(dims) <= 4):
+            raise ValueError(f"tensor '{name}' ndim must be in 1..4, got {len(dims)}")
+        numel = 1
+        for d in dims:
+            numel *= int(d)
+        if len(raw) != numel * 4:
+            raise ValueError(f"tensor '{name}' byte_size {len(raw)} != {numel * 4} for dims {dims}")
+        dims4 = [int(d) for d in dims] + [0] * (4 - len(dims))
+        data_off = payload_offset + cur_rel
+        padded_len = _align256(len(raw))
+        pad_bytes = padded_len - len(raw)
+        dir_entries += struct.pack(
+            OCAST_TENSOR_FMT,
+            nb.ljust(28, b"\x00"),
+            0,  # F32
+            len(dims),
+            0,
+            dims4[0],
+            dims4[1],
+            dims4[2],
+            dims4[3],
+            data_off,
+            len(raw),
+        )
+        payload_chunks.append(raw)
+        if pad_bytes:
+            payload_chunks.append(b"\x00" * pad_bytes)
+        cur_rel += padded_len
+
+    header = struct.pack(
+        OCAST_HEADER_FMT,
+        OCAST_MAGIC,
+        int(version),
+        int(flags),
+        policy_offset,
+        policy_size,
+        tensor_table_offset,
+        M,
+        0,
+        payload_offset,
+        cur_rel,
+    )
+    body = bytearray()
+    body += header
+    body += policy_bytes
+    body += b"\x00" * (tensor_table_offset - len(body))
+    body += dir_entries
+    body += b"\x00" * (payload_offset - len(body))
+    for chunk in payload_chunks:
+        body += chunk
+
+    digest = hashlib.sha256(body).digest()
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    with out_p.open("wb") as fh:
+        fh.write(body)
+        fh.write(digest)
+    return parse_ocast_file(out_p, check_finite=True)
+
+
+def cmd_from_gguf(args: argparse.Namespace) -> int:
+    """Losslessly convert a CAST v3 `.gguf` + `.json` bundle into a SHA-256-verified `.ocast` container."""
+    in_gguf = Path(args.gguf)
+    in_json = Path(args.json) if args.json else in_gguf.with_suffix(".json")
+    out_ocast = Path(args.output)
+
+    try:
+        kvs, gguf_tensors = _parse_gguf_file(in_gguf)
+    except Exception as exc:
+        print(f"FAIL: {exc}", file=sys.stderr)
+        return 1
+
+    if not gguf_tensors:
+        print(f"FAIL: {in_gguf} contains 0 tensors", file=sys.stderr)
+        return 1
+
+    if in_json.exists():
+        try:
+            pol = json.loads(in_json.read_text(encoding="utf-8"))
+            if not isinstance(pol, dict):
+                print(f"FAIL: {in_json} root is not a JSON object", file=sys.stderr)
+                return 1
+        except Exception as exc:
+            print(f"FAIL: invalid JSON sidecar {in_json}: {exc}", file=sys.stderr)
+            return 1
+    else:
+        if args.json:
+            print(f"FAIL: JSON sidecar {in_json} not found", file=sys.stderr)
+            return 1
+        pol = {
+            "mode": str(kvs.get("cast.mode") or "project"),
+            "scale": float(kvs.get("cast.default_scale", 1.0)),
+        }
+
+    pol = _scrub_branding(pol)
+    pol.pop("per_stream", None)
+
+    arch_hint = (
+        str(args.arch_hint).strip()
+        if args.arch_hint
+        else str(pol.get("arch_hint") or kvs.get("controlvector.model_hint") or "").strip()
+    )
+    if arch_hint:
+        pol["arch_hint"] = arch_hint
+
+    mode = str(pol.get("mode") or kvs.get("cast.mode") or "cast")
+    pol["mode"] = mode
+    cast_obj = pol.get("cast") if isinstance(pol.get("cast"), dict) else {}
+    tg_obj = pol.get("token_gates") if isinstance(pol.get("token_gates"), dict) else {}
+    gates_list = tg_obj.get("gates") if isinstance(tg_obj.get("gates"), list) else []
+    n_routes = int(cast_obj.get("n_routes", 0) or 0)
+    n_experts = int(cast_obj.get("n_experts", 0) or 0)
+    n_gates = len(gates_list)
+
+    gt_map = {nm: (ne, raw) for nm, ne, raw in gguf_tensors}
+
+    # Determine hidden dimension E from router.mu, direction.<l>, or tgate.mu (ne[0] in 2D GGUF).
+    E = 0
+    for probe_name in ("router.mu", "router.w", "tgate.mu", "tgate.c"):
+        if probe_name in gt_map:
+            E = int(gt_map[probe_name][0][0])
+            break
+    if E <= 0:
+        for nm, ne, _ in gguf_tensors:
+            if nm.startswith("direction.") or nm.startswith("tgate.dir."):
+                E = int(ne[0])
+                break
+    if E <= 0:
+        print(f"FAIL: could not determine hidden size E from {in_gguf}", file=sys.stderr)
+        return 1
+
+    def _cols_of(ne: tuple[int, ...], raw: bytes) -> int:
+        numel = len(raw) // 4
+        if numel < E or (numel % E) != 0:
+            raise ValueError(f"tensor numel {numel} is not a positive multiple of E={E} (ne={ne})")
+        return numel // E
+
+    # Infer hc (1 or 4)
+    try:
+        if args.hc is not None:
+            hc = int(args.hc)
+        elif pol.get("hc") is not None:
+            hc = int(pol["hc"])
+        elif "router.mu" in gt_map:
+            hc = _cols_of(*gt_map["router.mu"])
+        elif n_experts > 0 and any(nm.startswith("direction.") for nm in gt_map):
+            d_ne, d_raw = next(v for k, v in gt_map.items() if k.startswith("direction."))
+            d_cols = _cols_of(d_ne, d_raw)
+            hc = (d_cols // n_experts) if (d_cols >= n_experts and d_cols % n_experts == 0) else 1
+        elif n_gates > 0 and "tgate.mu" in gt_map:
+            m_cols = _cols_of(*gt_map["tgate.mu"])
+            hc = (m_cols // n_gates) if (m_cols >= n_gates and m_cols % n_gates == 0) else 1
+        elif int(kvs.get("controlvector.per_stream", 0) or 0) != 0:
+            d_ne, d_raw = gguf_tensors[0][1], gguf_tensors[0][2]
+            d_cols = _cols_of(d_ne, d_raw)
+            hc = 4 if (d_cols >= 4 and d_cols % 4 == 0) else 1
+        else:
+            hc = 1
+    except Exception as exc:
+        print(f"FAIL: {in_gguf}: {exc}", file=sys.stderr)
+        return 1
+
+    pol["hc"] = hc
+    hn = hc * E
+
+    ocast_tensors: dict[str, tuple[tuple[int, ...], bytes]] = {}
+    dir_layers: list[int] = []
+    explicit_pg_dirs: set[tuple[int, int]] = set()
+    combined_tgate_dirs: list[tuple[int, tuple[int, ...], bytes]] = []
+
+    try:
+        for nm, ne, raw in gguf_tensors:
+            cols = _cols_of(ne, raw)
+            if nm == "router.mu":
+                if cols != hc:
+                    raise ValueError(f"router.mu has {cols} rows, expected hc={hc}")
+                ocast_tensors["router.mu"] = ((hc, E), raw)
+            elif nm == "router.w":
+                if n_routes <= 0:
+                    if cols < hc or (cols % hc) != 0:
+                        raise ValueError(f"router.w rows ({cols}) incompatible with hc={hc}")
+                    n_routes = cols // hc
+                if cols != n_routes * hc:
+                    raise ValueError(f"router.w has {cols} rows, expected n_routes*hc={n_routes * hc}")
+                ocast_tensors["router.w"] = ((n_routes, hc, E), raw)
+            elif nm == "router.ood_basis":
+                if cols < hc or (cols % hc) != 0:
+                    raise ValueError(f"router.ood_basis rows ({cols}) not divisible by hc={hc}")
+                ood_rank = cols // hc
+                ocast_tensors["router.ood_basis"] = ((ood_rank, hc, E), raw)
+                if isinstance(cast_obj, dict) and not cast_obj.get("ood_rank"):
+                    cast_obj["ood_rank"] = ood_rank
+            elif nm in ("router.ood_inv_std", "router.ood_whiten"):
+                if cols != hc:
+                    raise ValueError(f"{nm} has {cols} rows, expected hc={hc}")
+                ocast_tensors["router.ood_inv_std"] = ((hc, E), raw)
+            elif nm.startswith("direction."):
+                lid = int(nm.split(".", 1)[1])
+                dir_layers.append(lid)
+                if mode == "cast" and n_experts > 0:
+                    if cols != n_experts * hc:
+                        raise ValueError(f"{nm} has {cols} rows, expected n_experts*hc={n_experts * hc}")
+                    ocast_tensors[nm] = ((n_experts, hc, E), raw)
+                else:
+                    ocast_tensors[nm] = ((cols, E) if cols > 1 else (E,), raw)
+            elif nm == "tgate.mu":
+                if n_gates >= 1 and cols == n_gates * hc:
+                    # Lossless per-gate [G, hc, E] preservation!
+                    ocast_tensors["tgate.mu"] = ((n_gates, hc, E), raw)
+                elif n_gates > 1 and cols == hc:
+                    ocast_tensors["tgate.mu"] = ((n_gates, hc, E), raw * n_gates)
+                else:
+                    raise ValueError(f"tgate.mu has {cols} rows, expected n_gates*hc={n_gates * hc}")
+            elif nm == "tgate.c":
+                if n_gates < 1 or cols != n_gates * hc:
+                    raise ValueError(f"tgate.c has {cols} rows, expected n_gates*hc={n_gates * hc}")
+                normed_c = _normalize_gate_slices_f32(raw, n_gates, hn)
+                ocast_tensors["tgate.c"] = ((n_gates, hc, E), normed_c)
+            elif nm.startswith("tgate.dir.g"):
+                rest = nm[len("tgate.dir.g") :]
+                g_str, l_str = rest.split(".", 1)
+                g_idx, lid = int(g_str), int(l_str)
+                if cols != hc:
+                    raise ValueError(f"{nm} has {cols} rows, expected hc={hc}")
+                ocast_tensors[nm] = ((hc, E), raw)
+                explicit_pg_dirs.add((g_idx, lid))
+            elif nm.startswith("tgate.dir."):
+                lid = int(nm[len("tgate.dir.") :])
+                combined_tgate_dirs.append((lid, ne, raw))
+            else:
+                ocast_tensors[nm] = ((cols, E) if cols > 1 else (E,), raw)
+
+        # Split any combined v3 `tgate.dir.<l>` [E, hc*n_gates] into canonical `tgate.dir.g<g>.<l>` [hc, E].
+        if combined_tgate_dirs:
+            tg_lr = tg_obj.get("layer_range") if isinstance(tg_obj.get("layer_range"), list) else None
+            def_lo = int(tg_lr[0]) if (tg_lr and len(tg_lr) == 2) else (min(dir_layers) if dir_layers else 1)
+            def_hi = int(tg_lr[1]) if (tg_lr and len(tg_lr) == 2) else (max(dir_layers) if dir_layers else 9999)
+            slice_bytes = hn * 4
+            for lid, ne, raw in combined_tgate_dirs:
+                cols = _cols_of(ne, raw)
+                if n_gates < 1 or cols != n_gates * hc:
+                    raise ValueError(f"tgate.dir.{lid} has {cols} rows, expected n_gates*hc={n_gates * hc}")
+                for g_idx in range(n_gates):
+                    if (g_idx, lid) in explicit_pg_dirs:
+                        continue
+                    g_cfg = gates_list[g_idx] if (g_idx < len(gates_list) and isinstance(gates_list[g_idx], dict)) else {}
+                    glr = g_cfg.get("layer_range") if isinstance(g_cfg.get("layer_range"), list) else None
+                    glo = int(glr[0]) if (glr and len(glr) == 2) else def_lo
+                    ghi = int(glr[1]) if (glr and len(glr) == 2) else def_hi
+                    if glo <= lid <= ghi:
+                        off_b = g_idx * slice_bytes
+                        ocast_tensors[f"tgate.dir.g{g_idx}.{lid}"] = ((hc, E), raw[off_b : off_b + slice_bytes])
+    except Exception as exc:
+        print(f"FAIL: {in_gguf}: {exc}", file=sys.stderr)
+        return 1
+
+    if dir_layers and "layer_range" not in pol:
+        pol["layer_range"] = [min(dir_layers), max(dir_layers)]
+
+    if n_gates > 0 and isinstance(tg_obj, dict):
+        tg_obj.setdefault("k_protos", 1)
+        gate_layers = [
+            int(g["gate_layer"])
+            for g in gates_list
+            if isinstance(g, dict) and isinstance(g.get("gate_layer"), (int, float))
+        ]
+        if gate_layers and "gate_layer" not in tg_obj:
+            tg_obj["gate_layer"] = min(gate_layers)
+        pol["token_gates"] = tg_obj
+
+    flags = 0
+    default_prof = str(args.default_profile or pol.get("default_profile") or "quality")
+    if mode == "cast" and not args.no_default_profiles and not isinstance(pol.get("profiles"), dict):
+        profiles, auto_select = _build_default_profiles(cast_obj, default_prof)
+        pol["profiles"] = profiles
+        pol["auto_select"] = auto_select
+        pol["default_profile"] = default_prof
+    if isinstance(pol.get("profiles"), dict) and pol["profiles"]:
+        flags |= OCAST_FLAG_MULTI_PROFILE
+
+    has_v2 = any(
+        isinstance(cast_obj, dict) and cast_obj.get(k) is not None
+        for k in ("think_exit_by_route", "temp_alpha_scaling", "entropy_backoff", "multi_stream_ttc")
+    )
+    ver = OCAST_VERSION_V2 if has_v2 else OCAST_VERSION
+    if ver >= OCAST_VERSION_V2:
+        flags |= OCAST_FLAG_V2_EXT
+
+    try:
+        recheck = _write_ocast_container(out_ocast, pol, ocast_tensors, version=ver, flags=flags)
+    except Exception as exc:
+        print(f"FAIL: writing {out_ocast}: {exc}", file=sys.stderr)
+        return 1
+
+    if recheck.errors:
+        print(f"FAIL: generated {out_ocast} failed self-verification: {recheck.errors}", file=sys.stderr)
+        return 1
+
+    print(
+        f"OK: converted {in_gguf} -> {out_ocast} "
+        f"(v{recheck.version}, arch={pol.get('arch_hint') or '<none>'}, hc={hc}, E={E}, "
+        f"routes={n_routes}, experts={n_experts}, gates={n_gates}, "
+        f"{recheck.tensor_count} tensors, {recheck.file_size:,} bytes, sha256={recheck.sha256_actual[:16]}...)"
+    )
+
+    if args.emit_shim:
+        shim_ns = argparse.Namespace(file=str(out_ocast), output=str(args.emit_shim))
+        return cmd_emit_shim(shim_ns)
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(prog="ocast_cli.py", description="Inspect, verify, and configure .ocast v1/v2 bundles.")
+    ap = argparse.ArgumentParser(prog="ocast_cli.py", description="Inspect, verify, convert, and configure .ocast v1/v2 bundles.")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p_ins = sub.add_parser("inspect", help="Inspect header, flags, policy summary, and tensor table")
@@ -751,7 +1359,18 @@ def main(argv: list[str] | None = None) -> int:
     p_prof.add_argument("-o", "--output", required=True, help="Output .ocast file path")
     p_prof.set_defaults(func=cmd_set_default_profile)
 
-    p_shim = sub.add_parser("emit-shim", help="Generate Stock Radiance 2.7.0 GGUF+JSON shim for out-of-tree OPENCAST_BUNDLE execution")
+    p_conv = sub.add_parser("from-gguf", help="Losslessly convert a CAST v3 GGUF+JSON bundle into a .ocast container")
+    p_conv.add_argument("gguf", help="Input CAST v3 .gguf file")
+    p_conv.add_argument("-j", "--json", default="", help="Optional sidecar .json path (default: <gguf>.json)")
+    p_conv.add_argument("-o", "--output", required=True, help="Output .ocast file path")
+    p_conv.add_argument("--arch-hint", default="", help="Override arch_hint (default: from JSON or GGUF controlvector.model_hint)")
+    p_conv.add_argument("--hc", type=int, default=None, help="Override hyper-connection stream count (1 or 4)")
+    p_conv.add_argument("--default-profile", default="quality", help="Default multi-profile name (default: quality)")
+    p_conv.add_argument("--no-default-profiles", action="store_true", help="Do not inject default quality/fast/agentic-safe profiles")
+    p_conv.add_argument("--emit-shim", default="", help="Optionally also emit Stock Radiance GGUF+JSON shim to this .gguf path")
+    p_conv.set_defaults(func=cmd_from_gguf)
+
+    p_shim = sub.add_parser("emit-shim", help="Generate Stock Radiance 2.7.0+ GGUF+JSON shim for out-of-tree OPENCAST_BUNDLE execution")
     p_shim.add_argument("file", help="Input .ocast file")
     p_shim.add_argument("-o", "--output", required=True, help="Output .gguf shim path (also writes matching .json)")
     p_shim.set_defaults(func=cmd_emit_shim)

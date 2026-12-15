@@ -210,6 +210,7 @@ struct BundlePolicy {
     std::string                      mode = "cast";
     std::string                      arch_hint;
     int64_t                          hc = 1;
+    bool                             has_explicit_hc = false;
     float                            scale = 1.0f;
     int32_t                          layer_first = 0;
     int32_t                          layer_last  = -1;

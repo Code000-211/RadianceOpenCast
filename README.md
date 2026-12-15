@@ -40,7 +40,11 @@ This produces `build/opencast.so`, the standalone TTC proxy `build/ocast-ttc-pro
 2. Generate the lightweight Stock Radiance GGUF+JSON shim from your `.ocast` bundle (this tells stock Radiance to schedule the CAST/token-gate ops in the graph while `opencast.so` uploads and runs the full CAST v6.3 tensors and per-route `think_exit_by_route` budgets on GPU):
 
 ```bash
+# Native CAST v4 .ocast bundle -> Stock Radiance GGUF+JSON shim:
 python3 python/ocast_cli.py emit-shim control-vector.ocast -o control-vector.shim.gguf
+
+# Or losslessly convert a CAST v3 GGUF+JSON bundle (qfn / 27b / inkling / etc.) to .ocast + shim in one step:
+python3 python/ocast_cli.py from-gguf control-vector.gguf -o control-vector.ocast --emit-shim control-vector.shim.gguf
 ```
 
 3. Configure `opencast` directly in `serve.yaml` via Radiance's native `plugin-options:` (including the optional embedded Multi-Stream TTC Gateway on `ttc-port: 8081` fronting Radiance's internal `backend: 127.0.0.1:8080`):

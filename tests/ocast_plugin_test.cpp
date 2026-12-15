@@ -1373,7 +1373,7 @@ void test_v63_plugin_options_abi() {
     if (info_fn) {
         const RadPluginInfo* info = info_fn();
         CHECK(info != nullptr);
-        if (info) CHECK(std::strcmp(info->version, "6.3.0") == 0);
+        if (info) CHECK(std::strcmp(info->version, "6.3.1") == 0);
     }
     if (opt_n_fn && opt_at) {
         CHECK(opt_n_fn() == 5);
@@ -1943,6 +1943,39 @@ void test_v63_ttc_helpers_and_gateway_e2e() {
     if (mock_srv.joinable()) mock_srv.join();
 }
 
+void test_v631_v3_derived_hc_inference() {
+    std::string err;
+    ocast::BundleFile bf;
+
+    /* 1. v3-derived qfn-style bundle: policy JSON omits `"hc"`, `router.mu` is (4, 16), `tgate.mu` is (3, 4, 16). */
+    std::vector<std::pair<std::string, std::pair<std::vector<uint32_t>, std::vector<float>>>> ts_hc4 = {
+        { "router.mu", { { 4u, 16u }, std::vector<float>(64, 0.25f) } },
+        { "tgate.mu",  { { 3u, 4u, 16u }, std::vector<float>(192, 0.5f) } },
+    };
+    const char* pol_no_hc = R"({"mode":"cast","scale":1.0,"token_gates":{"scale":1.0,"gates":[{"name":"g0"},{"name":"g1"},{"name":"g2"}]}})";
+    auto b_hc4 = build_ocast(pol_no_hc, ts_hc4);
+    CHECK(ocast::parse_bytes(b_hc4, "v3_qfn.ocast", &bf, &err) == 0);
+    CHECK(!bf.policy.has_explicit_hc);
+    CHECK(bf.policy.hc == 4);
+
+    /* 2. v3-derived 27b/inkling-style 2D `tgate.mu` (3, 16) with no `"hc"` and no `router.mu`: infers `hc == 1` (not 3!). */
+    std::vector<std::pair<std::string, std::pair<std::vector<uint32_t>, std::vector<float>>>> ts_tg_hc1 = {
+        { "tgate.mu", { { 3u, 16u }, std::vector<float>(48, 0.1f) } },
+    };
+    auto b_hc1 = build_ocast(pol_no_hc, ts_tg_hc1);
+    CHECK(ocast::parse_bytes(b_hc1, "v3_27b_tg.ocast", &bf, &err) == 0);
+    CHECK(!bf.policy.has_explicit_hc);
+    CHECK(bf.policy.hc == 1);
+
+    /* 3. Token-gate-only 2D `tgate.mu` (12, 16) with 3 gates and no `"hc"`: infers `hc == 4` (12 / 3). */
+    std::vector<std::pair<std::string, std::pair<std::vector<uint32_t>, std::vector<float>>>> ts_tg_hc4 = {
+        { "tgate.mu", { { 12u, 16u }, std::vector<float>(192, 0.1f) } },
+    };
+    auto b_tg_hc4 = build_ocast(pol_no_hc, ts_tg_hc4);
+    CHECK(ocast::parse_bytes(b_tg_hc4, "v3_hy4_tg.ocast", &bf, &err) == 0);
+    CHECK(bf.policy.hc == 4);
+}
+
 }  /* namespace */
 
 int main(int argc, char** argv) {
@@ -1961,6 +1994,7 @@ int main(int argc, char** argv) {
     test_v63_plugin_options_abi();
     test_v63_think_exit_by_route_and_judge_pin();
     test_v63_ttc_helpers_and_gateway_e2e();
+    test_v631_v3_derived_hc_inference();
 
     if (argc > 1 && argv[1] && argv[1][0]) {
         test_multiband_bundle_and_device_schedule(argv[1]);

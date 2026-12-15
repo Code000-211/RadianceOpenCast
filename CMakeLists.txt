@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(RadianceOpenCast VERSION 6.3.0 LANGUAGES CXX)
+project(RadianceOpenCast VERSION 6.3.1 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -158,4 +158,12 @@ if(OPENCAST_BUILD_TESTS)
   target_compile_options(ocast_plugin_test PRIVATE -ffp-contract=off)
   add_dependencies(ocast_plugin_test opencast)
   add_test(NAME ocast_plugin_test COMMAND ocast_plugin_test)
+
+  find_package(Python3 COMPONENTS Interpreter QUIET)
+  if(Python3_Interpreter_FOUND)
+    add_test(
+      NAME ocast_cli_test
+      COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_ocast_cli.py -v
+    )
+  endif()
 endif()
