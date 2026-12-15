@@ -375,7 +375,7 @@ static void steer_lowrank_f64(double* hv, int64_t n,
     if (eff_a == 0.0) {
         if (rho != 1.0) {
             for (int64_t i = 0; i < n; ++i) hv[i] *= rho;
-            *modified = true;
+            if (modified) *modified = true;
         }
         return;
     }
@@ -408,7 +408,7 @@ static void steer_lowrank_f64(double* hv, int64_t n,
     if (!std::isfinite(ss_d) || ss_d <= 1e-12) {
         if (rho != 1.0) {
             for (int64_t i = 0; i < n; ++i) hv[i] *= rho;
-            *modified = true;
+            if (modified) *modified = true;
         }
         return;
     }
@@ -430,7 +430,7 @@ static void steer_lowrank_f64(double* hv, int64_t n,
     const double g_scale = rho * (L_h / L_tmp);
     if (!std::isfinite(g_scale)) return;
     for (int64_t i = 0; i < n; ++i) hv[i] = (hv[i] + step * dh[(size_t)i]) * g_scale;
-    *modified = true;
+    if (modified) *modified = true;
 }
 
 }  // namespace
@@ -450,13 +450,14 @@ extern "C" int ocast_hc_cast_route_host(const RadArgs* a, RadStream) {
         on->dtype != RAD_I32 || seq_route->dtype != RAD_I32)
         return RAD_E_INVAL;
 
+    const auto* bi = static_cast<const ocast::BoundOpInstance*>(a->instance);
     const int64_t n          = p_int(a, "n", 0);
     const int64_t hc         = p_int(a, "hc", 0);
     const int64_t n_routes   = p_int(a, "n_routes", 0);
     const int64_t max_slots  = p_int(a, "max_slots", 0);
-    const double  min_margin = p_f64(a, "min_margin", 0.0);
-    const int64_t ood_rank   = p_int(a, "ood_rank", 0);
-    const double  ood_max    = p_f64(a, "ood_max_dist", -1.0);
+    const double  min_margin = (bi && bi->d_rtbl) ? (double)bi->min_margin   : p_f64(a, "min_margin", 0.0);
+    const int64_t ood_rank   = (bi && bi->d_rtbl) ? (int64_t)bi->ood_rank    : p_int(a, "ood_rank", 0);
+    const double  ood_max    = (bi && bi->d_rtbl) ? (double)bi->ood_max_dist : p_f64(a, "ood_max_dist", -1.0);
     const int64_t ood_norm   = p_int(a, "ood_norm", 1);
     if (n <= 0 || hc < 1 || n_routes < 1 || n_routes > 16 || max_slots < 1)
         return RAD_E_SHAPE;
@@ -464,18 +465,22 @@ extern "C" int ocast_hc_cast_route_host(const RadArgs* a, RadStream) {
     const int64_t hn   = hc * n;
     const int64_t rows = rows_of(h, hn);
     const int64_t hrow = row_pitch(h, hn);
-    if (rows <= 0 || t_numel(rtbl) < (1 + n_routes) * hn + n_routes ||
-        t_numel(on) < rows || t_numel(seq_route) < max_slots)
+    if (rows <= 0 || t_numel(on) < rows || t_numel(seq_route) < max_slots)
         return RAD_E_SHAPE;
-    if (ood_basis && ood_rank > 0 && t_numel(ood_basis) < ood_rank * hn) return RAD_E_SHAPE;
-    if (ood_inv_std && t_numel(ood_inv_std) < hn) return RAD_E_SHAPE;
+    if (!bi || !bi->d_rtbl) {
+        if (t_numel(rtbl) < (1 + n_routes) * hn + n_routes) return RAD_E_SHAPE;
+        if (ood_basis && ood_rank > 0 && t_numel(ood_basis) < ood_rank * hn) return RAD_E_SHAPE;
+        if (ood_inv_std && t_numel(ood_inv_std) < hn) return RAD_E_SHAPE;
+    }
     if (trace_out && t_numel(trace_out) < max_slots * 6) return RAD_E_SHAPE;
 
-    const float*   rt = static_cast<const float*>(rtbl->data);
+    const float*   rt = (bi && bi->d_rtbl) ? bi->d_rtbl : static_cast<const float*>(rtbl->data);
     const int32_t* of = static_cast<const int32_t*>(on->data);
     int32_t*       sr = static_cast<int32_t*>(seq_route->data);
-    const float*   ob = ood_basis ? static_cast<const float*>(ood_basis->data) : nullptr;
-    const float*   os = ood_inv_std ? static_cast<const float*>(ood_inv_std->data) : nullptr;
+    const float*   ob = (bi && bi->d_rtbl) ? bi->d_ood_basis
+                                           : (ood_basis ? static_cast<const float*>(ood_basis->data) : nullptr);
+    const float*   os = (bi && bi->d_rtbl) ? bi->d_ood_inv_std
+                                           : (ood_inv_std ? static_cast<const float*>(ood_inv_std->data) : nullptr);
     float*         tr = trace_out ? static_cast<float*>(trace_out->data) : nullptr;
 
     /* Sequential forward pass guarantees deterministic last-row-wins per slot. */
@@ -690,13 +695,14 @@ extern "C" int ocast_hc_token_gate_eval_host(const RadArgs* a, RadStream) {
         gcfg->dtype != RAD_F32 || on->dtype != RAD_I32 || row_gates->dtype != RAD_F32)
         return RAD_E_INVAL;
 
+    const auto* bi = static_cast<const ocast::BoundOpInstance*>(a->instance);
     const int64_t n               = p_int(a, "n", 0);
     const int64_t hc              = p_int(a, "hc", 0);
     const int64_t n_gates         = p_int(a, "n_gates", 0);
     const int32_t eval_mask       = (int32_t)p_int(a, "eval_mask", -1);
     const int32_t raw_mode        = (int32_t)p_int(a, "raw_mode", 0);
-    const int64_t k_protos        = p_int(a, "k_protos", 1);
-    const int32_t stream_mean_cos = (int32_t)p_int(a, "stream_mean_cos", 0);
+    const int64_t k_protos        = (bi && bi->d_gtbl) ? (int64_t)bi->k_protos        : p_int(a, "k_protos", 1);
+    const int32_t stream_mean_cos = (bi && bi->d_gtbl) ? (int32_t)bi->stream_mean_cos : (int32_t)p_int(a, "stream_mean_cos", 0);
     if (n <= 0 || hc < 1 || n_gates < 1 || n_gates > RAD_CONTROL_VECTOR_MAX_TOKEN_GATES ||
         k_protos < 1 || k_protos > kMaxProtos)
         return RAD_E_SHAPE;
@@ -705,12 +711,15 @@ extern "C" int ocast_hc_token_gate_eval_host(const RadArgs* a, RadStream) {
     const int64_t rows  = rows_of(h, hn);
     const int64_t hrow  = row_pitch(h, hn);
     const int64_t rgrow = row_pitch(row_gates, n_gates);
-    if (rows <= 0 || t_numel(gtbl) < (1 + k_protos) * n_gates * hn ||
-        t_numel(gcfg) < n_gates * 5 || t_numel(on) < rows || t_numel(row_gates) < rows * n_gates)
+    if (rows <= 0 || t_numel(on) < rows || t_numel(row_gates) < rows * n_gates)
         return RAD_E_SHAPE;
+    if (!bi || !bi->d_gtbl) {
+        if (t_numel(gtbl) < (1 + k_protos) * n_gates * hn || t_numel(gcfg) < n_gates * 5)
+            return RAD_E_SHAPE;
+    }
 
-    const float*   gt  = static_cast<const float*>(gtbl->data);
-    const float*   cfg = static_cast<const float*>(gcfg->data);
+    const float*   gt  = (bi && bi->d_gtbl) ? bi->d_gtbl : static_cast<const float*>(gtbl->data);
+    const float*   cfg = (bi && bi->d_gcfg) ? bi->d_gcfg : static_cast<const float*>(gcfg->data);
     const int32_t* of  = static_cast<const int32_t*>(on->data);
     float*         rg  = static_cast<float*>(row_gates->data);
     const auto*    bi  = static_cast<const ocast::BoundOpInstance*>(a->instance);

@@ -259,6 +259,34 @@ def parse_ocast_file(path: str | Path, *, check_finite: bool = True) -> ParsedOc
                 f"overlapping tensor payloads: '{prev_n}' [{prev_s}, {prev_e}) and '{cur_n}' [{cur_s}, {cur_e})"
             )
 
+    # Embedded policy bounds & finiteness sanity checks (when verifying)
+    if check_finite and isinstance(policy, dict) and policy:
+        hc_val = policy.get("hc", 1)
+        if not isinstance(hc_val, int) or isinstance(hc_val, bool) or not (1 <= hc_val <= 64):
+            errors.append(f"policy hc ({hc_val!r}) out of range [1, 64]")
+        sc_val = policy.get("scale", 1.0)
+        if not isinstance(sc_val, (int, float)) or isinstance(sc_val, bool) or not math.isfinite(float(sc_val)):
+            errors.append(f"policy scale ({sc_val!r}) must be finite")
+        cast_p = policy.get("cast")
+        if isinstance(cast_p, dict):
+            for fname, lo, hi in (("n_routes", 0, 16), ("n_experts", 0, 16), ("low_rank_rank", 0, 8), ("ood_rank", 0, 256)):
+                if fname in cast_p:
+                    v = cast_p[fname]
+                    if not isinstance(v, int) or isinstance(v, bool) or not (lo <= v <= hi):
+                        errors.append(f"policy cast.{fname} ({v!r}) out of range [{lo}, {hi}]")
+            n_exp = cast_p.get("n_experts")
+            if isinstance(n_exp, int) and isinstance(cast_p.get("route_map"), list):
+                for ri, row in enumerate(cast_p["route_map"]):
+                    if isinstance(row, list):
+                        for ci, ex in enumerate(row):
+                            if isinstance(ex, int) and (ex < -1 or ex >= n_exp):
+                                errors.append(f"policy cast.route_map[{ri}][{ci}]={ex} out of [-1, {n_exp})")
+        tg_p = policy.get("token_gates")
+        if isinstance(tg_p, dict) and "k_protos" in tg_p:
+            kp = tg_p["k_protos"]
+            if not isinstance(kp, int) or isinstance(kp, bool) or not (1 <= kp <= 8):
+                errors.append(f"policy token_gates.k_protos ({kp!r}) out of range [1, 8]")
+
     return ParsedOcast(
         file_size=file_size,
         version=version,
@@ -531,9 +559,16 @@ def cmd_emit_shim(args: argparse.Namespace) -> int:
     gguf_tensors: list[tuple[str, tuple[int, ...], bytes]] = []
 
     def _raw_f32(t: TensorEntry) -> bytes:
-        if t.dtype_code != 0:
-            raise ValueError(f"emit-shim currently expects F32 tensors, got {t.dtype_name} for {t.name}")
-        return raw_in[t.data_offset : t.data_offset + t.byte_size]
+        raw_slice = raw_in[t.data_offset : t.data_offset + t.byte_size]
+        if t.dtype_code == 0:  # F32
+            return raw_slice
+        if t.dtype_code == 1:  # F16 -> F32
+            vals = struct.unpack(f"<{len(raw_slice) // 2}e", raw_slice)
+            return struct.pack(f"<{len(vals)}f", *vals)
+        if t.dtype_code == 2:  # BF16 -> F32
+            u16s = struct.unpack(f"<{len(raw_slice) // 2}H", raw_slice)
+            return struct.pack(f"<{len(u16s)}I", *(u << 16 for u in u16s))
+        raise ValueError(f"emit-shim: unsupported dtype {t.dtype_name} for {t.name}")
 
     def _gguf_ne_2d(dims: tuple[int, ...]) -> tuple[int, ...]:
         """Flatten C-order [outer..., E] to GGUF 1D (E,) or 2D (E, prod(outer...)).
