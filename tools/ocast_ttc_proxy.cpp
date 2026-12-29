@@ -49,6 +49,9 @@ void print_usage(const char* prog) {
 }  /* namespace */
 
 int main(int argc, char** argv) {
+#ifdef SIGPIPE
+    std::signal(SIGPIPE, SIG_IGN);
+#endif
     std::string bundle_path;
     std::string live_ctrl_path;
     bool v7_proxy_only = false;

@@ -10,13 +10,15 @@ This file gives coding agents and engineers the exact architecture, binary roles
 
 | Artifact | Source | Purpose | Bundle Format |
 | :--- | :--- | :--- | :--- |
-| **`opencast_tap.so`** *(NEW in v7.0)* | `src/opencast_tap_v4.hip` + `src/ocrv_protocol.h` | Universal Radiance ABI-53 kernel-wrapping GPU steering plugin (`wres` + MoE hooks). Works on **any** model (including `nemochonk-nano-95b-v1-next`, `hc_streams=3`) without requiring Radiance to schedule `hc_cast_*` ops. | `.ocrv` pack + 32 KB `live_ctrl.bin` |
+| **`opencast_tap.so`** *(NEW in v7.0, ROCm/HIP)* | `src/opencast_tap_v4.hip` (protocol mirrors `src/ocrv_protocol.h`) | Radiance ABI-53 kernel-wrapping GPU steering plugin for `wres` + MoE router ops (wraps `libr4d_nemochonk.so` via `OPENCAST_REAL_NEMO_SO`, supporting `nemochonk-nano-95b-v1-next` `hc_streams=3` and compatible `wres` models) without requiring Radiance to schedule `hc_cast_*` ops. | `.ocrv` pack + 32 KB `live_ctrl.bin` |
 | **`opencast.so`** | `src/opencast_plugin.cpp`, `src/opencast_hip.hip`, `src/opencast_host.cpp`, `src/ocast_loader.cpp`, `src/exports.cpp` | Official Radiance CAST op-schema kernel plugin (`hc_cast_route`, `hc_cast_add`, `hc_token_gate_*`, `r4d_cast_think_exit_bias`, `v6.5.1` dual-depth early prefill probe). | `.ocast` v1/v2/v3 + GGUF shim |
 | **`ocast-ttc-proxy`** | `tools/ocast_ttc_proxy.cpp` + `src/ocast_v7_gateway.cpp` + `src/ocast_ttc_gateway.cpp` | Zero-dependency C++17 drop-in OpenAI HTTP/SSE proxy with **two modes**: (1) **v7.0 System-1 Live Gateway** (`--live-ctrl`) and (2) **Classic Multi-Stream TTC Gateway** (`--bundle`). | `live_ctrl.bin` *(v7)* or `.ocast` *(classic)* |
 
 ### Decision Rule: Which stack should an agent choose?
 - If the model uses a **Protocol v4 `.ocrv` + `live_ctrl_*.bin` bundle** (e.g., `nemochonk-nano-95b-v1-next`):
-  - Load **`opencast_tap.so`** in Radiance (`kernels: "opencast_tap,libr4d_heph,libr4d,..."`), set `OPENCAST_ROUTER_PACK` + `OPENCAST_LIVE_CTRL`.
+  - Build on a ROCm/HIP host (`-DOPENCAST_GPU_TARGETS=gfx1201`), copy `build/opencast_tap.so` to `$RADIANCE_HOME/kernels/`.
+  - Load **`opencast_tap.so`** in Radiance (`kernels: "opencast_tap,libr4d_heph,libr4d,..."`), and set **`OPENCAST_REAL_NEMO_SO`** (default `/plugins/kernels/libr4d_nemochonk.so`), **`OPENCAST_ROUTER_PACK`**, and **`OPENCAST_LIVE_CTRL`**.
+  - Optional `opencast_tap.so` env vars: `OPENCAST_LIVE_TELEM`, `OPENCAST_PACK_SWAP_PATH`, `OPENCAST_HC_STREAMS`, `OPENCAST_CAP_ALPHA`, `OPENCAST_BRAKE_ALPHA`, `OPENCAST_REP_ALPHA`, `OPENCAST_REP_COS`, `OPENCAST_REP_STREAK`, `OPENCAST_GEN_START`, `OPENCAST_GEN_FULL`, `OPENCAST_OOD_MULT`.
   - Front Radiance with **`ocast-ttc-proxy --live-ctrl <live_ctrl.bin> --listen 127.0.0.1:8200 --backend 127.0.0.1:8098`**.
   - Point OpenAI clients / benchmarks at **`http://127.0.0.1:8200/v1`**.
 - If the model uses a **`.ocast` v1/v2/v3 bundle** (e.g., Qwen4, Gemma4, HY4):

@@ -135,8 +135,11 @@ else()
   target_compile_options(opencast PRIVATE -ffp-contract=off -Wall -Wextra)
 endif()
 
-# 3b. Build the universal Protocol v4 OCRV kernel-wrapping plugin `opencast_tap.so` (HIP).
+# 3b. Build the Protocol v4 OCRV kernel-wrapping plugin `opencast_tap.so` (HIP).
 if(OPENCAST_HIP_ENABLED AND OPENCAST_BUILD_TAP)
+  if(NOT TARGET hip::host)
+    find_package(hip QUIET PATHS /opt/rocm /opt/rocm/lib/cmake/hip)
+  endif()
   add_library(opencast_tap MODULE ${CMAKE_CURRENT_SOURCE_DIR}/src/opencast_tap_v4.hip)
   set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/src/opencast_tap_v4.hip PROPERTIES LANGUAGE HIP)
   set_target_properties(opencast_tap PROPERTIES
@@ -155,8 +158,12 @@ if(OPENCAST_HIP_ENABLED AND OPENCAST_BUILD_TAP)
   if(TARGET hip::host)
     target_link_libraries(opencast_tap PRIVATE hip::host)
   endif()
-  target_compile_options(opencast_tap PRIVATE $<$<COMPILE_LANGUAGE:HIP>:--no-offload-compress>)
+  target_compile_options(opencast_tap PRIVATE
+    -ffp-contract=off
+    $<$<COMPILE_LANGUAGE:HIP>:--no-offload-compress>)
   target_link_options(opencast_tap PRIVATE $<$<LINK_LANGUAGE:HIP>:--no-offload-compress>)
+elseif(OPENCAST_BUILD_TAP)
+  message(STATUS "RadianceOpenCast: skipping opencast_tap.so (requires ROCm/HIP compiler; building host opencast.so + ocast-ttc-proxy)")
 endif()
 
 # 4. Standalone sidecar Gateway binary `ocast-ttc-proxy` (v7 Live System-1 + Classic Multi-Stream TTC).

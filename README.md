@@ -4,9 +4,9 @@ Standalone out-of-tree **OpenCAST v7.0** kernel plugins (`opencast.so` for `.oca
 
 ## What's New in `v7.0.0`
 
-- **Universal Protocol v4 `.ocrv` GPU Steering Plugin (`opencast_tap.so`, `src/opencast_tap_v4.hip`, `src/ocrv_protocol.h`):**
-  - Works on **any** Radiance model (including `nemochonk-nano-95b-v1-next` with `hc_streams=3` and standard 1-stream models) via AQL-graph-invariant kernel wrapping (`wres` + MoE router hooks) with **zero base-weight modifications**.
-  - **18-Bank `.ocrv` Pack + 32 KB `LiveCtrlBlock` (`live_ctrl.bin`):** Zero-reload `< 2 ms` hot-swap, **40-Output Continuous Dynamic Mid-Decode Controller (`alpha_head` + `meta_head`)**, **`H1 MuDec-OOD` Gate**, **Thinking Brake (`B4`) + Loop Escape (`B5`)**, and atomic per-request **`RequestPolicyQueue[16]`** GPU batch isolation.
+- **Protocol v4 `.ocrv` GPU Steering Plugin (`opencast_tap.so`, `src/opencast_tap_v4.hip`, `src/ocrv_protocol.h`):**
+  - Built when ROCm/HIP is available (`-DOPENCAST_BUILD_TAP=ON -DOPENCAST_GPU_TARGETS=gfx1201`). Wraps Radiance `wres` + MoE router kernels (`libr4d_nemochonk.so` via `OPENCAST_REAL_NEMO_SO`, supporting `nemochonk-nano-95b-v1-next` `hc_streams=3` and compatible `wres` models) with **zero base-weight modifications**.
+  - **18-Bank `.ocrv` Pack + 32 KB `LiveCtrlBlock` (`live_ctrl.bin`):** Zero-reload `~5 ms` hot-swap, **40-Output Continuous Dynamic Mid-Decode Controller (`alpha_head` + `meta_head`)**, **`H1 MuDec-OOD` Gate**, **Thinking Brake (`B4`) + Loop Escape (`B5`)**, and atomic per-request **`RequestPolicyQueue[16]`** GPU batch isolation.
 - **Native Zero-Dependency C++17 System-1 Live Gateway (`ocast-ttc-proxy --live-ctrl <live_ctrl.bin>`, `src/ocast_v7_gateway.cpp`):**
   - **Drop-in OpenAI HTTP/SSE proxy** with zero Python dependencies!
   - **Full `--no-cap` (unlimited) support**, **Creative Stock-Bypass** (pins `master_enable=OFF` into `live_ctrl.bin`'s `RequestPolicyQueue[16]` on creative prose/poems/acrostics), **Unlimited Brake Ramp Scaling (`40k..72k`, `cap_decay 120k..160k`)**, **Cost-Aware DEER+EAT early exit** (`arXiv:2504.15895` + `2604.00018` + `2606.30852`), **`s1` Budget Forcing** on capped requests (`arXiv:2501.19393`), and **15s SSE Keepalives**.
@@ -22,7 +22,17 @@ Standalone out-of-tree **OpenCAST v7.0** kernel plugins (`opencast.so` for `.oca
 
 ### Quickstart: Protocol v4 `.ocrv` + System-1 Proxy (`v7.0.0`, Zero Python)
 
-1. **Configure Radiance (`serve.yaml`)** to load `opencast_tap` ahead of `libr4d*` (and keep `tp-wire: exact` + `kv-cache-dtype: bf16` for lossless accuracy):
+1. **Build `opencast_tap.so` (requires ROCm/HIP) and `ocast-ttc-proxy`, then install `opencast_tap.so` into your Radiance `kernels/` directory:**
+
+```bash
+cmake -B build -DCMAKE_BUILD_TYPE=Release \
+  -Dradiance_DIR=/path/to/radiance/build/lib/cmake/radiance \
+  -DOPENCAST_GPU_TARGETS=gfx1201   # match your AMD GPU arch (e.g. gfx1100, gfx1201)
+cmake --build build -j
+cp build/opencast_tap.so "$RADIANCE_HOME/kernels/opencast_tap.so"
+```
+
+2. **Configure Radiance (`serve.yaml`)** to load `opencast_tap` ahead of `libr4d*` (do not also list `libr4d_nemochonk` separately — `opencast_tap` wraps it via `OPENCAST_REAL_NEMO_SO`; keep `tp-wire: exact` + `kv-cache-dtype: bf16` for lossless accuracy):
 
 ```yaml
 server:
@@ -31,29 +41,30 @@ server:
   kernels: "opencast_tap,libr4d_heph,libr4d,libgeneric,libavx,ktqi,spechub"
 ```
 
-2. **Start Radiance** with your `.ocrv` vector pack and a writable 32 KB `live_ctrl.bin` path:
+3. **Start Radiance** with your `.ocrv` vector pack, the path to your wrapped `libr4d_nemochonk.so`, and a writable per-user 32 KB `live_ctrl.bin` path:
 
 ```bash
-cp live_ctrl_03da00.bin /tmp/live_ctrl.bin
+cp live_ctrl_03da00.bin /tmp/live_ctrl_${USER}.bin
+export OPENCAST_REAL_NEMO_SO="$RADIANCE_HOME/kernels/libr4d_nemochonk.so"   # default: /plugins/kernels/libr4d_nemochonk.so
 export OPENCAST_ROUTER_PACK=/path/to/nemochonk-nano-95b-v1-next-18bank.ocrv
-export OPENCAST_LIVE_CTRL=/tmp/live_ctrl.bin
+export OPENCAST_LIVE_CTRL=/tmp/live_ctrl_${USER}.bin
 radiance --config serve.yaml
 ```
 
-3. **Start the zero-dependency C++17 System-1 Proxy** pointing at the **exact same** `live_ctrl.bin`:
+4. **Start the zero-dependency C++17 System-1 Proxy** pointing at the **exact same** `live_ctrl.bin`:
 
 ```bash
 ./build/ocast-ttc-proxy \
-  --live-ctrl /tmp/live_ctrl.bin \
+  --live-ctrl /tmp/live_ctrl_${USER}.bin \
   --model nemochonk-nano-95b-v1-next \
   --listen 127.0.0.1:8200 \
   --backend 127.0.0.1:8098
 ```
 
-4. **Point any OpenAI client or benchmark at `http://127.0.0.1:8200/v1`:**
+5. **Point any OpenAI client or benchmark at `http://127.0.0.1:8200/v1`:**
    - **Unlimited (`--no-cap`) requests** automatically scale GPU brake ramps (`40k..72k`, `cap_decay 120k..160k`), keep **`Cost-Aware DEER+EAT`** and **`Creative Stock-Bypass`** active, and emit **15-second SSE keepalives** so long reasoning traces never time out.
    - **Capped requests (`max_tokens >= 4096`)** also enable **`s1` Budget Forcing** at 84% thinking budget to prevent mid-thought cutoffs.
-   - **Per-request GPU batch isolation:** Each request atomically enqueues its policy into `live_ctrl.bin`'s `RequestPolicyQueue[16]` (`< 2 ms` watcher thread), so creative prompts run pure Stock (`master_enable=OFF`) without affecting concurrent coding/math requests in the same GPU batch.
+   - **Per-request GPU batch isolation:** Each request atomically enqueues its policy into `live_ctrl.bin`'s `RequestPolicyQueue[16]` (`~5 ms` watcher thread), so creative prompts run pure Stock (`master_enable=OFF`) without affecting concurrent coding/math requests in the same GPU batch.
    - **Live health & stats:** `curl http://127.0.0.1:8200/health`
    - **Toggle flags:** `--no-deer`, `--no-s1`, `--no-creative-bypass`, or `--v7-proxy-only` (run DEER+EAT/s1 without `live_ctrl.bin` IPC).
 
@@ -101,12 +112,12 @@ cmake --build build -j
 ctest --test-dir build --output-on-failure
 ```
 
-This produces `build/opencast.so`, the standalone TTC proxy `build/ocast-ttc-proxy`, and the test binary `build/ocast_plugin_test`.
+This produces `build/opencast.so`, `build/opencast_tap.so` (when ROCm/HIP is available), the standalone TTC/System-1 proxy `build/ocast-ttc-proxy`, and the test binary `build/ocast_plugin_test`.
 
-## Drop-In Usage with Unmodified Stock Radiance 2.7.0 – 2.9.0+
+## Drop-In Usage with Unmodified Stock Radiance 2.7.0 – 2.13.0+
 
 1. Copy `build/opencast.so` into your Radiance `kernels/` directory (e.g., `$RADIANCE_HOME/kernels/opencast.so`).
-2. Generate the lightweight Stock Radiance GGUF+JSON shim from your `.ocast` bundle (this tells stock Radiance to schedule the CAST/token-gate ops in the graph while `opencast.so` uploads and runs the full CAST v6.4 tensors and per-route `think_exit_by_route` budgets on GPU):
+2. Generate the lightweight Stock Radiance GGUF+JSON shim from your `.ocast` bundle (this tells stock Radiance to schedule the CAST/token-gate ops in the graph while `opencast.so` uploads and runs the full CAST v6.5.1 tensors and per-route `think_exit_by_route` budgets on GPU):
 
 ```bash
 # Native CAST v4 .ocast bundle -> Stock Radiance GGUF+JSON shim:

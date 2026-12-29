@@ -5,7 +5,9 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <climits>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -25,6 +27,7 @@
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
 
@@ -53,11 +56,95 @@ std::string trim_ws(std::string_view sv) {
     return std::string(sv.substr(a, b - a));
 }
 
-bool contains_any(const std::string& hay, std::initializer_list<const char*> needles) {
-    for (const char* nd : needles) {
-        if (hay.find(nd) != std::string::npos) return true;
+bool is_word_char(unsigned char c) {
+    return std::isalnum(c) != 0 || c == '_';
+}
+
+/* Word-boundary aware match for alphanumeric tokens (prevents "arc" matching "search"
+ * or "rust" matching "trust"); falls back to substring for punctuation tokens like "c++", "[[0". */
+bool contains_token(const std::string& hay, std::string_view needle) {
+    if (needle.empty()) return false;
+    const bool left_word  = is_word_char(static_cast<unsigned char>(needle.front()));
+    const bool right_word = is_word_char(static_cast<unsigned char>(needle.back()));
+    size_t pos = 0;
+    while ((pos = hay.find(needle, pos)) != std::string::npos) {
+        bool ok_l = !left_word || pos == 0 || !is_word_char(static_cast<unsigned char>(hay[pos - 1]));
+        size_t end = pos + needle.size();
+        bool ok_r = !right_word || end >= hay.size() || !is_word_char(static_cast<unsigned char>(hay[end]));
+        if (ok_l && ok_r) return true;
+        ++pos;
     }
     return false;
+}
+
+bool contains_any(const std::string& hay, std::initializer_list<const char*> needles) {
+    for (const char* nd : needles) {
+        if (contains_token(hay, nd)) return true;
+    }
+    return false;
+}
+
+/* Return a chunk length <= max_bytes that never splits a multi-byte UTF-8 sequence. */
+size_t utf8_safe_chunk_len(const std::string& s, size_t start, size_t max_bytes) {
+    size_t rem = s.size() - start;
+    if (rem <= max_bytes) return rem;
+    size_t end = start + max_bytes;
+    while (end > start && (static_cast<unsigned char>(s[end]) & 0xC0u) == 0x80u) {
+        --end;
+    }
+    return (end > start) ? (end - start) : max_bytes;
+}
+
+/* Anchored case-insensitive HTTP header lookup (matches full header name at line start). */
+bool find_http_header(const std::string& hdr_block, std::string_view name_lower, std::string* val_out) {
+    size_t pos = 0;
+    while (pos < hdr_block.size()) {
+        size_t eol = hdr_block.find("\r\n", pos);
+        if (eol == std::string::npos) eol = hdr_block.size();
+        std::string_view line(hdr_block.data() + pos, eol - pos);
+        size_t colon = line.find(':');
+        if (colon != std::string_view::npos) {
+            std::string key = to_lower_ascii(trim_ws(line.substr(0, colon)));
+            if (key == name_lower) {
+                if (val_out) *val_out = trim_ws(line.substr(colon + 1));
+                return true;
+            }
+        }
+        pos = (eol < hdr_block.size()) ? (eol + 2) : hdr_block.size();
+    }
+    return false;
+}
+
+/* Decode an HTTP/1.1 chunked request body incrementally. Returns:
+ *   1 = complete (decoded into *out), 0 = need more bytes, -1 = malformed/too large. */
+int decode_chunked_body(const std::string& raw, size_t start, size_t max_bytes, std::string* out) {
+    out->clear();
+    size_t pos = start;
+    while (true) {
+        size_t crlf = raw.find("\r\n", pos);
+        if (crlf == std::string::npos) return 0;
+        std::string hex_s = trim_ws(std::string_view(raw.data() + pos, crlf - pos));
+        size_t semi = hex_s.find(';');
+        if (semi != std::string::npos) hex_s = trim_ws(std::string_view(hex_s.data(), semi));
+        if (hex_s.empty()) return -1;
+        char* endp = nullptr;
+        errno = 0;
+        unsigned long long sz = std::strtoull(hex_s.c_str(), &endp, 16);
+        if (errno != 0 || endp != hex_s.c_str() + hex_s.size()) return -1;
+        pos = crlf + 2;
+        if (sz == 0) {
+            /* Expect trailing CRLF (or trailers ending in CRLFCRLF). */
+            if (pos + 2 <= raw.size() && raw[pos] == '\r' && raw[pos + 1] == '\n') return 1;
+            if (raw.find("\r\n\r\n", pos) != std::string::npos) return 1;
+            return 0;
+        }
+        if (sz > max_bytes || out->size() + static_cast<size_t>(sz) > max_bytes) return -1;
+        if (pos + static_cast<size_t>(sz) + 2 > raw.size()) return 0;
+        out->append(raw, pos, static_cast<size_t>(sz));
+        pos += static_cast<size_t>(sz);
+        if (raw[pos] != '\r' || raw[pos + 1] != '\n') return -1;
+        pos += 2;
+    }
 }
 
 std::string json_escape(std::string_view s) {
@@ -338,7 +425,7 @@ std::string build_upstream_body(
        << ",\"stream\":true"
        << ",\"stream_options\":{\"include_usage\":true}";
     if (has_seed) os << ",\"seed\":" << seed;
-    if (max_tokens >= 0) os << ",\"max_tokens\":" << std::max(32, max_tokens);
+    if (max_tokens >= 0) os << ",\"max_tokens\":" << std::max(1, max_tokens);
     if (!tools_raw.empty()) os << ",\"tools\":" << tools_raw;
     if (!reasoning_effort.empty()) os << ",\"reasoning_effort\":\"" << json_escape(reasoning_effort) << "\"";
     if (want_logprobs) {
@@ -442,7 +529,10 @@ PassResult stream_upstream_pass(
     int timeout_sec,
     int think_abort_at,        /* <0 disables s1 abort */
     bool enable_deer_trigger,
-    int deer_min_think_tok
+    int deer_min_think_tok,
+    int prior_think_tok,
+    const std::atomic<bool>* cancel_flag = nullptr,
+    const std::atomic<bool>* stop_flag = nullptr
 ) {
     PassResult pr;
     int fd = connect_tcp(host, port, timeout_sec);
@@ -522,7 +612,7 @@ PassResult stream_upstream_pass(
             recent_tail += r_tok;
             if (recent_tail.size() > 64) recent_tail = recent_tail.substr(recent_tail.size() - 64);
 
-            if (enable_deer_trigger && pr.think_tok_est >= deer_min_think_tok && pr.content.empty()) {
+            if (enable_deer_trigger && (prior_think_tok + pr.think_tok_est) >= deer_min_think_tok && pr.content.empty()) {
                 for (const char* m : kDeerMarkers) {
                     if (recent_tail.find(m) != std::string::npos) {
                         pr.abort_reason = "deer_probe";
@@ -541,7 +631,8 @@ PassResult stream_upstream_pass(
 
         if (!c_tok.empty()) {
             pr.content += c_tok;
-            pr.ans_tok_est += !lps.empty() ? static_cast<int>(lps.size()) : 1;
+            pr.ans_tok_est += !lps.empty() ? static_cast<int>(lps.size())
+                                           : std::max(1, static_cast<int>((c_tok.size() + 3) / 4));
             for (auto& it : lps) pr.ans_logprobs.push_back(std::move(it));
         }
 
@@ -550,7 +641,7 @@ PassResult stream_upstream_pass(
             for (const auto& tc : json_array_elements(tc_arr)) {
                 int idx = 0;
                 json_get_int(tc, "index", &idx);
-                if (idx < 0) idx = 0;
+                if (idx < 0 || idx >= 64) continue;
                 if (static_cast<size_t>(idx) >= tc_accum.size()) tc_accum.resize(static_cast<size_t>(idx) + 1);
                 std::string id_s, type_s, fn_raw, fn_name, fn_args;
                 if (json_get_string(tc, "id", &id_s) && !id_s.empty()) tc_accum[idx].id = id_s;
@@ -597,14 +688,26 @@ PassResult stream_upstream_pass(
                 if (crlf == std::string::npos) break;
                 std::string hex_s = trim_ws(chunk_raw.substr(0, crlf));
                 size_t semi = hex_s.find(';');
-                if (semi != std::string::npos) hex_s = hex_s.substr(0, semi);
+                if (semi != std::string::npos) hex_s = trim_ws(hex_s.substr(0, semi));
                 chunk_raw.erase(0, crlf + 2);
-                size_t sz = static_cast<size_t>(std::strtoull(hex_s.c_str(), nullptr, 16));
+                if (hex_s.empty()) {
+                    pr.error = "malformed upstream chunk header";
+                    aborted = true;
+                    break;
+                }
+                char* endp = nullptr;
+                errno = 0;
+                unsigned long long sz = std::strtoull(hex_s.c_str(), &endp, 16);
+                if (errno != 0 || endp != hex_s.c_str() + hex_s.size()) {
+                    pr.error = "malformed upstream chunk size";
+                    aborted = true;
+                    break;
+                }
                 if (sz == 0) {
                     chunk_eof = true;
                     break;
                 }
-                chunk_rem = sz;
+                chunk_rem = static_cast<size_t>(sz);
             }
             if (chunk_rem > 0) {
                 if (chunk_raw.empty()) break;
@@ -617,8 +720,29 @@ PassResult stream_upstream_pass(
         }
     };
 
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(std::max(1, timeout_sec));
     char rbuf[8192];
     while (!aborted && !chunk_eof) {
+        if ((cancel_flag && cancel_flag->load(std::memory_order_acquire)) ||
+            (stop_flag && stop_flag->load(std::memory_order_acquire))) {
+            pr.error = "request cancelled";
+            break;
+        }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            pr.error = "upstream recv timeout";
+            break;
+        }
+        struct pollfd pfd{};
+        pfd.fd     = fd;
+        pfd.events = POLLIN;
+        int prc = ::poll(&pfd, 1, 250);
+        if (prc < 0) {
+            if (errno == EINTR) continue;
+            pr.error = "upstream poll error";
+            break;
+        }
+        if (prc == 0) continue;
+
         ssize_t n = ::recv(fd, rbuf, sizeof(rbuf), 0);
         if (n < 0) {
             if (errno == EINTR) continue;
@@ -628,21 +752,45 @@ PassResult stream_upstream_pass(
         if (n == 0) break;
         if (!headers_done) {
             buf.append(rbuf, static_cast<size_t>(n));
-            size_t hend = buf.find("\r\n\r\n");
-            if (hend != std::string::npos) {
+            while (!headers_done) {
+                size_t hend = buf.find("\r\n\r\n");
+                if (hend == std::string::npos) break;
                 std::string hdrs = buf.substr(0, hend);
-                size_t sp1 = hdrs.find(' ');
-                if (sp1 != std::string::npos) http_status = std::atoi(hdrs.c_str() + sp1 + 1);
-                std::string low_h = to_lower_ascii(hdrs);
-                chunked = (low_h.find("transfer-encoding: chunked") != std::string::npos);
-                headers_done = true;
-                std::string rest = buf.substr(hend + 4);
-                buf.clear();
-                if (http_status >= 400) {
-                    pr.error = "upstream HTTP " + std::to_string(http_status) + ": " + rest.substr(0, 200);
+                if (hdrs.rfind("HTTP/1.", 0) != 0) {
+                    pr.error = "invalid upstream HTTP response";
+                    aborted = true;
                     break;
                 }
-                if (!rest.empty()) feed_body(rest);
+                size_t sp1 = hdrs.find(' ');
+                http_status = (sp1 != std::string::npos) ? std::atoi(hdrs.c_str() + sp1 + 1) : 0;
+                std::string rest = buf.substr(hend + 4);
+                buf = std::move(rest);
+                if (http_status >= 100 && http_status < 200) {
+                    continue; /* Skip 1xx interim responses (e.g. 100 Continue) */
+                }
+                std::string te_val;
+                chunked = find_http_header(hdrs, "transfer-encoding", &te_val) &&
+                          (to_lower_ascii(te_val).find("chunked") != std::string::npos);
+                headers_done = true;
+                if (http_status >= 400) {
+                    std::string err_body = buf.substr(0, 2048);
+                    while (err_body.size() < 2048) {
+                        struct pollfd epfd{};
+                        epfd.fd = fd; epfd.events = POLLIN;
+                        if (::poll(&epfd, 1, 100) <= 0) break;
+                        ssize_t en = ::recv(fd, rbuf, sizeof(rbuf), 0);
+                        if (en <= 0) break;
+                        err_body.append(rbuf, static_cast<size_t>(en));
+                    }
+                    pr.error = "upstream HTTP " + std::to_string(http_status) + ": " + err_body.substr(0, 512);
+                    aborted = true;
+                    break;
+                }
+                if (!buf.empty()) {
+                    std::string initial_body = std::move(buf);
+                    buf.clear();
+                    feed_body(initial_body);
+                }
             }
         } else {
             feed_body(std::string_view(rbuf, static_cast<size_t>(n)));
@@ -832,19 +980,32 @@ V7PromptDecision classify_and_build_policy(
 /* ================================================================ HTTP Server Implementation */
 
 struct V7LiveGateway::Impl {
-    V7GatewayConfig       cfg;
-    v4::LiveCtrlBlock     ctrl{};
-    bool                  has_live_ctrl = false;
-    std::mutex            ctrl_mu;
-    int                   listen_fd = -1;
-    int                   port = 0;
-    std::atomic<bool>     stop_flag{ false };
-    std::thread           accept_thr;
-    mutable std::mutex    stats_mu;
-    V7GatewayStats        stats{};
+    static constexpr size_t kMaxRequestBodyBytes = 64u * 1024u * 1024u;
+    static constexpr int    kMaxConcurrentWorkers = 64;
+
+    V7GatewayConfig         cfg;
+    v4::LiveCtrlBlock       ctrl{};
+    bool                    has_live_ctrl = false;
+    std::mutex              ctrl_mu;
+    int                     listen_fd = -1;
+    int                     port = 0;
+    std::atomic<bool>       stop_flag{ false };
+    std::atomic<uint64_t>   req_id_seq{ 0 };
+    std::thread             accept_thr;
+    std::mutex              workers_mu;
+    std::condition_variable workers_cv;
+    int                     active_workers = 0;
+    mutable std::mutex      stats_mu;
+    V7GatewayStats          stats{};
 
     void send_json(int fd, int code, const std::string& body) {
-        const char* status_txt = (code == 200) ? "OK" : (code == 404 ? "Not Found" : "Internal Server Error");
+        const char* status_txt = "Internal Server Error";
+        if (code == 200) status_txt = "OK";
+        else if (code == 400) status_txt = "Bad Request";
+        else if (code == 404) status_txt = "Not Found";
+        else if (code == 413) status_txt = "Payload Too Large";
+        else if (code == 502) status_txt = "Bad Gateway";
+        else if (code == 503) status_txt = "Service Unavailable";
         std::ostringstream os;
         os << "HTTP/1.1 " << code << " " << status_txt << "\r\n"
            << "Content-Type: application/json; charset=utf-8\r\n"
@@ -855,6 +1016,23 @@ struct V7LiveGateway::Impl {
         send_all(fd, s.data(), s.size());
     }
 
+    bool enqueue_gpu_policy(const V7PromptDecision& dec) {
+        if (!has_live_ctrl || cfg.live_ctrl_path.empty()) return false;
+        std::lock_guard<std::mutex> lk(ctrl_mu);
+        /* Reload disk LiveCtrlBlock if externally updated so sliders/presets aren't clobbered. */
+        v4::LiveCtrlBlock disk_blk{};
+        if (v4::load_live_ctrl_file(cfg.live_ctrl_path, &disk_blk) && disk_blk.ctrl_seq > ctrl.ctrl_seq) {
+            ctrl = disk_blk;
+        }
+        v4::enqueue_live_ctrl_request(&ctrl, dec.policy, dec.master_enable, true, cfg.allow_alpha_head, dec.hint_route);
+        if (!v4::save_live_ctrl_atomic(cfg.live_ctrl_path, ctrl)) {
+            return false;
+        }
+        std::lock_guard<std::mutex> slk(stats_mu);
+        stats.gpu_enqueues_total += 1;
+        return true;
+    }
+
     void handle_client(int cfd) {
         struct timeval tv{};
         tv.tv_sec = cfg.upstream_timeout_sec;
@@ -862,24 +1040,86 @@ struct V7LiveGateway::Impl {
         ::setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
         std::string req;
-        char buf[4096];
+        char buf[8192];
         size_t hend = std::string::npos;
+        bool has_cl = false;
         size_t content_len = 0;
+        bool is_chunked = false;
+        bool sent_continue = false;
+        std::string decoded_chunked;
+        bool bad_request = false;
+        bool too_large = false;
+
         while (true) {
             ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
-            if (n <= 0) break;
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            if (n == 0) break;
             req.append(buf, static_cast<size_t>(n));
             if (hend == std::string::npos) {
+                if (req.size() > 128u * 1024u) {
+                    too_large = true;
+                    break;
+                }
                 hend = req.find("\r\n\r\n");
                 if (hend != std::string::npos) {
-                    std::string low_h = to_lower_ascii(req.substr(0, hend));
-                    size_t cl = low_h.find("content-length:");
-                    if (cl != std::string::npos) content_len = static_cast<size_t>(std::strtoull(low_h.c_str() + cl + 15, nullptr, 10));
+                    std::string hdrs = req.substr(0, hend);
+                    std::string exp_val;
+                    if (!sent_continue && find_http_header(hdrs, "expect", &exp_val) &&
+                        to_lower_ascii(exp_val).find("100-continue") != std::string::npos) {
+                        const char cont[] = "HTTP/1.1 100 Continue\r\n\r\n";
+                        send_all(cfd, cont, sizeof(cont) - 1);
+                        sent_continue = true;
+                    }
+                    std::string te_val;
+                    if (find_http_header(hdrs, "transfer-encoding", &te_val) &&
+                        to_lower_ascii(te_val).find("chunked") != std::string::npos) {
+                        is_chunked = true;
+                    } else {
+                        std::string cl_val;
+                        if (find_http_header(hdrs, "content-length", &cl_val)) {
+                            char* endp = nullptr;
+                            errno = 0;
+                            unsigned long long parsed = std::strtoull(cl_val.c_str(), &endp, 10);
+                            if (errno != 0 || cl_val.empty() || endp != cl_val.c_str() + cl_val.size()) {
+                                bad_request = true;
+                                break;
+                            }
+                            if (parsed > kMaxRequestBodyBytes) {
+                                too_large = true;
+                                break;
+                            }
+                            has_cl = true;
+                            content_len = static_cast<size_t>(parsed);
+                        }
+                    }
                 }
             }
-            if (hend != std::string::npos && req.size() >= hend + 4 + content_len) break;
+            if (hend != std::string::npos) {
+                if (is_chunked) {
+                    int rc = decode_chunked_body(req, hend + 4, kMaxRequestBodyBytes, &decoded_chunked);
+                    if (rc == 1) break;
+                    if (rc < 0) { bad_request = true; break; }
+                    if (req.size() > kMaxRequestBodyBytes + 65536u) { too_large = true; break; }
+                } else {
+                    if (req.size() >= hend + 4 + content_len) break;
+                }
+            }
         }
-        if (hend == std::string::npos) {
+        if (too_large) {
+            send_json(cfd, 413, "{\"error\":\"request body too large\"}");
+            ::close(cfd);
+            return;
+        }
+        if (bad_request || hend == std::string::npos) {
+            if (bad_request) send_json(cfd, 400, "{\"error\":\"malformed HTTP request\"}");
+            ::close(cfd);
+            return;
+        }
+        if (!is_chunked && has_cl && req.size() < hend + 4 + content_len) {
+            send_json(cfd, 400, "{\"error\":\"truncated request body\"}");
             ::close(cfd);
             return;
         }
@@ -889,7 +1129,8 @@ struct V7LiveGateway::Impl {
             std::istringstream is(req_line);
             is >> method >> path;
         }
-        std::string body = req.substr(hend + 4, content_len);
+        std::string body = is_chunked ? std::move(decoded_chunked) : req.substr(hend + 4, content_len);
+        req.clear();
 
         if (method == "GET" && (path == "/health" || path == "/v1/health")) {
             V7GatewayStats st;
@@ -935,8 +1176,11 @@ struct V7LiveGateway::Impl {
         json_get_double(body, "temperature", &temperature);
         json_get_double(body, "top_p", &top_p);
         json_get_int(body, "top_k", &top_k);
-        if (!json_get_int(body, "max_tokens", &max_tokens)) {
-            json_get_int(body, "max_completion_tokens", &max_tokens);
+        bool has_max_tokens = json_get_int(body, "max_tokens", &max_tokens);
+        if (!has_max_tokens) has_max_tokens = json_get_int(body, "max_completion_tokens", &max_tokens);
+        if (has_max_tokens && max_tokens <= 0) {
+            send_json(cfd, 400, "{\"error\":\"max_tokens must be a positive integer\"}");
+            return;
         }
         bool want_stream = false;
         json_get_bool(body, "stream", &want_stream);
@@ -957,57 +1201,74 @@ struct V7LiveGateway::Impl {
             stats.requests_total += 1;
             if (!dec.master_enable) stats.creative_bypass_total += 1;
         }
-        if (has_live_ctrl && !cfg.live_ctrl_path.empty()) {
-            std::lock_guard<std::mutex> lk(ctrl_mu);
-            v4::enqueue_live_ctrl_request(&ctrl, dec.policy, dec.master_enable, true, cfg.allow_alpha_head, dec.hint_route);
-            v4::save_live_ctrl_atomic(cfg.live_ctrl_path, ctrl);
-            std::lock_guard<std::mutex> slk(stats_mu);
-            stats.gpu_enqueues_total += 1;
-        }
+        enqueue_gpu_policy(dec);
 
         /* 2. If client requested SSE streaming, write headers immediately & start 15s keepalive thread. */
         std::mutex write_mu;
-        std::atomic<bool> stop_ka{ false };
+        std::mutex ka_mu;
+        std::condition_variable ka_cv;
+        bool stop_ka = false;
+        std::atomic<bool> client_disconnected{ false };
         std::thread ka_thr;
         if (want_stream) {
             std::string hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\n"
                               "Cache-Control: no-cache\r\nConnection: close\r\n\r\n";
             if (!send_all(cfd, hdr.data(), hdr.size())) return;
             const int ka_sec = std::max(1, cfg.sse_keepalive_sec);
-            ka_thr = std::thread([this, cfd, &write_mu, &stop_ka, ka_sec]() {
-                int elapsed = 0;
-                while (!stop_ka.load(std::memory_order_acquire)) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(200));
-                    elapsed += 200;
-                    if (elapsed >= ka_sec * 1000) {
-                        elapsed = 0;
-                        std::lock_guard<std::mutex> lk(write_mu);
-                        const char ka[] = ": keepalive\n\n";
-                        if (!send_all(cfd, ka, sizeof(ka) - 1)) break;
+            ka_thr = std::thread([cfd, &write_mu, &ka_mu, &ka_cv, &stop_ka, &client_disconnected, ka_sec]() {
+                std::unique_lock<std::mutex> lk(ka_mu);
+                while (!stop_ka) {
+                    if (ka_cv.wait_for(lk, std::chrono::seconds(ka_sec), [&]() { return stop_ka; })) {
+                        break;
                     }
+                    lk.unlock();
+                    {
+                        std::lock_guard<std::mutex> wlk(write_mu);
+                        const char ka[] = ": keepalive\n\n";
+                        if (!send_all(cfd, ka, sizeof(ka) - 1)) {
+                            client_disconnected.store(true, std::memory_order_release);
+                            return;
+                        }
+                    }
+                    lk.lock();
                 }
             });
         }
 
         /* 3. Execute upstream completion with native C++ DEER+EAT and optional s1 Budget Forcing. */
         const bool has_tools = !tools_raw.empty();
-        const bool allow_s1 = cfg.s1_budget_forcing && max_tokens >= 4096 && !has_tools;
+        const bool allow_s1 = cfg.s1_budget_forcing && max_tokens >= 4096 &&
+                              max_tokens > (cfg.s1_min_answer_tokens + 256) && !has_tools;
         const int s1_cap_total = allow_s1
             ? std::min(max_tokens - cfg.s1_min_answer_tokens,
                        static_cast<int>(std::llround(static_cast<double>(max_tokens) * cfg.s1_think_cap_ratio)))
             : -1;
         const bool want_lp = (cfg.deer_early_exit || cfg.cost_aware_deer_eat || allow_s1);
 
-        int total_pt = 0, total_ct = 0;
+        int total_pt = 0, total_ct = 0, cum_think_tok = 0;
         int deer_probes_used = 0;
         std::string acc_reasoning;
         std::string final_content, final_reasoning, final_tool_calls;
         std::string final_fr = "stop";
         std::string err_msg;
+        bool first_pass = true;
 
         while (true) {
-            const int rem_budget = (max_tokens >= 0) ? std::max(64, max_tokens - total_ct) : -1;
-            const int think_abort = (s1_cap_total >= 0) ? std::max(256, s1_cap_total - total_ct) : -1;
+            if (max_tokens >= 0 && total_ct >= max_tokens) {
+                final_reasoning = acc_reasoning;
+                final_fr = "length";
+                break;
+            }
+            if (!first_pass) {
+                /* Re-enqueue policy for continuation passes so GPU never falls back to stale/other slot. */
+                enqueue_gpu_policy(dec);
+            }
+            first_pass = false;
+
+            const int rem_budget = (max_tokens >= 0) ? (max_tokens - total_ct) : -1;
+            const int think_abort = (s1_cap_total >= 0 && s1_cap_total > total_ct)
+                                        ? (s1_cap_total - total_ct)
+                                        : -1;
             const bool allow_deer = (cfg.deer_early_exit || cfg.cost_aware_deer_eat) &&
                                     !has_tools && deer_probes_used < cfg.deer_max_probes;
 
@@ -1018,7 +1279,8 @@ struct V7LiveGateway::Impl {
             );
             PassResult pr = stream_upstream_pass(
                 cfg.backend_host, cfg.backend_port, up_body, cfg.upstream_timeout_sec,
-                think_abort, allow_deer, cfg.deer_min_think_tok
+                think_abort, allow_deer, cfg.deer_min_think_tok, cum_think_tok,
+                &client_disconnected, &stop_flag
             );
             if (!pr.ok) {
                 err_msg = pr.error;
@@ -1027,33 +1289,41 @@ struct V7LiveGateway::Impl {
             if (pr.prompt_tokens > total_pt) total_pt = pr.prompt_tokens;
             int step_ct = pr.completion_tokens > 0 ? pr.completion_tokens : (pr.think_tok_est + pr.ans_tok_est);
             total_ct += step_ct;
+            cum_think_tok += pr.think_tok_est;
 
             if (pr.abort_reason == "deer_probe" && deer_probes_used < cfg.deer_max_probes &&
-                (rem_budget < 0 || rem_budget >= 1024)) {
+                (max_tokens < 0 || (max_tokens - total_ct) >= 1024)) {
                 ++deer_probes_used;
                 { std::lock_guard<std::mutex> lk(stats_mu); stats.deer_probes_total += 1; }
                 acc_reasoning = snap_to_line_boundary(acc_reasoning + pr.reasoning);
                 std::string probe_rc = acc_reasoning + "\nI have enough to give the final answer now.";
-                int probe_mt = (rem_budget < 0) ? cfg.deer_probe_max_tokens
-                                                : std::min(cfg.deer_probe_max_tokens, std::max(64, max_tokens - total_ct));
+                int probe_mt = (max_tokens < 0) ? cfg.deer_probe_max_tokens
+                                                : std::min(cfg.deer_probe_max_tokens, std::max(1, max_tokens - total_ct));
+                enqueue_gpu_policy(dec);
                 std::string p_body = build_upstream_body(
                     model, messages_raw, probe_rc, tools_raw,
                     temperature, top_p, top_k, seed, has_seed,
                     probe_mt, reasoning_effort, true, cfg.top_logprobs
                 );
                 PassResult pres = stream_upstream_pass(
-                    cfg.backend_host, cfg.backend_port, p_body, cfg.upstream_timeout_sec, -1, false, 0
+                    cfg.backend_host, cfg.backend_port, p_body, cfg.upstream_timeout_sec,
+                    -1, false, 0, cum_think_tok, &client_disconnected, &stop_flag
                 );
                 int pct = pres.completion_tokens > 0 ? pres.completion_tokens : pres.ans_tok_est;
                 total_ct += pct;
                 auto [extra_rc, p_ans] = split_think_close(pres.content);
                 auto [p_conf, eat_ent] = compute_conf_and_eat_entropy(pres.ans_logprobs);
                 bool eat_ok = (!cfg.cost_aware_deer_eat) || (eat_ent <= cfg.deer_eat_max_entropy);
-                if (pres.ok && pres.finish_reason == "stop" && !trim_ws(p_ans).empty() &&
+                /* Require non-empty answer content and no unclosed thinking tag leaking into answer. */
+                std::string low_ans = to_lower_ascii(p_ans);
+                bool clean_ans = !trim_ws(p_ans).empty() &&
+                                 low_ans.find("[think]") == std::string::npos &&
+                                 low_ans.find("<think>") == std::string::npos;
+                if (pres.ok && pres.finish_reason == "stop" && clean_ans &&
                     p_conf >= cfg.deer_conf_thr && eat_ok) {
                     { std::lock_guard<std::mutex> lk(stats_mu); stats.deer_accepted_total += 1; }
                     final_content   = p_ans;
-                    final_reasoning = acc_reasoning;
+                    final_reasoning = acc_reasoning + (extra_rc.empty() ? "" : "\n" + extra_rc);
                     final_fr        = "stop";
                     break;
                 }
@@ -1066,15 +1336,21 @@ struct V7LiveGateway::Impl {
                 acc_reasoning = snap_to_line_boundary(acc_reasoning + pr.reasoning);
                 std::string forced_rc = acc_reasoning +
                     "\nI have reached my thinking budget and must conclude immediately with the complete, exact final answer.";
-                int cont_mt = (max_tokens < 0) ? -1 : std::max(cfg.s1_min_answer_tokens, max_tokens - total_ct);
+                int cont_mt = (max_tokens < 0) ? -1 : std::max(1, max_tokens - total_ct);
+                enqueue_gpu_policy(dec);
                 std::string c_body = build_upstream_body(
                     model, messages_raw, forced_rc, tools_raw,
                     temperature, top_p, top_k, seed, has_seed,
                     cont_mt, reasoning_effort, false, cfg.top_logprobs
                 );
                 PassResult cres = stream_upstream_pass(
-                    cfg.backend_host, cfg.backend_port, c_body, cfg.upstream_timeout_sec, -1, false, 0
+                    cfg.backend_host, cfg.backend_port, c_body, cfg.upstream_timeout_sec,
+                    -1, false, 0, cum_think_tok, &client_disconnected, &stop_flag
                 );
+                if (!cres.ok) {
+                    err_msg = cres.error;
+                    break;
+                }
                 int cct = cres.completion_tokens > 0 ? cres.completion_tokens : (cres.think_tok_est + cres.ans_tok_est);
                 total_ct += cct;
                 auto [extra_rc, c_ans] = split_think_close(cres.content);
@@ -1101,20 +1377,26 @@ struct V7LiveGateway::Impl {
         }
 
         if (want_stream) {
-            stop_ka.store(true, std::memory_order_release);
+            {
+                std::lock_guard<std::mutex> lk(ka_mu);
+                stop_ka = true;
+            }
+            ka_cv.notify_all();
             if (ka_thr.joinable()) ka_thr.join();
         }
 
         const long long now_ts = static_cast<long long>(std::time(nullptr));
-        const std::string cid = "chatcmpl-v7-" + std::to_string(now_ts);
+        const uint64_t rseq = req_id_seq.fetch_add(1u, std::memory_order_relaxed) + 1u;
+        const std::string cid = "chatcmpl-v7-" + std::to_string(now_ts) + "-" + std::to_string(rseq);
 
         if (!err_msg.empty()) {
             if (!want_stream) {
                 send_json(cfd, 502, "{\"error\":\"" + json_escape(err_msg) + "\"}");
-            } else {
+            } else if (!client_disconnected.load(std::memory_order_acquire)) {
                 std::lock_guard<std::mutex> lk(write_mu);
-                std::string done = "data: [DONE]\n\n";
-                send_all(cfd, done.data(), done.size());
+                std::string sse_err = "data: {\"error\":{\"message\":\"" + json_escape(err_msg) +
+                                      "\",\"type\":\"upstream_error\"}}\n\ndata: [DONE]\n\n";
+                send_all(cfd, sse_err.data(), sse_err.size());
             }
             return;
         }
@@ -1153,11 +1435,16 @@ struct V7LiveGateway::Impl {
             send_all(cfd, s.data(), s.size());
         };
 
-        for (size_t i = 0; i < final_reasoning.size(); i += 1024) {
-            emit_sse_delta("{\"reasoning_content\":\"" + json_escape(final_reasoning.substr(i, 1024)) + "\"}", nullptr, false);
+        emit_sse_delta("{\"role\":\"assistant\"}", nullptr, false);
+        for (size_t i = 0; i < final_reasoning.size(); ) {
+            size_t len = utf8_safe_chunk_len(final_reasoning, i, 1024);
+            emit_sse_delta("{\"reasoning_content\":\"" + json_escape(final_reasoning.substr(i, len)) + "\"}", nullptr, false);
+            i += len;
         }
-        for (size_t i = 0; i < final_content.size(); i += 1024) {
-            emit_sse_delta("{\"content\":\"" + json_escape(final_content.substr(i, 1024)) + "\"}", nullptr, false);
+        for (size_t i = 0; i < final_content.size(); ) {
+            size_t len = utf8_safe_chunk_len(final_content, i, 1024);
+            emit_sse_delta("{\"content\":\"" + json_escape(final_content.substr(i, len)) + "\"}", nullptr, false);
+            i += len;
         }
         if (!final_tool_calls.empty()) {
             /* Inject `"index": i` for each tool call delta per OpenAI SSE spec */
@@ -1239,7 +1526,32 @@ bool V7LiveGateway::start(const V7GatewayConfig& cfg, std::string* err) {
             if (rc <= 0) continue;
             int cfd = ::accept(impl_->listen_fd, nullptr, nullptr);
             if (cfd < 0) continue;
-            std::thread([this, cfd]() { impl_->handle_client(cfd); }).detach();
+            {
+                std::lock_guard<std::mutex> lk(impl_->workers_mu);
+                if (impl_->active_workers >= Impl::kMaxConcurrentWorkers) {
+                    impl_->send_json(cfd, 503, "{\"error\":\"gateway concurrency limit reached\"}");
+                    ::close(cfd);
+                    continue;
+                }
+                ++impl_->active_workers;
+            }
+            try {
+                std::thread([this, cfd]() {
+                    impl_->handle_client(cfd);
+                    {
+                        std::lock_guard<std::mutex> lk(impl_->workers_mu);
+                        --impl_->active_workers;
+                    }
+                    impl_->workers_cv.notify_all();
+                }).detach();
+            } catch (...) {
+                {
+                    std::lock_guard<std::mutex> lk(impl_->workers_mu);
+                    --impl_->active_workers;
+                }
+                impl_->workers_cv.notify_all();
+                ::close(cfd);
+            }
         }
     });
     return true;
@@ -1254,6 +1566,9 @@ void V7LiveGateway::stop() {
         impl_->listen_fd = -1;
     }
     if (impl_->accept_thr.joinable()) impl_->accept_thr.join();
+    /* Wait for all in-flight worker threads to drain cleanly before impl_ destruction. */
+    std::unique_lock<std::mutex> lk(impl_->workers_mu);
+    impl_->workers_cv.wait(lk, [&]() { return impl_->active_workers == 0; });
     impl_->port = 0;
 }
 

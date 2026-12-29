@@ -25,12 +25,20 @@
 #include <dlfcn.h>
 #include <mutex>
 #include <string>
+#include <sys/stat.h>
 #include <thread>
+#include <unistd.h>
 #include <utility>
 #include <vector>
 
 #include "rad_abi.h"
+#if defined(__has_include)
+#if __has_include("rad_abi_layout.h")
 #include "rad_abi_layout.h"
+#endif
+#else
+#include "rad_abi_layout.h"
+#endif
 
 namespace {
 
@@ -266,7 +274,9 @@ __device__ __forceinline__ float block_sum_f32(float v, float* smem) {
         if (tid < s) smem[tid] += smem[tid + s];
         __syncthreads();
     }
-    return smem[0];
+    const float res = smem[0];
+    __syncthreads();
+    return res;
 }
 __device__ __forceinline__ int32_t read_int_elem(const void* ptr, int dtype, int64_t idx) {
     if (!ptr) return 0;
@@ -1930,6 +1940,8 @@ static bool load_ocrv_pack_into(const char* path, std::vector<float>& out_payloa
                                 uint32_t& out_R, uint32_t& out_L, uint32_t& out_D,
                                 uint32_t& out_rl, uint32_t& out_dp, uint32_t& out_dh, uint32_t& out_or,
                                 float sc[7]) {
+    struct stat st{};
+    if (::stat(path, &st) != 0 || st.st_size < 60) return false;
     FILE* f = std::fopen(path, "rb");
     if (!f) return false;
     char magic[4]{};
@@ -1942,11 +1954,17 @@ static bool load_ocrv_pack_into(const char* path, std::vector<float>& out_payloa
     }
     out_R = hdr[0]; out_L = hdr[1]; out_D = hdr[2]; out_rl = hdr[3];
     out_dp = hdr[4]; out_dh = hdr[5]; out_or = hdr[6];
-    if (out_R == 0 || out_R > kMaxBanks || out_D == 0 || out_L == 0) {
+    if (out_R == 0 || out_R > kMaxBanks || out_D == 0 || out_L == 0 ||
+        out_rl >= out_L || out_dp == 0 || out_dp > kProjDim || out_dh == 0 || out_dh > 128u) {
         std::fclose(f);
         return false;
     }
     size_t nf = calc_payload_floats(out_R, out_L, out_D, out_dp, out_dh, out_or);
+    const uint64_t expected_bytes = 60ULL + static_cast<uint64_t>(nf) * sizeof(float);
+    if (static_cast<uint64_t>(st.st_size) != expected_bytes) {
+        std::fclose(f);
+        return false;
+    }
     out_payload.resize(nf);
     bool ok = (std::fread(out_payload.data(), sizeof(float), nf, f) == nf);
     std::fclose(f);
@@ -1956,7 +1974,7 @@ static bool load_ocrv_pack_into(const char* path, std::vector<float>& out_payloa
 static void load_initial_pack(const char* path) {
     float sc[7]{};
     if (!load_ocrv_pack_into(path, g_pack_payload, g_R, g_L, g_D, g_rl, g_dp, g_dh, g_or, sc)) {
-        std::fprintf(stderr, "opencast_tap v2.1: failed loading OCRV pack %s\n", path);
+        std::fprintf(stderr, "opencast_tap v7.0: failed loading OCRV pack %s\n", path);
         return;
     }
     g_R_dom = (g_R >= 3) ? (g_R - 2) : 0;
@@ -1972,8 +1990,8 @@ static void load_initial_pack(const char* path) {
     g_stream_dim = g_D / g_hc_streams;
     g_pack_loaded = true;
     std::fprintf(stderr,
-        "opencast_tap v2.1: loaded OCRV %s (R=%u R_dom=%u L=%u D=%u [%ux%u] rl=%u ood=%.3f min_s=%.3f)\n",
-        path, g_R, g_R_dom, g_L, g_D, g_hc_streams, g_stream_dim, g_rl, g_ood_max, g_min_score);
+        "opencast_tap v7.0: loaded OCRV %s (R=%u R_dom=%u L=%u D=%u [%ux%u] rl=%u dp=%u dh=%u ork=%u ood=%.3f min_s=%.3f)\n",
+        path, g_R, g_R_dom, g_L, g_D, g_hc_streams, g_stream_dim, g_rl, g_dp, g_dh, g_or, g_ood_max, g_min_score);
 }
 
 static DeviceRouterPack make_device_pack(float* base) {
@@ -2011,14 +2029,16 @@ static void perform_inplace_pack_swap(uint32_t new_gen) {
     uint32_t nR, nL, nD, nrl, ndp, ndh, nor;
     float sc[7]{};
     if (!load_ocrv_pack_into(g_pack_swap_path.c_str(), tmp_payload, nR, nL, nD, nrl, ndp, ndh, nor, sc)) {
-        std::fprintf(stderr, "opencast_tap v2.1: pack hot-swap read failed (%s)\n", g_pack_swap_path.c_str());
+        std::fprintf(stderr, "opencast_tap v7.0: pack hot-swap read failed (%s)\n", g_pack_swap_path.c_str());
         g_swap_status.store(2u);
         return;
     }
     size_t nbytes = tmp_payload.size() * sizeof(float);
-    if (nD != g_D || nL != g_L || nR != g_R || (g_dev_pack_cap_bytes > 0 && nbytes > g_dev_pack_cap_bytes)) {
-        std::fprintf(stderr, "opencast_tap v2.1: pack hot-swap dims mismatch (R=%u/%u L=%u/%u D=%u/%u)\n",
-                     nR, g_R, nL, g_L, nD, g_D);
+    if (nD != g_D || nL != g_L || nR != g_R || nrl != g_rl || ndp != g_dp || ndh != g_dh || nor != g_or ||
+        (g_dev_pack_cap_bytes > 0 && nbytes > g_dev_pack_cap_bytes)) {
+        std::fprintf(stderr,
+            "opencast_tap v7.0: pack hot-swap dims mismatch (R=%u/%u L=%u/%u D=%u/%u rl=%u/%u dp=%u/%u dh=%u/%u ork=%u/%u)\n",
+            nR, g_R, nL, g_L, nD, g_D, nrl, g_rl, ndp, g_dp, ndh, g_dh, nor, g_or);
         g_swap_status.store(2u);
         return;
     }
@@ -2035,8 +2055,63 @@ static void perform_inplace_pack_swap(uint32_t new_gen) {
     g_staged_pack_gen.store(new_gen);
     g_ack_pack_gen.store(new_gen);
     g_swap_status.store(0u);
-    std::fprintf(stderr, "opencast_tap v2.1: staged AQL-safe in-place pack swap (pack_gen=%u, %.2f MB)\n",
+    std::fprintf(stderr, "opencast_tap v7.0: staged AQL-safe in-place pack swap (pack_gen=%u, %.2f MB)\n",
                  new_gen, nbytes / (1024.0 * 1024.0));
+}
+
+static void publish_live_ctrl_ordered(LiveCtrlBlock* dst, const LiveCtrlBlock& src) {
+    // Publish req_queue[] slots and policies/heads BEFORE req_queue_head/ctrl_seq so concurrent
+    // GPU readers never observe an incremented req_queue_head pointing to a half-written slot.
+    std::memcpy(dst->req_queue, src.req_queue, sizeof(src.req_queue));
+    std::memcpy(dst->policies, src.policies, sizeof(src.policies));
+    std::memcpy(dst->alpha_head_W, src.alpha_head_W, sizeof(src.alpha_head_W));
+    std::memcpy(dst->alpha_head_b, src.alpha_head_b, sizeof(src.alpha_head_b));
+    std::memcpy(dst->alpha_head_min, src.alpha_head_min, sizeof(src.alpha_head_min));
+    std::memcpy(dst->alpha_head_max, src.alpha_head_max, sizeof(src.alpha_head_max));
+    dst->alpha_head_blend   = src.alpha_head_blend;
+    dst->alpha_head_enabled = src.alpha_head_enabled;
+    std::memcpy(dst->meta_head_W, src.meta_head_W, sizeof(src.meta_head_W));
+    std::memcpy(dst->meta_head_b, src.meta_head_b, sizeof(src.meta_head_b));
+    std::memcpy(dst->meta_head_min, src.meta_head_min, sizeof(src.meta_head_min));
+    std::memcpy(dst->meta_head_max, src.meta_head_max, sizeof(src.meta_head_max));
+    dst->meta_head_blend    = src.meta_head_blend;
+    dst->meta_head_enabled  = src.meta_head_enabled;
+    dst->decode_stride      = src.decode_stride;
+    dst->decode_ema         = src.decode_ema;
+    dst->active_topk        = src.active_topk;
+    dst->refusal_abl_thr    = src.refusal_abl_thr;
+    dst->alpha_active_mask  = src.alpha_active_mask;
+    dst->meta_active_mask   = src.meta_active_mask;
+    dst->mid_ood_cos_min    = src.mid_ood_cos_min;
+    dst->pi_recur_thr       = src.pi_recur_thr;
+    dst->pi_vel_thr         = src.pi_vel_thr;
+    dst->pi_kp              = src.pi_kp;
+    dst->pi_ki              = src.pi_ki;
+    dst->deadzone_thr       = src.deadzone_thr;
+    dst->min_mid_decode_gen = src.min_mid_decode_gen;
+    dst->moe_bias_scale     = src.moe_bias_scale;
+    dst->cnp_clamp          = src.cnp_clamp;
+    dst->min_active_score   = src.min_active_score;
+    dst->ood_mult           = src.ood_mult;
+    dst->soft_temp          = src.soft_temp;
+    dst->soft_min_prob      = src.soft_min_prob;
+    dst->soft_topk          = src.soft_topk;
+    dst->pulse_seed         = src.pulse_seed;
+    dst->pulse_alpha        = src.pulse_alpha;
+    dst->router_mode        = src.router_mode;
+    dst->active_banks       = src.active_banks;
+    dst->hc_streams         = src.hc_streams;
+    dst->flags              = src.flags;
+    dst->pack_gen           = src.pack_gen;
+    dst->magic              = src.magic;
+    dst->version            = src.version;
+    std::atomic_thread_fence(std::memory_order_release);
+    volatile uint32_t* vmode = &dst->req_queue_mode;
+    volatile uint32_t* vhead = &dst->req_queue_head;
+    volatile uint32_t* vseq  = &dst->ctrl_seq;
+    *vmode = src.req_queue_mode;
+    *vhead = src.req_queue_head;
+    *vseq  = src.ctrl_seq;
 }
 
 static void write_telem_snapshot(uint32_t telem_seq) {
@@ -2060,12 +2135,16 @@ static void write_telem_snapshot(uint32_t telem_seq) {
     if (g_host_prompt_ring[0]) {
         std::memcpy(tb.prompts, g_host_prompt_ring[0], sizeof(tb.prompts));
     }
-    std::string tmp = g_telem_path + ".tmp";
+    std::string tmp = g_telem_path + ".tmp." + std::to_string(static_cast<long>(::getpid()));
     FILE* f = std::fopen(tmp.c_str(), "wb");
     if (f) {
-        std::fwrite(&tb, 1, sizeof(tb), f);
-        std::fclose(f);
-        std::rename(tmp.c_str(), g_telem_path.c_str());
+        bool ok = (std::fwrite(&tb, 1, sizeof(tb), f) == sizeof(tb)) && (std::fflush(f) == 0);
+        int crc = std::fclose(f);
+        if (ok && crc == 0) {
+            if (std::rename(tmp.c_str(), g_telem_path.c_str()) != 0) std::remove(tmp.c_str());
+        } else {
+            std::remove(tmp.c_str());
+        }
     }
 }
 
@@ -2100,7 +2179,7 @@ static void live_watcher_loop() {
                             blk.flags &= ~kFlagResetTelem;
                         }
                         for (int r = 0; r < kMaxRanks; ++r) {
-                            if (g_host_ctrl[r]) std::memcpy(g_host_ctrl[r], &blk, sizeof(blk));
+                            if (g_host_ctrl[r]) publish_live_ctrl_ordered(g_host_ctrl[r], blk);
                         }
                         g_init_ctrl = blk;
                         g_ack_ctrl_seq.store(last_ctrl_seq);
@@ -2396,21 +2475,23 @@ static void maybe_route_and_steer(int idx, const RadArgs* a, RadStream stream) {
     if (!ensure_rank_buffers(r, stream)) return;
 
     // Upload any staged Hot-Swap OCRV pack in-place on this rank's own stream (AQL-graph-safe!)
-    uint32_t sgen = g_staged_pack_gen.load();
-    if (g_rank_pack_gen[r] != sgen && g_dev_pack[r] && g_rad_memcpy_async) {
+    DeviceRouterPack dp{};
+    {
         std::lock_guard<std::mutex> lk(g_swap_mu);
-        size_t nbytes = g_pack_payload.size() * sizeof(float);
-        if (nbytes > 0 && nbytes <= g_dev_pack_cap_bytes) {
-            if (g_rad_memcpy_async(g_dev_pack[r], g_pack_payload.data(), static_cast<int64_t>(nbytes), stream) == 0) {
-                g_rank_pack_gen[r] = sgen;
-                if (r == 0) {
-                    std::fprintf(stderr, "opencast_tap v2.1: uploaded swapped pack_gen=%u to GPU VRAM in-place\n", sgen);
+        uint32_t sgen = g_staged_pack_gen.load();
+        if (g_rank_pack_gen[r] != sgen && g_dev_pack[r] && g_rad_memcpy_async) {
+            size_t nbytes = g_pack_payload.size() * sizeof(float);
+            if (nbytes > 0 && nbytes <= g_dev_pack_cap_bytes) {
+                if (g_rad_memcpy_async(g_dev_pack[r], g_pack_payload.data(), static_cast<int64_t>(nbytes), stream) == 0) {
+                    g_rank_pack_gen[r] = sgen;
+                    if (r == 0) {
+                        std::fprintf(stderr, "opencast_tap v7.0: uploaded swapped pack_gen=%u to GPU VRAM in-place\n", sgen);
+                    }
                 }
             }
         }
+        dp = make_device_pack(g_dev_pack[r]);
     }
-
-    DeviceRouterPack dp = make_device_pack(g_dev_pack[r]);
     if (is_router_layer) {
         hipLaunchKernelGGL(
             ocast_v21_route_prompt_kernel,
@@ -2494,10 +2575,11 @@ static int launch_moe_router_wrapped(int K, const RadArgs* a, RadStream stream) 
     // GPU kernels check g_dev_ctrl[r]->flags internally (0 overhead when disabled, never breaks graph replay).
     int rc = 0;
     if (g_dev_moe_bias[r] && g_dev_moe_bias_scratch[r] && g_dev_ctrl[r] &&
+        a->n_t >= 0 && a->n_t <= 32 &&
         n_expert > 0 && n_expert <= kMaxMoeExperts && (bias_dtype == RAD_F32 || bias_dtype == RAD_BF16)) {
         RadArgs a_mod = *a;
         RadTensor t_copy[32];
-        int nt = a->n_t < 32 ? a->n_t : 32;
+        int nt = a->n_t;
         for (int i = 0; i < nt; ++i) t_copy[i] = a->t[i];
         int blocks = (n_expert + 63) / 64;
         float* scratch_layer = g_dev_moe_bias_scratch[r] + ml * kMaxMoeExperts;
@@ -2572,7 +2654,10 @@ static void ensure_loaded() {
     if (!real_path || !*real_path) real_path = "/plugins/kernels/libr4d_nemochonk.so";
     g_real = dlopen(real_path, RTLD_NOW | RTLD_LOCAL);
     if (!g_real) {
-        std::fprintf(stderr, "opencast_tap v2.1: dlopen(%s) failed: %s\n", real_path, dlerror());
+        std::fprintf(stderr,
+            "opencast_tap v7.0: dlopen(%s) failed: %s\n"
+            "  Hint: set OPENCAST_REAL_NEMO_SO=/path/to/libr4d_nemochonk.so\n",
+            real_path, dlerror());
         return;
     }
 
@@ -2628,7 +2713,7 @@ static void ensure_loaded() {
             if (wk >= 10) wrapped_gdp++; else wrapped_wres++;
         }
     }
-    std::fprintf(stderr, "opencast_tap v2.1 ready (%d kernels, %d wres + %d gdp wrapped, ctrl=%s telem=%s)\n",
+    std::fprintf(stderr, "opencast_tap v7.0 ready (%d kernels, %d wres + %d gdp wrapped, ctrl=%s telem=%s)\n",
                  n, wrapped_wres, wrapped_gdp,
                  g_ctrl_path.empty() ? "<off>" : g_ctrl_path.c_str(),
                  g_telem_path.empty() ? "<off>" : g_telem_path.c_str());
@@ -2639,7 +2724,9 @@ static void ensure_loaded() {
 extern "C" {
 
 uint32_t rad_plugin_abi_version(void) { ensure_loaded(); return g_abi_ver ? g_abi_ver() : RAD_ABI_VERSION; }
+#ifdef RAD_PLUGIN_ABI_LAYOUT_EXPORT
 RAD_PLUGIN_ABI_LAYOUT_EXPORT
+#endif
 const RadPluginInfo* rad_plugin_info(void) { ensure_loaded(); return &g_wrapped_info; }
 int rad_plugin_open(void) {
     ensure_loaded();

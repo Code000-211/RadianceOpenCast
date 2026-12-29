@@ -9,10 +9,13 @@
  */
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace ocast {
 namespace v4 {
@@ -24,6 +27,7 @@ constexpr int      kRouteManual   = 5;
 constexpr int      kMaxBanks      = 32;
 constexpr int      kMetaDim       = 8;
 constexpr int      kProjDim       = 64;
+constexpr int      kMaxMlpHid     = 128; /* Shared-memory u_hid[128] bound in opencast_tap_v4.hip */
 constexpr int      kNumCounts     = 32;
 constexpr int      kPromptRingCap = 64;
 constexpr int      kReqQueueCap   = 16;
@@ -209,22 +213,24 @@ inline bool inspect_ocrv_header(
     }
     OcrvHeader h{};
     const size_t n = std::fread(&h, 1, sizeof(OcrvHeader), f);
-    uint64_t file_bytes = 0;
-    if (verify_file_size && std::fseek(f, 0, SEEK_END) == 0) {
-        const long end_pos = std::ftell(f);
-        if (end_pos >= 0) file_bytes = static_cast<uint64_t>(end_pos);
-    }
     std::fclose(f);
     if (n != sizeof(OcrvHeader) || std::memcmp(h.magic, "OCRV", 4) != 0) {
         if (err) *err = "invalid OCRV magic or truncated header: " + path;
         return false;
     }
     if (h.R == 0 || h.R > kMaxBanks || h.L == 0 || h.D == 0 ||
-        h.router_layer >= h.L || h.d_proj == 0 || h.d_hid == 0) {
+        h.router_layer >= h.L || h.d_proj == 0 || h.d_proj > kProjDim ||
+        h.d_hid == 0 || h.d_hid > kMaxMlpHid) {
         if (err) *err = "unsupported OCRV geometry in: " + path;
         return false;
     }
     if (verify_file_size) {
+        struct stat st{};
+        if (::stat(path.c_str(), &st) != 0 || st.st_size < 0) {
+            if (err) *err = "cannot stat OCRV file: " + path;
+            return false;
+        }
+        const uint64_t file_bytes = static_cast<uint64_t>(st.st_size);
         const uint64_t expected = calc_ocrv_file_bytes(h);
         if (file_bytes != expected) {
             if (err) {
@@ -260,7 +266,9 @@ inline bool load_live_ctrl_file(const std::string& path, LiveCtrlBlock* out, std
 }
 
 inline bool save_live_ctrl_atomic(const std::string& path, const LiveCtrlBlock& blk, std::string* err = nullptr) {
-    const std::string tmp = path + ".tmp";
+    static std::atomic<uint64_t> tmp_seq{0};
+    const uint64_t seq = tmp_seq.fetch_add(1u, std::memory_order_relaxed);
+    const std::string tmp = path + ".tmp." + std::to_string(static_cast<long>(::getpid())) + "." + std::to_string(seq);
     FILE* f = std::fopen(tmp.c_str(), "wb");
     if (!f) {
         if (err) *err = "cannot open temp file for LiveCtrlBlock write: " + tmp;
@@ -295,6 +303,7 @@ inline uint64_t enqueue_live_ctrl_request(
         if (blk->req_queue[i].req_seq > max_seq) max_seq = blk->req_queue[i].req_seq;
     }
     const uint64_t next_seq = max_seq + 1u;
+    /* req_queue_head MUST be a monotonically increasing counter (matches GPU `head > tail` & Python protocol.py). */
     const uint32_t idx = blk->req_queue_head % static_cast<uint32_t>(kReqQueueCap);
     uint32_t fov = 0;
     if (master_enable) fov |= kReqFlagMaster;
@@ -305,7 +314,7 @@ inline uint64_t enqueue_live_ctrl_request(
     blk->req_queue[idx].flags_override = fov;
     blk->req_queue[idx].hint_route     = hint_route;
     blk->req_queue[idx].policy         = pol;
-    blk->req_queue_head                = (idx + 1u) % static_cast<uint32_t>(kReqQueueCap);
+    blk->req_queue_head               += 1u;
     blk->req_queue_mode                = 1u;
     blk->ctrl_seq                     += 1u;
     return next_seq;

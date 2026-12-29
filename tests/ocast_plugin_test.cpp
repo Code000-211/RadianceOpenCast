@@ -20,6 +20,7 @@
 #include <poll.h>
 #include <string>
 #include <sys/socket.h>
+#include <sstream>
 #include <thread>
 #include <unistd.h>
 #include <utility>
@@ -3018,10 +3019,12 @@ void test_v70_ocrv_protocol_and_live_gateway_e2e() {
     CHECK(sizeof(OcrvHeader) == 60);
     CHECK(sizeof(RoutePolicy) == 176);
     CHECK(sizeof(RequestPolicySlot) == 192);
+    CHECK(sizeof(PromptLogEntry) == 448);
     CHECK(sizeof(LiveCtrlBlock) == 32768);
     CHECK(sizeof(LiveTelemBlock) == 32768);
 
-    const std::string tmp_ocrv = "/tmp/ocast_v7_test.ocrv";
+    const std::string pid_tag = std::to_string(static_cast<long>(::getpid()));
+    const std::string tmp_ocrv = "/tmp/ocast_v7_test_" + pid_tag + ".ocrv";
     {
         /* Match real NemoChonk-Nano-95B 18-bank OCRV geometry (dp=36, dh=72, ood_rank=16 -> 50,456,364 B) */
         OcrvHeader h{};
@@ -3056,8 +3059,8 @@ void test_v70_ocrv_protocol_and_live_gateway_e2e() {
         std::remove(tmp_ocrv.c_str());
     }
 
-    /* 2. Atomic LiveCtrlBlock save/load + RequestPolicyQueue[16] enqueue */
-    const std::string tmp_ctrl = "/tmp/ocast_v7_test_live_ctrl.bin";
+    /* 2. Atomic LiveCtrlBlock save/load + monotonic >16 RequestPolicyQueue[16] wrap test */
+    const std::string tmp_ctrl = "/tmp/ocast_v7_test_live_ctrl_" + pid_tag + ".bin";
     {
         LiveCtrlBlock blk{};
         blk.magic       = kCtrlMagic;
@@ -3077,6 +3080,16 @@ void test_v70_ocrv_protocol_and_live_gateway_e2e() {
         CHECK(load_live_ctrl_file(tmp_ctrl, &loaded, &err));
         CHECK(loaded.ctrl_seq == 7);
         CHECK(std::fabs(loaded.policies[0].bank_alpha[5] - 0.105f) < 1e-6f);
+
+        /* Verify req_queue_head increments monotonically past kReqQueueCap (16) without wrapping to 0 */
+        LiveCtrlBlock wrap_blk = blk;
+        for (uint32_t i = 1; i <= 25; ++i) {
+            uint64_t seq = enqueue_live_ctrl_request(&wrap_blk, blk.policies[0], true, true, true, 1);
+            CHECK(seq == i);
+            CHECK(wrap_blk.req_queue_head == i);
+        }
+        CHECK(wrap_blk.req_queue_head == 25u);
+        CHECK(wrap_blk.req_queue[24 % kReqQueueCap].req_seq == 25u);
     }
 
     /* 3. Pure v7 helpers: split_think_close, snap_to_line_boundary, DEER+EAT entropy, classifier */
@@ -3107,6 +3120,10 @@ void test_v70_ocrv_protocol_and_live_gateway_e2e() {
         base.cap_decay_start = 45000; base.cap_decay_end = 55000;
         auto d_cre = classify_and_build_policy("Write an acrostic poem without using the letter e.", 50, base, -1, cfg);
         CHECK(!d_cre.master_enable && d_cre.hint_route == kRouteBypass);
+
+        /* Word-boundary check: "trust" must NOT match "rust", "search" must NOT match "arc"! */
+        auto d_cre_wb = classify_and_build_policy("Write a poem about trust and search in winter.", 46, base, -1, cfg);
+        CHECK(!d_cre_wb.master_enable && d_cre_wb.hint_route == kRouteBypass);
 
         auto d_unlim = classify_and_build_policy("Implement a Rust compiler pass.", 32, base, -1, cfg);
         CHECK(d_unlim.master_enable && d_unlim.hint_route == 1);
@@ -3167,6 +3184,23 @@ void test_v70_ocrv_protocol_and_live_gateway_e2e() {
                       "\"logprobs\":{\"content\":[{\"logprob\":-0.01,\"top_logprobs\":[{\"logprob\":-0.01},{\"logprob\":-6.0}]}]},"
                       "\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":6}}\n\n"
                       "data: [DONE]\n\n";
+            } else if (body.find("I have reached my thinking budget") != std::string::npos) {
+                sse = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"[/THINK] S1_FORCED_OK\"},\"finish_reason\":\"stop\"}],"
+                      "\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":8}}\n\n"
+                      "data: [DONE]\n\n";
+            } else if (body.find("TRIGGER_S1") != std::string::npos) {
+                /* Emit >3000 thinking tokens (estimated by len/4) so s1_think_cap triggers */
+                std::string big(10000, 't');
+                sse = "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"" + big + "\"},\"finish_reason\":null}]}\n\n"
+                      "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"NEVER\"},\"finish_reason\":\"stop\"}]}\n\n"
+                      "data: [DONE]\n\n";
+            } else if (body.find("TRIGGER_UTF8") != std::string::npos) {
+                /* Repeat 2-byte German umlauts (>1500 bytes) to verify UTF-8 safe 1024-byte SSE chunking */
+                std::string u;
+                for (int k = 0; k < 250; ++k) u += "\xC3\xA4\xC3\xB6\xC3\xBC\xC3\x9F";
+                sse = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"" + u + "\"},\"finish_reason\":\"loop_guard\"}],"
+                      "\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":20}}\n\n"
+                      "data: [DONE]\n\n";
             } else if (body.find("TRIGGER_DEER") != std::string::npos) {
                 std::string pad(200, 'x');
                 sse = "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"" + pad + "\\nWait let me check\"},\"finish_reason\":null}]}\n\n"
@@ -3199,14 +3233,12 @@ void test_v70_ocrv_protocol_and_live_gateway_e2e() {
     const int gw_port = gw.bound_port();
     CHECK(gw_port > 0);
 
-    auto http_post = [&](const std::string& json_req) -> std::string {
+    auto http_raw = [&](const std::string& raw_req) -> std::string {
         int s = ::socket(AF_INET, SOCK_STREAM, 0);
         struct sockaddr_in a{};
         a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_LOOPBACK); a.sin_port = htons(static_cast<uint16_t>(gw_port));
         if (::connect(s, reinterpret_cast<struct sockaddr*>(&a), sizeof(a)) != 0) { ::close(s); return ""; }
-        std::string req = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
-                          "Connection: close\r\nContent-Length: " + std::to_string(json_req.size()) + "\r\n\r\n" + json_req;
-        (void)::send(s, req.data(), req.size(), 0);
+        (void)::send(s, raw_req.data(), raw_req.size(), 0);
         std::string out;
         char b[4096];
         for (;;) {
@@ -3218,9 +3250,16 @@ void test_v70_ocrv_protocol_and_live_gateway_e2e() {
         return out;
     };
 
+    auto http_post = [&](const std::string& json_req) -> std::string {
+        std::string req = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
+                          "Connection: close\r\nContent-Length: " + std::to_string(json_req.size()) + "\r\n\r\n" + json_req;
+        return http_raw(req);
+    };
+
     /* Test A: Creative Stock-Bypass + --no-cap + SSE streaming */
     std::string r_cre = http_post("{\"model\":\"nemochonk-nano-95b-v1-next\",\"messages\":[{\"role\":\"user\",\"content\":\"Write a haiku poem\"}],\"stream\":true}");
     CHECK(r_cre.find("POEM_OK") != std::string::npos);
+    CHECK(r_cre.find("\"role\":\"assistant\"") != std::string::npos);
     CHECK(r_cre.find("[DONE]") != std::string::npos);
     CHECK(saw_no_max_tokens.load(std::memory_order_acquire));
     {
@@ -3231,16 +3270,42 @@ void test_v70_ocrv_protocol_and_live_gateway_e2e() {
         CHECK(after_cre.req_queue[0].hint_route == kRouteBypass);
     }
 
-    /* Test B: Live Cost-Aware DEER+EAT early exit (probe accepted -> returns FINAL_DEER_42!) */
+    /* Test B: Live Cost-Aware DEER+EAT early exit (probe re-enqueues GPU policy & returns FINAL_DEER_42!) */
     std::string r_deer = http_post("{\"model\":\"nemochonk-nano-95b-v1-next\",\"messages\":[{\"role\":\"user\",\"content\":\"Solve integral TRIGGER_DEER\"}],\"stream\":false}");
     CHECK(saw_deer_probe_prefill.load(std::memory_order_acquire));
     CHECK(r_deer.find("FINAL_DEER_42") != std::string::npos);
+
+    /* Test C: s1 Budget Forcing E2E (capped 4096 -> forced continuation -> S1_FORCED_OK) */
+    std::string r_s1 = http_post("{\"model\":\"nemochonk-nano-95b-v1-next\",\"messages\":[{\"role\":\"user\",\"content\":\"Solve TRIGGER_S1\"}],\"max_tokens\":4096,\"stream\":false}");
+    CHECK(r_s1.find("S1_FORCED_OK") != std::string::npos);
+
+    /* Test D: UTF-8 multi-byte SSE slicing + loop_guard -> length finish_reason + inbound chunked request */
+    std::string utf8_body = "{\"model\":\"nemochonk-nano-95b-v1-next\",\"messages\":[{\"role\":\"user\",\"content\":\"TRIGGER_UTF8\"}],\"stream\":true}";
+    std::ostringstream ch_req;
+    ch_req << "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
+           << "Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+           << std::hex << utf8_body.size() << "\r\n" << utf8_body << "\r\n0\r\n\r\n";
+    std::string r_utf8 = http_raw(ch_req.str());
+    CHECK(r_utf8.find("\"finish_reason\":\"length\"") != std::string::npos);
+    /* Verify no SSE delta ends on a lone UTF-8 lead byte (0xC3 without trailing byte) */
+    CHECK(r_utf8.find("\xC3\"") == std::string::npos);
+
+    /* Test E: GET /health, GET /v1/models, and negative max_tokens rejection (400) */
+    std::string r_health = http_raw("GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+    CHECK(r_health.find("200 OK") != std::string::npos && r_health.find("\"s1_forced_total\":1") != std::string::npos);
+    std::string r_models = http_raw("GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+    CHECK(r_models.find("nemochonk-nano-95b-v1-next") != std::string::npos);
+    std::string r_bad_mt = http_post("{\"model\":\"nemochonk-nano-95b-v1-next\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":-5}");
+    CHECK(r_bad_mt.find("400 Bad Request") != std::string::npos);
+
     auto st = gw.stats();
-    CHECK(st.requests_total == 2);
+    CHECK(st.requests_total == 4);
     CHECK(st.creative_bypass_total == 1);
     CHECK(st.deer_probes_total == 1);
     CHECK(st.deer_accepted_total == 1);
-    CHECK(st.gpu_enqueues_total == 2);
+    CHECK(st.s1_forced_total == 1);
+    /* 1 (creative) + 2 (deer init+probe) + 2 (s1 init+cont) + 1 (utf8) = 6 GPU enqueues */
+    CHECK(st.gpu_enqueues_total == 6);
 
     gw.stop();
     mock_stop.store(true, std::memory_order_release);
