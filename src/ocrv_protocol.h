@@ -58,10 +58,10 @@ struct OcrvHeader {
     uint32_t R;            /* Number of steering banks (e.g. 18) */
     uint32_t L;            /* Number of transformer layers (e.g. 72) */
     uint32_t D;            /* Hidden dim * hc_streams (e.g. 9216) */
-    uint32_t router_layer; /* Layer tapped for 64-D [THINK] routing (e.g. 22) */
-    uint32_t d_proj;       /* Projection dim (64) */
-    uint32_t d_hid;        /* Router hidden dim */
-    uint32_t n_routes;     /* Number of domain routes (e.g. 4) */
+    uint32_t router_layer; /* Layer tapped for [THINK] routing (e.g. 22) */
+    uint32_t d_proj;       /* Router MLP projection dim (e.g. 36) */
+    uint32_t d_hid;        /* Router MLP hidden dim (e.g. 72) */
+    uint32_t ood_rank;     /* OOD subspace rank (e.g. 16) */
     float    scales[7];    /* Calibration / router scalars */
 };
 static_assert(sizeof(OcrvHeader) == 60, "OcrvHeader size mismatch");
@@ -178,7 +178,30 @@ struct LiveTelemBlock {
 };
 static_assert(sizeof(LiveTelemBlock) == 32768, "LiveTelemBlock size mismatch");
 
-inline bool inspect_ocrv_header(const std::string& path, OcrvHeader* out, std::string* err = nullptr) {
+inline uint64_t calc_ocrv_payload_floats(const OcrvHeader& h) {
+    const uint64_t R   = h.R;
+    const uint64_t L   = h.L;
+    const uint64_t D   = h.D;
+    const uint64_t dp  = h.d_proj;
+    const uint64_t dh  = h.d_hid;
+    const uint64_t ork = h.ood_rank;
+    return D + D + ork * D +
+           R * D + R +
+           dp * D + dh * (2u * dp) + dh +
+           R * dh + R +
+           R * L * D;
+}
+
+inline uint64_t calc_ocrv_file_bytes(const OcrvHeader& h) {
+    return sizeof(OcrvHeader) + calc_ocrv_payload_floats(h) * sizeof(float);
+}
+
+inline bool inspect_ocrv_header(
+    const std::string& path,
+    OcrvHeader* out,
+    std::string* err = nullptr,
+    bool verify_file_size = false
+) {
     FILE* f = std::fopen(path.c_str(), "rb");
     if (!f) {
         if (err) *err = "cannot open OCRV file: " + path;
@@ -186,14 +209,30 @@ inline bool inspect_ocrv_header(const std::string& path, OcrvHeader* out, std::s
     }
     OcrvHeader h{};
     const size_t n = std::fread(&h, 1, sizeof(OcrvHeader), f);
+    uint64_t file_bytes = 0;
+    if (verify_file_size && std::fseek(f, 0, SEEK_END) == 0) {
+        const long end_pos = std::ftell(f);
+        if (end_pos >= 0) file_bytes = static_cast<uint64_t>(end_pos);
+    }
     std::fclose(f);
     if (n != sizeof(OcrvHeader) || std::memcmp(h.magic, "OCRV", 4) != 0) {
         if (err) *err = "invalid OCRV magic or truncated header: " + path;
         return false;
     }
-    if (h.R == 0 || h.R > kMaxBanks || h.L == 0 || h.D == 0 || h.d_proj != kProjDim) {
+    if (h.R == 0 || h.R > kMaxBanks || h.L == 0 || h.D == 0 ||
+        h.router_layer >= h.L || h.d_proj == 0 || h.d_hid == 0) {
         if (err) *err = "unsupported OCRV geometry in: " + path;
         return false;
+    }
+    if (verify_file_size) {
+        const uint64_t expected = calc_ocrv_file_bytes(h);
+        if (file_bytes != expected) {
+            if (err) {
+                *err = "OCRV file size mismatch in " + path + " (got " +
+                       std::to_string(file_bytes) + ", expected " + std::to_string(expected) + ")";
+            }
+            return false;
+        }
     }
     if (out) *out = h;
     return true;

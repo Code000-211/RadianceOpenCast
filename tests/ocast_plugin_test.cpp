@@ -3023,9 +3023,10 @@ void test_v70_ocrv_protocol_and_live_gateway_e2e() {
 
     const std::string tmp_ocrv = "/tmp/ocast_v7_test.ocrv";
     {
+        /* Match real NemoChonk-Nano-95B 18-bank OCRV geometry (dp=36, dh=72, ood_rank=16 -> 50,456,364 B) */
         OcrvHeader h{};
         std::memcpy(h.magic, "OCRV", 4);
-        h.R = 18; h.L = 72; h.D = 9216; h.router_layer = 22; h.d_proj = 64; h.d_hid = 128; h.n_routes = 4;
+        h.R = 18; h.L = 72; h.D = 9216; h.router_layer = 22; h.d_proj = 36; h.d_hid = 72; h.ood_rank = 16;
         FILE* f = std::fopen(tmp_ocrv.c_str(), "wb");
         CHECK(f != nullptr);
         CHECK(std::fwrite(&h, 1, sizeof(h), f) == sizeof(h));
@@ -3033,7 +3034,25 @@ void test_v70_ocrv_protocol_and_live_gateway_e2e() {
         OcrvHeader got{};
         std::string err;
         CHECK(inspect_ocrv_header(tmp_ocrv, &got, &err));
-        CHECK(got.R == 18 && got.L == 72 && got.D == 9216 && got.router_layer == 22);
+        CHECK(got.R == 18 && got.L == 72 && got.D == 9216 && got.router_layer == 22 &&
+              got.d_proj == 36 && got.d_hid == 72 && got.ood_rank == 16);
+        CHECK(calc_ocrv_file_bytes(got) == 50456364ULL);
+        /* Full size check must reject header-only truncated file */
+        CHECK(!inspect_ocrv_header(tmp_ocrv, &got, &err, true));
+        std::remove(tmp_ocrv.c_str());
+
+        /* Full payload verification on a tiny valid OCRV file */
+        OcrvHeader small{};
+        std::memcpy(small.magic, "OCRV", 4);
+        small.R = 2; small.L = 4; small.D = 8; small.router_layer = 1;
+        small.d_proj = 4; small.d_hid = 6; small.ood_rank = 2;
+        const std::vector<float> payload(static_cast<size_t>(calc_ocrv_payload_floats(small)), 0.0f);
+        FILE* fs = std::fopen(tmp_ocrv.c_str(), "wb");
+        CHECK(fs != nullptr);
+        CHECK(std::fwrite(&small, 1, sizeof(small), fs) == sizeof(small));
+        CHECK(std::fwrite(payload.data(), sizeof(float), payload.size(), fs) == payload.size());
+        std::fclose(fs);
+        CHECK(inspect_ocrv_header(tmp_ocrv, &got, &err, true));
         std::remove(tmp_ocrv.c_str());
     }
 
