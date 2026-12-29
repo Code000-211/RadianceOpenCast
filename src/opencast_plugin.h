@@ -249,11 +249,19 @@ struct BoundOpInstance {
     int32_t*        d_slot_blend_route2   = nullptr; /* [OPENCAST_MAX_PLUGIN_SLOTS] */
     float*          d_slot_blend_w2       = nullptr; /* [OPENCAST_MAX_PLUGIN_SLOTS] */
     float*          d_slot_difficulty     = nullptr; /* [OPENCAST_MAX_PLUGIN_SLOTS] */
+    /* v6.5.1 Dual-Depth early prefill router probe (populated at early_probe_gate in hc_token_gate_eval). */
+    int32_t         has_early_router      = 0;
+    int32_t         early_probe_gate      = -1;
+    const float*    d_early_rtbl          = nullptr; /* [early_mu (hn), early_p (mlp_d_proj * hn)] */
+    float*          d_slot_early_proj     = nullptr; /* [OPENCAST_MAX_PLUGIN_SLOTS * OPENCAST_MLP_MAX_PROJ] */
+    int32_t*        d_slot_has_early      = nullptr; /* [OPENCAST_MAX_PLUGIN_SLOTS] */
 };
 
 /* Pack v6.5 ML router tensors & short-route difficulty penalties into contiguous F32 table. */
 bool pack_ml_router_table(const BundleFile& bf, int64_t hn, std::vector<float>* out_tbl,
                           int32_t* out_d_proj, int32_t* out_d_hid, bool* out_has_val);
+bool pack_early_router_table(const BundleFile& bf, int64_t hn, int32_t expected_dp,
+                             std::vector<float>* out_tbl);
 
 const RuntimeBundle& runtime_bundle();
 int                  plugin_open();

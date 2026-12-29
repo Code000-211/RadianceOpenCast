@@ -1,0 +1,104 @@
+/* ocast_v7_gateway.h -- Zero-dependency C++17 OpenCAST v7.0 System-1 Live Gateway.
+ *
+ * Drop-in OpenAI-compatible HTTP/SSE proxy (`POST /v1/chat/completions`, `GET /v1/models`,
+ * `GET /health`) paired with `opencast_tap.so` (Protocol v4 `LiveCtrlBlock` + `.ocrv`):
+ *   - Atomic per-request `RequestPolicyQueue[16]` GPU isolation via `live_ctrl.bin`
+ *   - Creative Stock-Bypass (pins `master_enable=OFF` on creative prose/poems/acrostics)
+ *   - Unlimited (`--no-cap`) brake & decay ramp scaling (`40k..72k`, `cap_decay 120k..160k`)
+ *   - Native C++ Cost-Aware DEER+EAT early exit (arXiv:2504.15895 + 2604.00018 + 2606.30852)
+ *   - Native C++ s1 Budget Forcing (arXiv:2501.19393) when a tight `max_tokens` cap is set
+ *   - 15-second SSE keepalives (`: keepalive`) preventing client timeouts on long traces
+ */
+#pragma once
+
+#include "ocrv_protocol.h"
+
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace ocast {
+namespace v7 {
+
+struct TokenLogprobInfo {
+    double              logprob = 0.0;
+    std::vector<double> top_logprobs;
+};
+
+struct V7GatewayConfig {
+    std::string listen_host           = "127.0.0.1";
+    int         listen_port           = 8200;
+    std::string backend_host          = "127.0.0.1";
+    int         backend_port          = 8098;
+    std::string live_ctrl_path;               /* Path to 32 KB `live_ctrl.bin` (optional if proxy-only) */
+    std::string default_model         = "nemochonk-nano-95b-v1-next";
+
+    bool        creative_stock_bypass = true;
+    bool        allow_alpha_head      = true;
+    bool        deer_early_exit       = true;
+    bool        cost_aware_deer_eat   = true;
+    int         deer_min_think_tok    = 6000;
+    int         deer_probe_max_tokens = 384;
+    double      deer_conf_thr         = -0.18;
+    double      deer_eat_max_entropy  = 0.12;
+    int         deer_max_probes       = 2;
+
+    bool        s1_budget_forcing     = true;
+    double      s1_think_cap_ratio    = 0.84;
+    int         s1_min_answer_tokens  = 2048;
+    int         top_logprobs          = 5;
+    int         sse_keepalive_sec     = 15;
+    int         upstream_timeout_sec  = 1800;
+};
+
+struct V7PromptDecision {
+    std::string       task_type;
+    bool              master_enable = true;
+    int32_t           hint_route    = 0;
+    v4::RoutePolicy   policy{};
+};
+
+struct V7GatewayStats {
+    uint64_t requests_total         = 0;
+    uint64_t creative_bypass_total  = 0;
+    uint64_t deer_probes_total      = 0;
+    uint64_t deer_accepted_total    = 0;
+    uint64_t s1_forced_total        = 0;
+    uint64_t gpu_enqueues_total     = 0;
+};
+
+/* Pure, unit-testable v7 helpers. */
+std::pair<std::string, std::string> split_think_close(const std::string& text);
+std::string snap_to_line_boundary(const std::string& text, size_t max_trim = 240);
+std::pair<double, double> compute_conf_and_eat_entropy(const std::vector<TokenLogprobInfo>& items);
+V7PromptDecision classify_and_build_policy(
+    const std::string& prompt_text,
+    size_t full_ctx_chars,
+    const v4::RoutePolicy& base_pol,
+    int max_tokens, /* <0 means unlimited / --no-cap */
+    const V7GatewayConfig& cfg
+);
+
+class V7LiveGateway {
+public:
+    V7LiveGateway();
+    ~V7LiveGateway();
+
+    V7LiveGateway(const V7LiveGateway&)            = delete;
+    V7LiveGateway& operator=(const V7LiveGateway&) = delete;
+
+    bool           start(const V7GatewayConfig& cfg, std::string* err);
+    void           stop();
+    bool           running() const;
+    int            bound_port() const;
+    V7GatewayStats stats() const;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+}  /* namespace v7 */
+}  /* namespace ocast */

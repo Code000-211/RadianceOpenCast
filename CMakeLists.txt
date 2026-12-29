@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(RadianceOpenCast VERSION 6.5.0 LANGUAGES CXX)
+project(RadianceOpenCast VERSION 7.0.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -12,6 +12,7 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
 endif()
 
 option(OPENCAST_WITH_HIP "Build ROCm/HIP device kernels (gfx11/gfx12)" ON)
+option(OPENCAST_BUILD_TAP "Build universal Protocol v4 OCRV GPU steering plugin (opencast_tap.so)" ON)
 option(OPENCAST_BUILD_TESTS "Build standalone CTest unit tests" ON)
 option(OPENCAST_BUILD_PROXY "Build standalone ocast-ttc-proxy sidecar binary" ON)
 set(RADIANCE_SRC_DIR "" CACHE PATH "Path to Radiance source tree (fallback when find_package(radiance) is not used)")
@@ -134,12 +135,37 @@ else()
   target_compile_options(opencast PRIVATE -ffp-contract=off -Wall -Wextra)
 endif()
 
-# 4. Standalone sidecar Multi-Stream TTC Gateway binary `ocast-ttc-proxy` (zero Radiance link deps).
+# 3b. Build the universal Protocol v4 OCRV kernel-wrapping plugin `opencast_tap.so` (HIP).
+if(OPENCAST_HIP_ENABLED AND OPENCAST_BUILD_TAP)
+  add_library(opencast_tap MODULE ${CMAKE_CURRENT_SOURCE_DIR}/src/opencast_tap_v4.hip)
+  set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/src/opencast_tap_v4.hip PROPERTIES LANGUAGE HIP)
+  set_target_properties(opencast_tap PROPERTIES
+    PREFIX ""
+    POSITION_INDEPENDENT_CODE ON
+    HIP_ARCHITECTURES "${OPENCAST_GPU_TARGETS}"
+    HIP_STANDARD 17
+    HIP_STANDARD_REQUIRED ON)
+  if(OPENCAST_USE_RAD_PLUGIN_MACRO)
+    target_link_libraries(opencast_tap PRIVATE rad_abi Threads::Threads ${CMAKE_DL_LIBS})
+  else()
+    target_include_directories(opencast_tap PRIVATE ${OPENCAST_ABI_INCLUDE_DIR})
+    target_link_libraries(opencast_tap PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
+  endif()
+  target_include_directories(opencast_tap PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  if(TARGET hip::host)
+    target_link_libraries(opencast_tap PRIVATE hip::host)
+  endif()
+  target_compile_options(opencast_tap PRIVATE $<$<COMPILE_LANGUAGE:HIP>:--no-offload-compress>)
+  target_link_options(opencast_tap PRIVATE $<$<LINK_LANGUAGE:HIP>:--no-offload-compress>)
+endif()
+
+# 4. Standalone sidecar Gateway binary `ocast-ttc-proxy` (v7 Live System-1 + Classic Multi-Stream TTC).
 if(OPENCAST_BUILD_PROXY)
   add_executable(ocast-ttc-proxy
     ${CMAKE_CURRENT_SOURCE_DIR}/tools/ocast_ttc_proxy.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/ocast_loader.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/ocast_ttc_gateway.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/ocast_v7_gateway.cpp
   )
   target_include_directories(ocast-ttc-proxy PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(ocast-ttc-proxy PRIVATE Threads::Threads)
@@ -153,6 +179,7 @@ if(OPENCAST_BUILD_TESTS)
     ${CMAKE_CURRENT_SOURCE_DIR}/tests/ocast_plugin_test.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/ocast_loader.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/ocast_ttc_gateway.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/ocast_v7_gateway.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/opencast_host.cpp
   )
   target_include_directories(ocast_plugin_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)

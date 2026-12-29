@@ -1,6 +1,13 @@
-/* ocast_ttc_proxy.cpp -- Standalone Multi-Stream TTC Gateway sidecar for Stock Radiance. */
+/* ocast_ttc_proxy.cpp -- Standalone OpenCAST v7.0 Gateway sidecar for Radiance.
+ * Supports BOTH:
+ *   1. OpenCAST v7.0 Live Mode (`--live-ctrl <live_ctrl.bin>`): Protocol v4 per-request GPU
+ *      isolation (`RequestPolicyQueue[16]`), Creative Stock-Bypass, Unlimited 40k..72k ramps,
+ *      Cost-Aware DEER+EAT early exit, s1 Budget Forcing, and 15s SSE keepalives.
+ *   2. Classic Multi-Stream TTC Mode (`--bundle <file.ocast>`): v6.x DeepConf W=2048 + Judge.
+ */
 #include "ocast_format.h"
 #include "ocast_ttc_gateway.h"
+#include "ocast_v7_gateway.h"
 
 #include <atomic>
 #include <chrono>
@@ -21,25 +28,40 @@ void on_signal(int) {
 
 void print_usage(const char* prog) {
     std::fprintf(stdout,
-                 "Usage: %s --bundle <file.ocast> [--listen [host:]port] [--backend [host:]port]\n\n"
-                 "Out-of-tree OpenCAST v6.3 Multi-Stream TTC Gateway for Stock Radiance.\n"
+                 "Usage:\n"
+                 "  %s --live-ctrl <live_ctrl.bin> [--listen [host:]port] [--backend [host:]port] [v7 options]\n"
+                 "  %s --bundle <file.ocast>       [--listen [host:]port] [--backend [host:]port]\n\n"
+                 "Zero-dependency C++17 OpenCAST v7.0 Gateway for Radiance.\n"
                  "Options:\n"
-                 "  -b, --bundle  <path>        Path to .ocast bundle (or $OPENCAST_BUNDLE)\n"
-                 "  -l, --listen  <[host:]port> Listen endpoint (default: 127.0.0.1:8081)\n"
-                 "  -u, --backend <[host:]port> Radiance HTTP backend (default: 127.0.0.1:8080)\n"
+                 "  -c, --live-ctrl <path>      Protocol v4 32 KB live_ctrl.bin (enables v7 System-1 mode)\n"
+                 "      --v7-proxy-only         Enable v7 DEER+EAT / s1 mode without live_ctrl.bin IPC\n"
+                 "  -m, --model     <name>      Default model name for /v1/models (v7 mode)\n"
+                 "      --no-deer               Disable Cost-Aware DEER+EAT early exit (v7 mode)\n"
+                 "      --no-s1                 Disable s1 Budget Forcing on capped requests (v7 mode)\n"
+                 "      --no-creative-bypass    Disable Creative Stock-Bypass (v7 mode)\n"
+                 "  -b, --bundle    <path>      Classic .ocast bundle (or $OPENCAST_BUNDLE)\n"
+                 "  -l, --listen    <[host:]p>  Listen endpoint (default: 127.0.0.1:8200 v7 / :8081 classic)\n"
+                 "  -u, --backend   <[host:]p>  Radiance HTTP backend (default: 127.0.0.1:8098 v7 / :8080 classic)\n"
                  "  -h, --help                  Show this help message and exit\n",
-                 prog);
+                 prog, prog);
 }
 
 }  /* namespace */
 
 int main(int argc, char** argv) {
     std::string bundle_path;
+    std::string live_ctrl_path;
+    bool v7_proxy_only = false;
+    bool deer_on = true, s1_on = true, creative_bypass_on = true;
+    std::string model_name = "nemochonk-nano-95b-v1-next";
     if (const char* env_b = std::getenv("OPENCAST_BUNDLE"); env_b && *env_b) {
         bundle_path = env_b;
     }
-    std::string listen_spec  = "127.0.0.1:8081";
-    std::string backend_spec = "127.0.0.1:8080";
+    if (const char* env_c = std::getenv("OPENCAST_LIVE_CTRL"); env_c && *env_c) {
+        live_ctrl_path = env_c;
+    }
+    std::string listen_spec;
+    std::string backend_spec;
     if (const char* env_p = std::getenv("OPENCAST_TTC_PORT"); env_p && *env_p) {
         listen_spec = std::string("127.0.0.1:") + env_p;
     }
@@ -53,6 +75,21 @@ int main(int argc, char** argv) {
             print_usage(argv[0]);
             return 0;
         }
+        if ((std::strcmp(a, "-c") == 0 || std::strcmp(a, "--live-ctrl") == 0) && i + 1 < argc) {
+            live_ctrl_path = argv[++i];
+            continue;
+        }
+        if (std::strcmp(a, "--v7-proxy-only") == 0) {
+            v7_proxy_only = true;
+            continue;
+        }
+        if ((std::strcmp(a, "-m") == 0 || std::strcmp(a, "--model") == 0) && i + 1 < argc) {
+            model_name = argv[++i];
+            continue;
+        }
+        if (std::strcmp(a, "--no-deer") == 0) { deer_on = false; continue; }
+        if (std::strcmp(a, "--no-s1") == 0) { s1_on = false; continue; }
+        if (std::strcmp(a, "--no-creative-bypass") == 0) { creative_bypass_on = false; continue; }
         if ((std::strcmp(a, "-b") == 0 || std::strcmp(a, "--bundle") == 0) && i + 1 < argc) {
             bundle_path = argv[++i];
             continue;
@@ -60,7 +97,7 @@ int main(int argc, char** argv) {
         if ((std::strcmp(a, "-l") == 0 || std::strcmp(a, "--listen") == 0) && i + 1 < argc) {
             listen_spec = argv[++i];
             continue;
-            }
+        }
         if ((std::strcmp(a, "-u") == 0 || std::strcmp(a, "--backend") == 0) && i + 1 < argc) {
             backend_spec = argv[++i];
             continue;
@@ -70,8 +107,52 @@ int main(int argc, char** argv) {
         return 2;
     }
 
+    if (!live_ctrl_path.empty() || v7_proxy_only) {
+        if (listen_spec.empty())  listen_spec  = "127.0.0.1:8200";
+        if (backend_spec.empty()) backend_spec = "127.0.0.1:8098";
+        ocast::v7::V7GatewayConfig cfg;
+        cfg.live_ctrl_path        = live_ctrl_path;
+        cfg.default_model         = model_name;
+        cfg.deer_early_exit       = deer_on;
+        cfg.cost_aware_deer_eat   = deer_on;
+        cfg.s1_budget_forcing     = s1_on;
+        cfg.creative_stock_bypass = creative_bypass_on;
+        if (!ocast::parse_host_port_endpoint(listen_spec, "127.0.0.1", &cfg.listen_host, &cfg.listen_port)) {
+            std::fprintf(stderr, "ocast-ttc-proxy: invalid --listen endpoint '%s'\n", listen_spec.c_str());
+            return 2;
+        }
+        if (!ocast::parse_host_port_endpoint(backend_spec, "127.0.0.1", &cfg.backend_host, &cfg.backend_port)) {
+            std::fprintf(stderr, "ocast-ttc-proxy: invalid --backend endpoint '%s'\n", backend_spec.c_str());
+            return 2;
+        }
+        ocast::v7::V7LiveGateway gw;
+        std::string err;
+        if (!gw.start(cfg, &err)) {
+            std::fprintf(stderr, "ocast-ttc-proxy (v7): failed to start gateway: %s\n", err.c_str());
+            return 1;
+        }
+        std::signal(SIGINT, on_signal);
+        std::signal(SIGTERM, on_signal);
+        std::fprintf(stderr,
+                     "ocast-ttc-proxy v7.0: listening on http://%s:%d/v1 -> backend http://%s:%d "
+                     "(live_ctrl=%s, deer_eat=%d, s1=%d, creative_bypass=%d)\n",
+                     cfg.listen_host.c_str(), gw.bound_port(),
+                     cfg.backend_host.c_str(), cfg.backend_port,
+                     live_ctrl_path.empty() ? "<proxy-only>" : live_ctrl_path.c_str(),
+                     (int)cfg.deer_early_exit, (int)cfg.s1_budget_forcing, (int)cfg.creative_stock_bypass);
+        while (!g_quit.load(std::memory_order_acquire)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        }
+        std::fprintf(stderr, "ocast-ttc-proxy v7.0: shutting down...\n");
+        gw.stop();
+        return 0;
+    }
+
+    if (listen_spec.empty())  listen_spec  = "127.0.0.1:8081";
+    if (backend_spec.empty()) backend_spec = "127.0.0.1:8080";
+
     if (bundle_path.empty()) {
-        std::fprintf(stderr, "ocast-ttc-proxy: --bundle <file.ocast> (or $OPENCAST_BUNDLE) is required\n");
+        std::fprintf(stderr, "ocast-ttc-proxy: --live-ctrl <live_ctrl.bin> OR --bundle <file.ocast> is required\n");
         return 2;
     }
 

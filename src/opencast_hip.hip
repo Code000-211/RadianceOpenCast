@@ -937,6 +937,8 @@ void ocast_cast_route_kernel(const uint16_t* __restrict__ h,
                              int32_t* __restrict__ slot_blend_route2,
                              float* __restrict__ slot_blend_w2,
                              float* __restrict__ slot_difficulty,
+                             const float* __restrict__ slot_early_proj,
+                             int32_t* __restrict__ slot_has_early,
                              uint32_t param_guard_flags,
                              ocast::RouteTelemetryShared* telem,
                              int tp_rank,
@@ -945,6 +947,7 @@ void ocast_cast_route_kernel(const uint16_t* __restrict__ h,
                              int ood_rank, float ood_max_dist, int ood_norm,
                              int mlp_dp, int mlp_dh, int mlp_ctx_cap,
                              int mlp_has_val, int mlp_topk, int mlp_has_mina,
+                             int has_early_router,
                              float mlp_scale, float mlp_temp, float mlp_min_p2,
                              float mlp_min_act, float mlp_unst_th) {
     const long r = blockIdx.x;
@@ -1123,7 +1126,24 @@ void ocast_cast_route_kernel(const uint16_t* __restrict__ h,
         const float* sh_pen = val_w + (long)mlp_dh + 1;
 
         const int n_ctx = s_n_ctx;
-        if (n_ctx <= 1) {
+        if (has_early_router != 0) {
+            const bool have_e = (slot_early_proj != nullptr && slot_has_early != nullptr &&
+                                 slot >= 0 && slot < OPENCAST_MAX_PLUGIN_SLOTS &&
+                                 slot_has_early[slot] != 0);
+            for (int k = 0; k < mlp_dp; ++k) {
+                const float* pk = P_mat + (long)k * hn;
+                float acc = 0.0f;
+                for (long j = threadIdx.x; j < hn; j += kThreads) {
+                    acc += ((bf2f(hp[j]) - mu[j]) * inv_norm) * pk[j];
+                }
+                const float tot = hc_red1(acc, s_red[0]);
+                if (threadIdx.x == 0) {
+                    s_p_last[k] = tot;
+                    s_p_ctx[k]  = have_e ? slot_early_proj[(long)slot * OPENCAST_MLP_MAX_PROJ + k] : 0.0f;
+                }
+            }
+            if (have_e && threadIdx.x == 0) slot_has_early[slot] = 0;
+        } else if (n_ctx <= 1) {
             for (int k = 0; k < mlp_dp; ++k) {
                 const float* pk = P_mat + (long)k * hn;
                 float acc = 0.0f;
@@ -1553,6 +1573,9 @@ void ocast_token_gate_eval_kernel(const uint16_t* __restrict__ h,
                                   uint32_t* __restrict__ slot_cond_latch,
                                   const uint32_t* __restrict__ slot_guard_flags,
                                   const uint32_t* __restrict__ gate_guard_mask,
+                                  const float* __restrict__ early_rtbl,
+                                  float* __restrict__ slot_early_proj,
+                                  int32_t* __restrict__ slot_has_early,
                                   long rows, long n, int hc, long hrow,
                                   int n_gates, long rgrow,
                                   int eval_mask, int raw_mode,
@@ -1560,7 +1583,10 @@ void ocast_token_gate_eval_kernel(const uint16_t* __restrict__ h,
                                   int loop_pid_gate,
                                   uint32_t cond_probe_mask,
                                   uint32_t require_cond_gmask,
-                                  int cond_mode_and) {
+                                  int cond_mode_and,
+                                  int has_early_router,
+                                  int early_probe_gate,
+                                  int early_dp) {
     const int g = (int)blockIdx.x;
     const long r = (long)blockIdx.y;
     if (g >= n_gates || r >= rows) return;
@@ -1572,7 +1598,11 @@ void ocast_token_gate_eval_kernel(const uint16_t* __restrict__ h,
     const float* cfg = gcfg + (long)g * 5;
     const int pmask = (int)cfg[4];
     const bool is_cprobe = (((cond_probe_mask >> g) & 1u) != 0u) && (slot_cond_latch != nullptr);
-    const bool prefill_probe = (phase == 1) && is_cprobe &&
+    const bool is_eprobe = (has_early_router != 0) && (g == early_probe_gate) &&
+                           (early_rtbl != nullptr) && (slot_early_proj != nullptr) &&
+                           (slot_has_early != nullptr) &&
+                           (early_dp >= 1 && early_dp <= OPENCAST_MLP_MAX_PROJ);
+    const bool prefill_probe = (phase == 1) && (is_cprobe || is_eprobe) &&
                                (slot >= 0 && slot < OPENCAST_MAX_PLUGIN_SLOTS);
 
     if (prefill_probe) {
@@ -1592,6 +1622,35 @@ void ocast_token_gate_eval_kernel(const uint16_t* __restrict__ h,
         }
         __syncthreads();
         if (s_superseded) return;
+        if (is_eprobe) {
+            const long hn_e = (long)hc * n;
+            const uint16_t* hpe = h + r * hrow;
+            const float* emu = early_rtbl;
+            const float* ep_mat = early_rtbl + hn_e;
+            __shared__ float s_ered[kMaxWaves];
+            float ess = 0.0f;
+            for (long j = threadIdx.x; j < hn_e; j += kThreads) {
+                const float ed = bf2f(hpe[j]) - emu[j];
+                ess += ed * ed;
+            }
+            const float tot_ess = hc_red1(ess, s_ered);
+            const float einv_n = rsqrtf(tot_ess + 1e-12f);
+            for (int k = 0; k < early_dp; ++k) {
+                const float* epk = ep_mat + (long)k * hn_e;
+                float eacc = 0.0f;
+                for (long j = threadIdx.x; j < hn_e; j += kThreads) {
+                    eacc += ((bf2f(hpe[j]) - emu[j]) * einv_n) * epk[j];
+                }
+                const float etot = hc_red1(eacc, s_ered);
+                if (threadIdx.x == 0) {
+                    slot_early_proj[(long)slot * OPENCAST_MLP_MAX_PROJ + k] = etot;
+                }
+            }
+            if (threadIdx.x == 0) {
+                slot_has_early[slot] = 1;
+            }
+            if (!is_cprobe) return;
+        }
     } else {
         if (phase < 2 || phase > 4) {
             if (threadIdx.x == 0) {
@@ -2460,6 +2519,8 @@ extern "C" int ocast_hc_cast_route_hip(const RadArgs* a, RadStream stream) {
                        bi ? bi->d_slot_blend_route2 : nullptr,
                        bi ? bi->d_slot_blend_w2 : nullptr,
                        bi ? bi->d_slot_difficulty : nullptr,
+                       bi ? bi->d_slot_early_proj : nullptr,
+                       bi ? bi->d_slot_has_early : nullptr,
                        param_gf,
                        bi ? bi->d_telem : nullptr,
                        a ? a->rank : 0,
@@ -2471,6 +2532,7 @@ extern "C" int ocast_hc_cast_route_hip(const RadArgs* a, RadStream stream) {
                        bi ? bi->mlp_has_val_head : 0,
                        bi ? bi->mlp_soft_topk : 1,
                        bi ? bi->mlp_has_min_active : 0,
+                       bi ? bi->has_early_router : 0,
                        bi ? bi->mlp_scale : 1.0f,
                        bi ? bi->mlp_soft_temp : 1.0f,
                        bi ? bi->mlp_soft_min_prob : 0.22f,
@@ -2628,12 +2690,18 @@ extern "C" int ocast_hc_token_gate_eval_hip(const RadArgs* a, RadStream stream) 
                        bi ? bi->d_slot_cond_latch : nullptr,
                        bi ? bi->d_slot_guard_flags : nullptr,
                        bi ? bi->d_gate_guard_mask : nullptr,
+                       bi ? bi->d_early_rtbl : nullptr,
+                       bi ? bi->d_slot_early_proj : nullptr,
+                       bi ? bi->d_slot_has_early : nullptr,
                        (long)rows, (long)n, (int)hc, (long)hrow, n_gates, (long)rgrow,
                        eval_mask, raw_mode, k_protos, stream_mean_cos,
                        bi ? bi->loop_pid_gate : 0,
                        bi ? bi->cond_probe_mask : 0u,
                        bi ? bi->require_cond_gmask : 0u,
-                       bi ? bi->cond_mode_and : 0);
+                       bi ? bi->cond_mode_and : 0,
+                       bi ? bi->has_early_router : 0,
+                       bi ? bi->early_probe_gate : -1,
+                       bi ? bi->mlp_d_proj : 0);
     return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
 

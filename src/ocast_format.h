@@ -233,6 +233,8 @@ struct MlRouterPolicy {
     float   unstarve_hard_threshold = 0.0f;  /* >0: unstarve <think> & penalize short routes when q_hard >= thresh */
     float   short_route_penalty     = 1.5f;  /* logit penalty per (q_hard - thresh) on short-budget routes */
     float   ttc_min_difficulty      = 0.0f;  /* >0: gateway skips 3-stream TTC when q_hard < ttc_min_difficulty */
+    int32_t early_layer             = -1;    /* >=0: v6.5.1 dual-depth early prefill probe layer (e.g. L14) */
+    int32_t early_probe_gate        = -1;    /* >=0: token_gate idx evaluated at early_layer (-1 = auto) */
 };
 
 struct BundlePolicy {
@@ -348,5 +350,7 @@ int read_tensor_f32(const BundleFile& f, const TensorEntry& t,
 /* Pack v6.5 ML router tensors & short-route difficulty penalties into contiguous F32 table. */
 bool pack_ml_router_table(const BundleFile& bf, int64_t hn, std::vector<float>* out_tbl,
                           int32_t* out_d_proj, int32_t* out_d_hid, bool* out_has_val);
+bool pack_early_router_table(const BundleFile& bf, int64_t hn, int32_t expected_dp,
+                             std::vector<float>* out_tbl);
 
 }  /* namespace ocast */

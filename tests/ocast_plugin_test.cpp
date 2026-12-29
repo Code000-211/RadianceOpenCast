@@ -3,6 +3,8 @@
  * cosine, and dlopen ABI-49 verification of opencast.so). */
 #include "ocast_format.h"
 #include "ocast_ttc_gateway.h"
+#include "ocast_v7_gateway.h"
+#include "ocrv_protocol.h"
 #include "opencast_kernels.h"
 #include "opencast_plugin.h"
 #include "rad_abi.h"
@@ -1377,7 +1379,7 @@ void test_v63_plugin_options_abi() {
     if (info_fn) {
         const RadPluginInfo* info = info_fn();
         CHECK(info != nullptr);
-        if (info) CHECK(std::strcmp(info->version, "6.5.0") == 0);
+        if (info) CHECK(std::strcmp(info->version, "7.0.0") == 0);
     }
     if (opt_n_fn && opt_at) {
         CHECK(opt_n_fn() == 5);
@@ -2822,6 +2824,413 @@ void test_v65_multiview_mlp_router_soft_blend_and_difficulty_head() {
     CHECK(pid_st[0] < 0.80f);
 }
 
+void test_v651_dual_depth_early_layer_router_probe() {
+    /* Verify v6.5.1 Dual-Depth `[L_early -> L_late]` prefill router probe:
+     *  1. Policy JSON auto-resolves `ml_router.early_layer = 14` -> `early_probe_gate = 1` (gate at L14).
+     *  2. `ocast_hc_token_gate_eval_host` at L14 (`phase == 1`) projects the last non-superseded
+     *     prefill row of slot 0 into `slot_early_proj[0, 0..dp-1]` and sets `slot_has_early[0] = 1`.
+     *  3. `ocast_hc_cast_route_host` at L18 (`phase == 1`) consumes `p_ctx = slot_early_proj[0]`
+     *     alongside `p_last` from L18, rescuing a constrained essay into `structured_format` (Route 1)
+     *     instead of abstaining (`< 0.0`), and resets `slot_has_early[0] = 0` after consumption!
+     */
+    const std::string pjson = R"({
+      "mode": "cast",
+      "hc": 1,
+      "layer_range": [23, 28],
+      "cast": {
+        "router_layer": 18,
+        "n_routes": 2,
+        "n_experts": 2,
+        "route_names": ["anti_overthink", "structured_format"],
+        "route_map": [[-1, 0, -1], [-1, 0, 1]],
+        "router_bias": [-2.0, -0.20],
+        "ml_router": {
+          "enabled": true,
+          "d_proj": 2,
+          "d_hid": 2,
+          "ctx_samples": 1,
+          "mlp_scale": 1.0,
+          "soft_topk": 1,
+          "min_active_score": 0.0,
+          "early_layer": 14
+        }
+      },
+      "token_gates": {
+        "gate_layer": 23,
+        "k_protos": 1,
+        "gates": [
+          {"name": "loop_brake", "gate_layer": 23, "layer_range": [23, 28], "tau_lo": 0.5, "tau_hi": 0.8, "phase_mask": 3},
+          {"name": "tool_irrelevance_abstain", "gate_layer": 14, "layer_range": [14, 19], "tau_lo": 0.8, "tau_hi": 0.9, "phase_mask": 4}
+        ]
+      }
+    })";
+    ocast::BundleFile bf_dual{};
+    std::string err;
+    std::vector<uint8_t> raw_dual = build_ocast(
+        pjson,
+        {
+            { "router.mu",       { { 4 },    { 0, 0, 0, 0 } } },
+            { "router.w",        { { 2, 4 }, { 0, 0, 0, 0,  0, 0, 0, 0 } } },
+            { "router.early_mu", { { 4 },    { 0, 0, 0, 0 } } },
+            { "router.early_p",  { { 2, 4 }, { 0, 0, 1, 0,  0, 0, 0, 1 } } },
+        },
+        2u,
+        0x27u);
+    CHECK(ocast::parse_bytes(std::move(raw_dual), "dual_depth_test", &bf_dual, &err) == 0);
+    CHECK(bf_dual.policy.ml_router.early_layer == 14);
+    CHECK(bf_dual.policy.ml_router.early_probe_gate == 1);
+
+    const int64_t n = 4, hc = 1, n_routes = 2, n_gates = 2, ms = 4;
+    const int32_t dp = 2, dh = 2;
+
+    std::vector<float> early_t;
+    CHECK(ocast::pack_early_router_table(bf_dual, n * hc, dp, &early_t));
+    CHECK(early_t.size() == (size_t)((1 + dp) * n));
+
+    std::vector<float> rtbl((size_t)((1 + n_routes) * n + n_routes), 0.0f);
+    /* Linear bias at L18 starts slightly negative (-0.20 < 0.0 -> would ABSTAIN without L14 probe!). */
+    rtbl[(1 + n_routes) * n + 0] = -2.0f;
+    rtbl[(1 + n_routes) * n + 1] = -0.20f;
+
+    /* Late P_L18 [2, 4] reads dims (0, 1); Early P_L14 [2, 4] reads dims (2, 3)! */
+    std::vector<float> P_late  = { 1, 0, 0, 0,   0, 1, 0, 0 };
+    /* W1 [2, 4] over [p_last(0..1), p_early(0..1)]: u0 = SiLU(4 * p_early[0])! */
+    std::vector<float> W1 = {
+        0, 0,   4.0f, 0,
+        0, 0,   0,    0,
+    };
+    std::vector<float> b1 = { 0.0f, 0.0f };
+    std::vector<float> W2 = {
+        0.0f, 0.0f,
+        0.5f, 0.0f,              /* +0.5 * u0 lifts Route 1 well above 0.0! */
+    };
+    std::vector<float> b2 = { 0.0f, 0.0f };
+    std::vector<float> val_w = { 0.0f, 0.0f };
+    float val_b = 0.0f;
+    std::vector<float> short_pen = { 0.0f, 0.0f };
+
+    std::vector<float> mlp_tbl;
+    mlp_tbl.insert(mlp_tbl.end(), P_late.begin(), P_late.end());
+    mlp_tbl.insert(mlp_tbl.end(), W1.begin(), W1.end());
+    mlp_tbl.insert(mlp_tbl.end(), b1.begin(), b1.end());
+    mlp_tbl.insert(mlp_tbl.end(), W2.begin(), W2.end());
+    mlp_tbl.insert(mlp_tbl.end(), b2.begin(), b2.end());
+    mlp_tbl.insert(mlp_tbl.end(), val_w.begin(), val_w.end());
+    mlp_tbl.push_back(val_b);
+    mlp_tbl.insert(mlp_tbl.end(), short_pen.begin(), short_pen.end());
+
+    std::vector<float>   gtbl((size_t)(2 * n_gates * n), 0.0f);
+    std::vector<float>   gcfg = { 0.5f, 0.8f, 1.0f, 1.0f, 3.0f,  0.8f, 0.9f, 1.0f, 1.0f, 4.0f };
+    std::vector<float>   slot_eproj((size_t)OPENCAST_MAX_PLUGIN_SLOTS * OPENCAST_MLP_MAX_PROJ, 0.0f);
+    std::vector<int32_t> slot_hearly(OPENCAST_MAX_PLUGIN_SLOTS, 0);
+    std::vector<int32_t> slot_rt(OPENCAST_MAX_PLUGIN_SLOTS, -1);
+
+    ocast::BoundOpInstance bi{};
+    bi.d_rtbl               = rtbl.data();
+    bi.d_gtbl               = gtbl.data();
+    bi.d_gcfg               = gcfg.data();
+    bi.has_ml_router        = 1;
+    bi.mlp_d_proj           = dp;
+    bi.mlp_d_hid            = dh;
+    bi.mlp_ctx_samples      = 1;
+    bi.mlp_soft_topk        = 1;
+    bi.mlp_has_min_active   = 1;
+    bi.mlp_min_active_score = 0.0f;
+    bi.mlp_scale            = 1.0f;
+    bi.d_mlp_tbl            = mlp_tbl.data();
+    bi.d_slot_route         = slot_rt.data();
+    bi.has_early_router     = 1;
+    bi.early_probe_gate     = 1;
+    bi.d_early_rtbl         = early_t.data();
+    bi.d_slot_early_proj    = slot_eproj.data();
+    bi.d_slot_has_early     = slot_hearly.data();
+
+    /* Step 1: L14 `hc_token_gate_eval` on 2-row prefill for slot 0 (row 0 superseded, row 1 has dim 2 = 1.0!). */
+    std::vector<float> h_l14 = {
+        0.0f, 0.0f, -1.0f, 0.0f,  /* superseded earlier token */
+        0.0f, 0.0f,  1.0f, 0.0f,  /* final prefill token at L14 carrying constraint signal! */
+    };
+    std::vector<int32_t> on_pf(2, (0 << 8) | 1);
+    std::vector<float> rg_out(2 * n_gates, -9.0f);
+    RadParam ep[] = {
+        pi("M", 2), pi("n", n), pi("hc", hc), pi("n_gates", n_gates),
+        pi("eval_mask", (1 << 1)), pi("raw_mode", 1), ps("dtype", "f32"),
+    };
+    {
+        RadTensor ts[] = {
+            make_t(h_l14.data(), RAD_F32, 2, n),
+            make_t(gtbl.data(), RAD_F32, (int64_t)gtbl.size()),
+            make_t(gcfg.data(), RAD_F32, n_gates, 5),
+            make_t(on_pf.data(), RAD_I32, 2),
+            make_t(rg_out.data(), RAD_F32, 2, n_gates),
+        };
+        RadArgs a{}; a.t = ts; a.n_t = 5; a.p = ep; a.n_p = 7; a.instance = &bi;
+        CHECK(ocast_hc_token_gate_eval_host(&a, nullptr) == RAD_OK);
+    }
+    CHECK(slot_hearly[0] == 1);
+    CHECK_NEAR(slot_eproj[0], 1.0f, 1e-5);
+    CHECK_NEAR(rg_out[1 * n_gates + 1], 0.0f, 1e-6);
+
+    /* Step 2: L18 `hc_cast_route` where L18 hidden state ONLY has dim 0 = 1.0 (zero dim 2!).
+     * Dual-depth L14 projection lifts Route 1 (`structured_format`) from -0.20 to +1.76 > 0.0! */
+    std::vector<float> h_l18 = {
+        1.0f, 0.0f, 0.0f, 0.0f,
+        1.0f, 0.0f, 0.0f, 0.0f,
+    };
+    std::vector<int32_t> sr(ms, -2);
+    RadParam rp[] = {
+        pi("M", 2), pi("n", n), pi("hc", hc), pi("n_routes", n_routes),
+        pi("max_slots", ms), pf("min_margin", 0.0), ps("dtype", "f32"),
+    };
+    {
+        RadTensor ts[] = {
+            make_t(h_l18.data(), RAD_F32, 2, n),
+            make_t(rtbl.data(), RAD_F32, (int64_t)rtbl.size()),
+            make_t(on_pf.data(), RAD_I32, 2),
+            make_t(sr.data(), RAD_I32, ms),
+        };
+        RadArgs a{}; a.t = ts; a.n_t = 4; a.p = rp; a.n_p = 7; a.instance = &bi;
+        CHECK(ocast_hc_cast_route_host(&a, nullptr) == RAD_OK);
+    }
+    CHECK(sr[0] == 1);
+    CHECK(slot_hearly[0] == 0); /* Consumed & cleared! */
+
+    /* Step 3: Calling L18 `hc_cast_route` AGAIN without a preceding L14 probe falls back to L18-only
+     * (`p_ctx = p_last`), yielding score -0.20 < 0.0 -> ABSTAIN (`-1`), proving zero stale state leak! */
+    {
+        RadTensor ts[] = {
+            make_t(h_l18.data(), RAD_F32, 2, n),
+            make_t(rtbl.data(), RAD_F32, (int64_t)rtbl.size()),
+            make_t(on_pf.data(), RAD_I32, 2),
+            make_t(sr.data(), RAD_I32, ms),
+        };
+        RadArgs a{}; a.t = ts; a.n_t = 4; a.p = rp; a.n_p = 7; a.instance = &bi;
+        CHECK(ocast_hc_cast_route_host(&a, nullptr) == RAD_OK);
+    }
+    CHECK(sr[0] == -1);
+}
+
+void test_v70_ocrv_protocol_and_live_gateway_e2e() {
+    using namespace ocast::v4;
+    using namespace ocast::v7;
+
+    /* 1. Protocol v4 POD struct size invariants + synthetic OCRV header inspection */
+    CHECK(sizeof(OcrvHeader) == 60);
+    CHECK(sizeof(RoutePolicy) == 176);
+    CHECK(sizeof(RequestPolicySlot) == 192);
+    CHECK(sizeof(LiveCtrlBlock) == 32768);
+    CHECK(sizeof(LiveTelemBlock) == 32768);
+
+    const std::string tmp_ocrv = "/tmp/ocast_v7_test.ocrv";
+    {
+        OcrvHeader h{};
+        std::memcpy(h.magic, "OCRV", 4);
+        h.R = 18; h.L = 72; h.D = 9216; h.router_layer = 22; h.d_proj = 64; h.d_hid = 128; h.n_routes = 4;
+        FILE* f = std::fopen(tmp_ocrv.c_str(), "wb");
+        CHECK(f != nullptr);
+        CHECK(std::fwrite(&h, 1, sizeof(h), f) == sizeof(h));
+        std::fclose(f);
+        OcrvHeader got{};
+        std::string err;
+        CHECK(inspect_ocrv_header(tmp_ocrv, &got, &err));
+        CHECK(got.R == 18 && got.L == 72 && got.D == 9216 && got.router_layer == 22);
+        std::remove(tmp_ocrv.c_str());
+    }
+
+    /* 2. Atomic LiveCtrlBlock save/load + RequestPolicyQueue[16] enqueue */
+    const std::string tmp_ctrl = "/tmp/ocast_v7_test_live_ctrl.bin";
+    {
+        LiveCtrlBlock blk{};
+        blk.magic       = kCtrlMagic;
+        blk.version     = kProtoVer;
+        blk.ctrl_seq    = 7;
+        blk.router_mode = kRouterContinuous;
+        blk.flags       = kFlagMasterEnable | kFlagDynamicDecode | kFlagHydraMudecOod;
+        blk.policies[0].bank_alpha[4] = 0.025f;
+        blk.policies[0].bank_alpha[5] = 0.105f;
+        blk.policies[0].gen_start     = 8200;
+        blk.policies[0].gen_full      = 13200;
+        blk.policies[0].rep_cos_thr   = 0.94f;
+        blk.policies[0].rep_streak_thr = 56;
+        std::string err;
+        CHECK(save_live_ctrl_atomic(tmp_ctrl, blk, &err));
+        LiveCtrlBlock loaded{};
+        CHECK(load_live_ctrl_file(tmp_ctrl, &loaded, &err));
+        CHECK(loaded.ctrl_seq == 7);
+        CHECK(std::fabs(loaded.policies[0].bank_alpha[5] - 0.105f) < 1e-6f);
+    }
+
+    /* 3. Pure v7 helpers: split_think_close, snap_to_line_boundary, DEER+EAT entropy, classifier */
+    {
+        auto sp = split_think_close("wrap-up reasoning [/THINK]  FINAL_ANSWER");
+        CHECK(sp.first == "wrap-up reasoning");
+        CHECK(sp.second == "FINAL_ANSWER");
+        CHECK(snap_to_line_boundary("line one\nline two\npartial") == "line one\nline two");
+
+        /* High-confidence low-entropy -> passes EAT; high-entropy -> fails EAT */
+        std::vector<TokenLogprobInfo> good_lps = {
+            {-0.01, {-0.01, -5.0, -6.0}},
+            {-0.02, {-0.02, -4.5, -5.5}},
+        };
+        auto [c_good, h_good] = compute_conf_and_eat_entropy(good_lps);
+        CHECK(c_good > -0.18 && h_good < 0.12);
+
+        std::vector<TokenLogprobInfo> noisy_lps = {
+            {-0.69, {-0.69, -0.70, -1.50}},
+            {-0.80, {-0.80, -0.85, -1.20}},
+        };
+        auto [c_bad, h_bad] = compute_conf_and_eat_entropy(noisy_lps);
+        CHECK(c_bad < -0.18 && h_bad > 0.12);
+
+        V7GatewayConfig cfg{};
+        RoutePolicy base{};
+        base.gen_start = 8200; base.gen_full = 13200;
+        base.cap_decay_start = 45000; base.cap_decay_end = 55000;
+        auto d_cre = classify_and_build_policy("Write an acrostic poem without using the letter e.", 50, base, -1, cfg);
+        CHECK(!d_cre.master_enable && d_cre.hint_route == kRouteBypass);
+
+        auto d_unlim = classify_and_build_policy("Implement a Rust compiler pass.", 32, base, -1, cfg);
+        CHECK(d_unlim.master_enable && d_unlim.hint_route == 1);
+        CHECK(d_unlim.policy.gen_start >= 40000 && d_unlim.policy.cap_decay_start >= 120000);
+    }
+
+    /* 4. Live loopback HTTP/SSE E2E test: mock upstream verifying --no-cap, Creative Stock-Bypass
+     * atomic live_ctrl.bin enqueue, AND Cost-Aware DEER+EAT early exit! */
+    int mock_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(mock_fd >= 0);
+    int one = 1;
+    ::setsockopt(mock_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    struct sockaddr_in maddr{};
+    maddr.sin_family      = AF_INET;
+    maddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    maddr.sin_port        = 0;
+    CHECK(::bind(mock_fd, reinterpret_cast<struct sockaddr*>(&maddr), sizeof(maddr)) == 0);
+    CHECK(::listen(mock_fd, 8) == 0);
+    socklen_t mlen = sizeof(maddr);
+    ::getsockname(mock_fd, reinterpret_cast<struct sockaddr*>(&maddr), &mlen);
+    const int mock_port = static_cast<int>(ntohs(maddr.sin_port));
+
+    std::atomic<bool> mock_stop{ false };
+    std::atomic<bool> saw_no_max_tokens{ false };
+    std::atomic<bool> saw_deer_probe_prefill{ false };
+    std::thread mock_thr([&]() {
+        while (!mock_stop.load(std::memory_order_acquire)) {
+            struct pollfd pfd{};
+            pfd.fd = mock_fd; pfd.events = POLLIN;
+            if (::poll(&pfd, 1, 50) <= 0) continue;
+            int cfd = ::accept(mock_fd, nullptr, nullptr);
+            if (cfd < 0) continue;
+            std::string req;
+            char buf[4096];
+            size_t hend = std::string::npos, clen = 0;
+            while (true) {
+                ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
+                if (n <= 0) break;
+                req.append(buf, static_cast<size_t>(n));
+                if (hend == std::string::npos) {
+                    hend = req.find("\r\n\r\n");
+                    if (hend != std::string::npos) {
+                        size_t p = req.find("Content-Length:");
+                        if (p == std::string::npos) p = req.find("content-length:");
+                        if (p != std::string::npos) clen = static_cast<size_t>(std::strtoull(req.c_str() + p + 15, nullptr, 10));
+                    }
+                }
+                if (hend != std::string::npos && req.size() >= hend + 4 + clen) break;
+            }
+            std::string body = (hend != std::string::npos) ? req.substr(hend + 4, clen) : "";
+            if (body.find("\"max_tokens\"") == std::string::npos) {
+                saw_no_max_tokens.store(true, std::memory_order_release);
+            }
+            std::string sse;
+            if (body.find("I have enough to give the final answer now.") != std::string::npos) {
+                saw_deer_probe_prefill.store(true, std::memory_order_release);
+                sse = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"[/THINK] FINAL_DEER_42\"},"
+                      "\"logprobs\":{\"content\":[{\"logprob\":-0.01,\"top_logprobs\":[{\"logprob\":-0.01},{\"logprob\":-6.0}]}]},"
+                      "\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":6}}\n\n"
+                      "data: [DONE]\n\n";
+            } else if (body.find("TRIGGER_DEER") != std::string::npos) {
+                std::string pad(200, 'x');
+                sse = "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"" + pad + "\\nWait let me check\"},\"finish_reason\":null}]}\n\n"
+                      "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"LATE_ANS\"},\"finish_reason\":\"stop\"}]}\n\n"
+                      "data: [DONE]\n\n";
+            } else {
+                sse = "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"short thought\"},\"finish_reason\":null}]}\n\n"
+                      "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"POEM_OK\"},\"finish_reason\":\"stop\"}],"
+                      "\"usage\":{\"prompt_tokens\":8,\"completion_tokens\":4}}\n\n"
+                      "data: [DONE]\n\n";
+            }
+            std::string resp = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nContent-Length: "
+                               + std::to_string(sse.size()) + "\r\n\r\n" + sse;
+            (void)::send(cfd, resp.data(), resp.size(), 0);
+            ::close(cfd);
+        }
+    });
+
+    V7GatewayConfig gw_cfg{};
+    gw_cfg.listen_host        = "127.0.0.1";
+    gw_cfg.listen_port        = 0;
+    gw_cfg.backend_host       = "127.0.0.1";
+    gw_cfg.backend_port       = mock_port;
+    gw_cfg.live_ctrl_path     = tmp_ctrl;
+    gw_cfg.deer_min_think_tok = 10; /* low threshold for fast unit test */
+
+    V7LiveGateway gw;
+    std::string gw_err;
+    CHECK(gw.start(gw_cfg, &gw_err));
+    const int gw_port = gw.bound_port();
+    CHECK(gw_port > 0);
+
+    auto http_post = [&](const std::string& json_req) -> std::string {
+        int s = ::socket(AF_INET, SOCK_STREAM, 0);
+        struct sockaddr_in a{};
+        a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_LOOPBACK); a.sin_port = htons(static_cast<uint16_t>(gw_port));
+        if (::connect(s, reinterpret_cast<struct sockaddr*>(&a), sizeof(a)) != 0) { ::close(s); return ""; }
+        std::string req = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
+                          "Connection: close\r\nContent-Length: " + std::to_string(json_req.size()) + "\r\n\r\n" + json_req;
+        (void)::send(s, req.data(), req.size(), 0);
+        std::string out;
+        char b[4096];
+        for (;;) {
+            ssize_t n = ::recv(s, b, sizeof(b), 0);
+            if (n <= 0) break;
+            out.append(b, static_cast<size_t>(n));
+        }
+        ::close(s);
+        return out;
+    };
+
+    /* Test A: Creative Stock-Bypass + --no-cap + SSE streaming */
+    std::string r_cre = http_post("{\"model\":\"nemochonk-nano-95b-v1-next\",\"messages\":[{\"role\":\"user\",\"content\":\"Write a haiku poem\"}],\"stream\":true}");
+    CHECK(r_cre.find("POEM_OK") != std::string::npos);
+    CHECK(r_cre.find("[DONE]") != std::string::npos);
+    CHECK(saw_no_max_tokens.load(std::memory_order_acquire));
+    {
+        LiveCtrlBlock after_cre{};
+        CHECK(load_live_ctrl_file(tmp_ctrl, &after_cre));
+        CHECK(after_cre.req_queue_mode == 1u);
+        CHECK((after_cre.req_queue[0].flags_override & kReqFlagMaster) == 0u);
+        CHECK(after_cre.req_queue[0].hint_route == kRouteBypass);
+    }
+
+    /* Test B: Live Cost-Aware DEER+EAT early exit (probe accepted -> returns FINAL_DEER_42!) */
+    std::string r_deer = http_post("{\"model\":\"nemochonk-nano-95b-v1-next\",\"messages\":[{\"role\":\"user\",\"content\":\"Solve integral TRIGGER_DEER\"}],\"stream\":false}");
+    CHECK(saw_deer_probe_prefill.load(std::memory_order_acquire));
+    CHECK(r_deer.find("FINAL_DEER_42") != std::string::npos);
+    auto st = gw.stats();
+    CHECK(st.requests_total == 2);
+    CHECK(st.creative_bypass_total == 1);
+    CHECK(st.deer_probes_total == 1);
+    CHECK(st.deer_accepted_total == 1);
+    CHECK(st.gpu_enqueues_total == 2);
+
+    gw.stop();
+    mock_stop.store(true, std::memory_order_release);
+    ::shutdown(mock_fd, SHUT_RDWR);
+    ::close(mock_fd);
+    if (mock_thr.joinable()) mock_thr.join();
+    std::remove(tmp_ctrl.c_str());
+}
+
 }  /* namespace */
 
 int main(int argc, char** argv) {
@@ -2847,6 +3256,8 @@ int main(int argc, char** argv) {
     test_v64_rollback_exact_ema_and_hysteresis();
     test_v64_dual_think_router_guards_and_gate_inhibition();
     test_v65_multiview_mlp_router_soft_blend_and_difficulty_head();
+    test_v651_dual_depth_early_layer_router_probe();
+    test_v70_ocrv_protocol_and_live_gateway_e2e();
 
     if (argc > 1 && argv[1] && argv[1][0]) {
         test_multiband_bundle_and_device_schedule(argv[1]);

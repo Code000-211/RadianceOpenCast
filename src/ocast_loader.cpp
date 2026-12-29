@@ -518,6 +518,16 @@ bool parse_policy_json(const std::string& text, BundlePolicy* out, std::string* 
                     mr.ttc_min_difficulty > 1.0f)
                     return bad("cast.ml_router.ttc_min_difficulty out of range [0, 1]");
             }
+            if (const JVal* v = mlr->get("early_layer"); v && v->type == JVal::Num) {
+                mr.early_layer = (int32_t)v->num;
+                if (mr.early_layer < -1 || mr.early_layer >= 256)
+                    return bad("cast.ml_router.early_layer out of range [-1, 255]");
+            }
+            if (const JVal* v = mlr->get("early_probe_gate"); v && v->type == JVal::Num) {
+                mr.early_probe_gate = (int32_t)v->num;
+                if (mr.early_probe_gate < -1 || mr.early_probe_gate >= 8)
+                    return bad("cast.ml_router.early_probe_gate out of range [-1, 7]");
+            }
         }
     }
     auto parse_ttc_obj = [&](const JVal* ttc) {
@@ -710,6 +720,17 @@ bool parse_policy_json(const std::string& text, BundlePolicy* out, std::string* 
                     }
                 }
                 out->token_gates.push_back(std::move(gp));
+            }
+        }
+    }
+    if (out->ml_router.early_layer >= 0 && out->ml_router.early_probe_gate < 0) {
+        for (int32_t g = 0; g < (int32_t)out->token_gates.size(); ++g) {
+            const int32_t gl = out->token_gates[(size_t)g].gate_layer > 0
+                                   ? out->token_gates[(size_t)g].gate_layer
+                                   : out->tgate_gate_layer;
+            if (gl == out->ml_router.early_layer) {
+                out->ml_router.early_probe_gate = g;
+                break;
             }
         }
     }
@@ -1277,6 +1298,28 @@ bool pack_ml_router_table(const BundleFile& bf, int64_t hn, std::vector<float>* 
     *out_d_proj  = dp;
     *out_d_hid   = dh;
     *out_has_val = has_val;
+    return true;
+}
+
+bool pack_early_router_table(const BundleFile& bf, int64_t hn, int32_t expected_dp,
+                             std::vector<float>* out_tbl) {
+    if (!out_tbl || hn <= 0 || expected_dp < 1 || expected_dp > 64) return false;
+    out_tbl->clear();
+    const auto* t_emu = bf.find("router.early_mu");
+    const auto* t_ep  = bf.find("router.early_p");
+    if (!t_emu || !t_ep) return false;
+    std::string err;
+    std::vector<float> emu_v, ep_v;
+    if (read_tensor_f32(bf, *t_emu, &emu_v, &err) != 0 ||
+        read_tensor_f32(bf, *t_ep,  &ep_v,  &err) != 0) {
+        return false;
+    }
+    if (emu_v.size() != (size_t)hn || ep_v.size() != (size_t)expected_dp * (size_t)hn) {
+        return false;
+    }
+    out_tbl->reserve(emu_v.size() + ep_v.size());
+    out_tbl->insert(out_tbl->end(), emu_v.begin(), emu_v.end());
+    out_tbl->insert(out_tbl->end(), ep_v.begin(), ep_v.end());
     return true;
 }
 

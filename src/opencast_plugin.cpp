@@ -576,6 +576,11 @@ struct DeviceBundle {
     int32_t*                        d_slot_blend_route2  = nullptr;
     float*                          d_slot_blend_w2      = nullptr;
     float*                          d_slot_difficulty    = nullptr;
+    int32_t                         has_early_router     = 0;
+    int32_t                         early_probe_gate     = -1;
+    float*                          d_early_rtbl         = nullptr;
+    float*                          d_slot_early_proj    = nullptr;
+    int32_t*                        d_slot_has_early     = nullptr;
     std::map<int32_t, LayerGpuBuffers> layers;
     /* Ascending layer schedules per op kind (exact match to Radiance HcProject::declare). */
     std::vector<int32_t>            op_layers[OPENCAST_N_OPS];
@@ -648,6 +653,9 @@ void free_device_bundle(DeviceBundle* db) {
     if (db->d_slot_blend_route2) (void)hipFree(db->d_slot_blend_route2);
     if (db->d_slot_blend_w2)     (void)hipFree(db->d_slot_blend_w2);
     if (db->d_slot_difficulty)   (void)hipFree(db->d_slot_difficulty);
+    if (db->d_early_rtbl)        (void)hipFree(db->d_early_rtbl);
+    if (db->d_slot_early_proj)   (void)hipFree(db->d_slot_early_proj);
+    if (db->d_slot_has_early)    (void)hipFree(db->d_slot_has_early);
     for (auto& kv : db->layers) {
         auto& lb = kv.second;
         if (lb.d_v)          (void)hipFree(lb.d_v);
@@ -775,6 +783,25 @@ DeviceBundle* get_or_upload_device_bundle(int dev) {
                 db->mlp_soft_min_prob    = pol.ml_router.soft_min_prob;
                 db->mlp_min_active_score = pol.ml_router.min_active_score;
                 db->mlp_unstarve_thresh  = pol.ml_router.unstarve_hard_threshold;
+                if (pol.ml_router.early_probe_gate >= 0 &&
+                    pol.ml_router.early_probe_gate < db->n_gates) {
+                    std::vector<float> early_tbl;
+                    if (ocast::pack_early_router_table(bf, hn, dp, &early_tbl)) {
+                        db->d_early_rtbl = hip_upload_f32(early_tbl);
+                        const size_t ep_elems =
+                            (size_t)OPENCAST_MAX_PLUGIN_SLOTS * (size_t)OPENCAST_MLP_MAX_PROJ;
+                        if (db->d_early_rtbl != nullptr &&
+                            hipMalloc(&db->d_slot_early_proj, ep_elems * sizeof(float)) == hipSuccess &&
+                            hipMalloc(&db->d_slot_has_early,
+                                      (size_t)OPENCAST_MAX_PLUGIN_SLOTS * sizeof(int32_t)) == hipSuccess) {
+                            (void)hipMemset(db->d_slot_early_proj, 0, ep_elems * sizeof(float));
+                            (void)hipMemset(db->d_slot_has_early, 0,
+                                            (size_t)OPENCAST_MAX_PLUGIN_SLOTS * sizeof(int32_t));
+                            db->has_early_router = 1;
+                            db->early_probe_gate = pol.ml_router.early_probe_gate;
+                        }
+                    }
+                }
             }
         } else if (pol.ml_router.soft_topk >= 2 || pol.ml_router.has_min_active_score) {
             /* Allow Top-2 soft-blending / min_active_score even without MLP weights if requested. */
@@ -1300,6 +1327,11 @@ int opencast_init_dev_op(const RadParam* p, int np, int rank, int /*world*/, voi
     bi->d_slot_blend_route2  = db->d_slot_blend_route2;
     bi->d_slot_blend_w2      = db->d_slot_blend_w2;
     bi->d_slot_difficulty    = db->d_slot_difficulty;
+    bi->has_early_router     = db->has_early_router;
+    bi->early_probe_gate     = db->early_probe_gate;
+    bi->d_early_rtbl         = db->d_early_rtbl;
+    bi->d_slot_early_proj    = db->d_slot_early_proj;
+    bi->d_slot_has_early     = db->d_slot_has_early;
 
     if (OP_KIND == 0) {
         bi->layer         = (bi->explicit_layer >= 0) ? bi->explicit_layer : pol.router_layer;

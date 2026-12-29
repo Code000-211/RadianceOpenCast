@@ -183,6 +183,8 @@ struct HostPluginState {
     std::vector<int32_t>  slot_blend_route2;
     std::vector<float>    slot_blend_w2;
     std::vector<float>    slot_difficulty;
+    std::vector<float>    slot_early_proj;
+    std::vector<int32_t>  slot_has_early;
 
     HostPluginState() { reset(); }
 
@@ -206,6 +208,8 @@ struct HostPluginState {
         slot_blend_route2.assign((size_t)OPENCAST_MAX_PLUGIN_SLOTS, -1);
         slot_blend_w2.assign((size_t)OPENCAST_MAX_PLUGIN_SLOTS, 0.0f);
         slot_difficulty.assign((size_t)OPENCAST_MAX_PLUGIN_SLOTS, 0.0f);
+        slot_early_proj.assign((size_t)OPENCAST_MAX_PLUGIN_SLOTS * (size_t)OPENCAST_MLP_MAX_PROJ, 0.0f);
+        slot_has_early.assign((size_t)OPENCAST_MAX_PLUGIN_SLOTS, 0);
     }
 };
 
@@ -712,6 +716,9 @@ extern "C" int ocast_hc_cast_route_host(const RadArgs* a, RadStream) {
     int32_t*  slot_br2   = (bi && bi->d_slot_blend_route2) ? bi->d_slot_blend_route2 : g_host_state.slot_blend_route2.data();
     float*    slot_bw2   = (bi && bi->d_slot_blend_w2)     ? bi->d_slot_blend_w2     : g_host_state.slot_blend_w2.data();
     float*    slot_diff  = (bi && bi->d_slot_difficulty)   ? bi->d_slot_difficulty   : g_host_state.slot_difficulty.data();
+    const bool    has_early_rt = (bi && bi->has_early_router != 0);
+    const float*  slot_eproj   = (bi && bi->d_slot_early_proj) ? bi->d_slot_early_proj : g_host_state.slot_early_proj.data();
+    int32_t*      slot_hearly  = (bi && bi->d_slot_has_early)  ? bi->d_slot_has_early  : g_host_state.slot_has_early.data();
     const float*  mlp_tbl      = (bi && bi->has_ml_router && bi->d_mlp_tbl) ? bi->d_mlp_tbl : nullptr;
     const int32_t mlp_dp       = bi ? bi->mlp_d_proj : 0;
     const int32_t mlp_dh       = bi ? bi->mlp_d_hid  : 0;
@@ -814,7 +821,20 @@ extern "C" int ocast_hc_cast_route_host(const RadArgs* a, RadStream) {
 
             double p_last[OPENCAST_MLP_MAX_PROJ] = {};
             double p_ctx[OPENCAST_MLP_MAX_PROJ]  = {};
-            if (n_ctx <= 1) {
+            if (has_early_rt) {
+                const bool have_e = slot_eproj != nullptr && slot_hearly != nullptr &&
+                                    slot >= 0 && slot < OPENCAST_MAX_PLUGIN_SLOTS &&
+                                    slot_hearly[slot] != 0;
+                for (int32_t k = 0; k < mlp_dp; ++k) {
+                    const float* pk = P_mat + (size_t)k * (size_t)hn;
+                    double acc = 0.0;
+                    for (int64_t j = 0; j < hn; ++j) acc += (dvec[(size_t)j] * inv_norm) * (double)pk[j];
+                    p_last[k] = acc;
+                    p_ctx[k]  = have_e ? (double)slot_eproj[(size_t)slot * (size_t)OPENCAST_MLP_MAX_PROJ + (size_t)k]
+                                       : 0.0;
+                }
+                if (have_e) slot_hearly[slot] = 0;
+            } else if (n_ctx <= 1) {
                 for (int32_t k = 0; k < mlp_dp; ++k) {
                     const float* pk = P_mat + (size_t)k * (size_t)hn;
                     double acc = 0.0;
@@ -1279,6 +1299,13 @@ extern "C" int ocast_hc_token_gate_eval_host(const RadArgs* a, RadStream) {
     const uint32_t  cprobe_mask  = bi ? bi->cond_probe_mask : 0u;
     const uint32_t  req_cgmask   = bi ? bi->require_cond_gmask : 0u;
     const int       cmode_and    = bi ? bi->cond_mode_and : 0;
+    const bool      has_early_rt = (bi && bi->has_early_router != 0 && bi->d_early_rtbl != nullptr &&
+                                    bi->mlp_d_proj >= 1 && bi->mlp_d_proj <= OPENCAST_MLP_MAX_PROJ);
+    const int64_t   early_g      = has_early_rt ? (int64_t)bi->early_probe_gate : -1;
+    const int32_t   early_dp     = has_early_rt ? bi->mlp_d_proj : 0;
+    const float*    early_rtbl   = has_early_rt ? bi->d_early_rtbl : nullptr;
+    float*          slot_eproj   = (bi && bi->d_slot_early_proj) ? bi->d_slot_early_proj : g_host_state.slot_early_proj.data();
+    int32_t*        slot_hearly  = (bi && bi->d_slot_has_early)  ? bi->d_slot_has_early  : g_host_state.slot_has_early.data();
 
     for (int64_t r = 0; r < rows; ++r) {
         const int32_t flag  = of[r];
@@ -1292,11 +1319,12 @@ extern "C" int ocast_hc_token_gate_eval_host(const RadArgs* a, RadStream) {
             const float gsign  = cfg[g * 5 + 3];
             const int   pmask  = (int)cfg[g * 5 + 4];
             const bool  is_cprobe = ((cprobe_mask >> g) & 1u) != 0u;
+            const bool  is_eprobe = has_early_rt && (g == early_g);
 
-            if (phase == 1 && is_cprobe) {
+            if (phase == 1 && (is_cprobe || is_eprobe)) {
                 rg[r * rgrow + g] = 0.0f;
                 if (row_fp && g == loop_g && r < OPENCAST_MAX_ROW_FP) row_fp[r] = 0.0f;
-                if (slot < 0 || slot >= OPENCAST_MAX_PLUGIN_SLOTS || !slot_cond) continue;
+                if (slot < 0 || slot >= OPENCAST_MAX_PLUGIN_SLOTS) continue;
                 bool superseded = false;
                 for (int64_t r2 = r + 1; r2 < rows; ++r2) {
                     const int32_t f2 = of[r2];
@@ -1306,6 +1334,27 @@ extern "C" int ocast_hc_token_gate_eval_host(const RadArgs* a, RadStream) {
                     }
                 }
                 if (superseded) continue;
+                if (is_eprobe && early_rtbl && slot_eproj && slot_hearly) {
+                    const float* emu = early_rtbl;
+                    const float* ep_mat = early_rtbl + hn;
+                    double ess = 0.0;
+                    for (int64_t j = 0; j < hn; ++j) {
+                        const double ed = (double)ld_act(h, r * hrow + j) - (double)emu[j];
+                        ess += ed * ed;
+                    }
+                    const double einv_n = 1.0 / std::sqrt(ess + 1e-12);
+                    for (int32_t k = 0; k < early_dp; ++k) {
+                        const float* epk = ep_mat + (size_t)k * (size_t)hn;
+                        double eacc = 0.0;
+                        for (int64_t j = 0; j < hn; ++j) {
+                            eacc += (((double)ld_act(h, r * hrow + j) - (double)emu[j]) * einv_n) *
+                                    (double)epk[j];
+                        }
+                        slot_eproj[(size_t)slot * (size_t)OPENCAST_MLP_MAX_PROJ + (size_t)k] = (float)eacc;
+                    }
+                    slot_hearly[slot] = 1;
+                }
+                if (!is_cprobe || !slot_cond) continue;
                 /* Evaluate prefill conditional probe on final prompt token of slot. */
                 const float* mu_g = gt + g * hn;
                 double pscore = 0.0;
