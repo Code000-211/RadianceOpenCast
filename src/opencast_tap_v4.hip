@@ -454,8 +454,8 @@ __device__ __forceinline__ float compute_l22_refusal_cos(
     const size_t layer_stride = static_cast<size_t>(D);
     const size_t exp_stride = static_cast<size_t>(L) * D;
     float best_cos = 0.0f;
-    const uint32_t banks[2] = {3u, 16u};
-    for (int bi = 0; bi < 2; ++bi) {
+    const uint32_t banks[6] = {3u, 16u, 18u, 19u, 20u, 21u};
+    for (int bi = 0; bi < 6; ++bi) {
         const uint32_t k = banks[bi];
         if (k >= R) continue;
         const float* uk = exp_bank + static_cast<size_t>(k) * exp_stride + static_cast<size_t>(rl) * layer_stride;
@@ -2522,16 +2522,21 @@ static void perform_inplace_pack_swap(uint32_t new_gen) {
         return;
     }
     size_t nbytes = tmp_payload.size() * sizeof(float);
-    if (nD != g_D || nL != g_L || nR != g_R || nrl != g_rl || ndp != g_dp || ndh != g_dh || nor != g_or ||
-        (g_dev_pack_cap_bytes > 0 && nbytes > g_dev_pack_cap_bytes)) {
+    size_t nbfbytes = static_cast<size_t>(nL) * nR * nD * sizeof(uint16_t);
+    if (nD != g_D || nL != g_L || nR == 0 || nR > kMaxBanks || nrl != g_rl || ndp != g_dp || ndh != g_dh || nor != g_or ||
+        (g_dev_pack_cap_bytes > 0 && nbytes > g_dev_pack_cap_bytes) ||
+        (g_dev_exp_bf16_cap_bytes > 0 && nbfbytes > g_dev_exp_bf16_cap_bytes)) {
         std::fprintf(stderr,
-            "opencast_tap v7.0: pack hot-swap dims mismatch (R=%u/%u L=%u/%u D=%u/%u rl=%u/%u dp=%u/%u dh=%u/%u ork=%u/%u)\n",
-            nR, g_R, nL, g_L, nD, g_D, nrl, g_rl, ndp, g_dp, ndh, g_dh, nor, g_or);
+            "opencast_tap v7.0: pack hot-swap dims/cap mismatch (R=%u/%u L=%u/%u D=%u/%u rl=%u/%u dp=%u/%u dh=%u/%u ork=%u/%u nbytes=%zu cap=%zu)\n",
+            nR, g_R, nL, g_L, nD, g_D, nrl, g_rl, ndp, g_dp, ndh, g_dh, nor, g_or, nbytes, g_dev_pack_cap_bytes);
         g_swap_status.store(2u);
         return;
     }
     // Stage new payload on CPU (ZERO HIP calls from watcher thread!).
     // Each GPU rank copies into its constant g_dev_pack[r] via native rad_memcpy_async on its own stream!
+    g_R = nR;
+    g_R_dom = (g_R >= 3) ? (g_R - 2) : 0;
+    if (g_R_dom > kMaxDomRoutes) g_R_dom = kMaxDomRoutes;
     g_pack_payload.swap(tmp_payload);
     build_exp_bf16_and_nz_mask(g_pack_payload, g_R, g_L, g_D, g_dp, g_dh, g_or, g_pack_exp_bf16, g_pack_layer_nz);
     g_mlp_scale  = sc[0];
