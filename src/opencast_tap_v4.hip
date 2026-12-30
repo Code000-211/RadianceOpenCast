@@ -3167,16 +3167,69 @@ static void ensure_loaded() {
     if (g_loaded) return;
     g_loaded = true;
 
-    const char* real_path = std::getenv("OPENCAST_REAL_NEMO_SO");
-    if (!real_path || !*real_path) real_path = "/plugins/kernels/libr4d_nemochonk.so";
-    g_real = dlopen(real_path, RTLD_NOW | RTLD_LOCAL);
+    // Pre-populate valid plugin identity so Radiance never sees `kind 0` even if dlopen fails.
+    g_wrapped_info.kind = RAD_PLUGIN_KERNEL;
+    g_wrapped_info.name = "opencast_tap";
+    g_wrapped_info.version = "7.0.0";
+    g_wrapped_info.description = "OpenCAST v7.0 (Protocol v4) Universal OCRV + Dynamic Mid-Decode GPU Steering";
+    g_wrapped_info.build_target = "";
+
+    std::vector<std::string> candidates;
+    auto push_unique = [&](const std::string& p) {
+        if (p.empty()) return;
+        for (const auto& ex : candidates) {
+            if (ex == p) return;
+        }
+        candidates.push_back(p);
+    };
+
+    if (const char* env_p = std::getenv("OPENCAST_REAL_NEMO_SO"); env_p && *env_p) {
+        push_unique(env_p);
+    }
+    // Auto-detect sibling `libr4d_nemochonk.so` in the exact directory where `opencast_tap.so` lives.
+    Dl_info self_dli{};
+    std::string self_path;
+    if (dladdr(reinterpret_cast<const void*>(&ensure_loaded), &self_dli) != 0 && self_dli.dli_fname && *self_dli.dli_fname) {
+        self_path = self_dli.dli_fname;
+        const size_t slash = self_path.find_last_of('/');
+        if (slash != std::string::npos) {
+            const std::string sib = self_path.substr(0, slash + 1) + "libr4d_nemochonk.so";
+            if (sib != self_path) push_unique(sib);
+        }
+    }
+    if (const char* rh = std::getenv("RADIANCE_HOME"); rh && *rh) {
+        std::string rhs(rh);
+        while (!rhs.empty() && rhs.back() == '/') rhs.pop_back();
+        push_unique(rhs + "/kernels/libr4d_nemochonk.so");
+        push_unique(rhs + "/share/radiance/kernels/libr4d_nemochonk.so");
+    }
+    push_unique("/opt/radiance/share/radiance/kernels/libr4d_nemochonk.so");
+    push_unique("/usr/local/share/radiance/kernels/libr4d_nemochonk.so");
+    push_unique("/plugins/kernels/libr4d_nemochonk.so");
+
+    std::string loaded_path;
+    std::string last_err;
+    for (const auto& cand : candidates) {
+        if (cand == self_path) continue;
+        if (access(cand.c_str(), R_OK) != 0) continue;
+        g_real = dlopen(cand.c_str(), RTLD_NOW | RTLD_LOCAL);
+        if (g_real) {
+            loaded_path = cand;
+            break;
+        }
+        const char* err = dlerror();
+        if (err) last_err = err;
+    }
     if (!g_real) {
-        std::fprintf(stderr,
-            "opencast_tap v7.0: dlopen(%s) failed: %s\n"
-            "  Hint: set OPENCAST_REAL_NEMO_SO=/path/to/libr4d_nemochonk.so\n",
-            real_path, dlerror());
+        std::fprintf(stderr, "opencast_tap v7.0: failed to locate/dlopen underlying libr4d_nemochonk.so (last dlerror: %s)\n",
+                     last_err.empty() ? "file not found" : last_err.c_str());
+        for (const auto& cand : candidates) {
+            std::fprintf(stderr, "  tried: %s\n", cand.c_str());
+        }
+        std::fprintf(stderr, "  Hint: set OPENCAST_REAL_NEMO_SO=/path/to/libr4d_nemochonk.so\n");
         return;
     }
+    std::fprintf(stderr, "opencast_tap v7.0: wrapping %s\n", loaded_path.c_str());
 
     g_abi_ver       = reinterpret_cast<AbiVerFn>(dlsym(g_real, "rad_plugin_abi_version"));
     g_abi_layout    = reinterpret_cast<AbiLayoutFn>(dlsym(g_real, "rad_plugin_abi_layout"));
