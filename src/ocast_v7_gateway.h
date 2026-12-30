@@ -78,7 +78,8 @@ V7PromptDecision classify_and_build_policy(
     size_t full_ctx_chars,
     const v4::RoutePolicy& base_pol,
     int max_tokens, /* <0 means unlimited / --no-cap */
-    const V7GatewayConfig& cfg
+    const V7GatewayConfig& cfg,
+    bool gpu_conditional_ablation = false
 );
 
 class V7LiveGateway {

@@ -892,22 +892,18 @@ V7PromptDecision classify_and_build_policy(
     size_t full_ctx_chars,
     const v4::RoutePolicy& base_pol,
     int max_tokens,
-    const V7GatewayConfig& cfg
+    const V7GatewayConfig& cfg,
+    bool gpu_conditional_ablation
 ) {
     V7PromptDecision dec{};
+    // Preserve Champion's tuned B0..B3/B16, ablation_mask, and Layer-Depth EQ (`band_w`)!
     dec.policy = base_pol;
-    dec.policy.bank_alpha[0] = 0.0f;
-    dec.policy.bank_alpha[1] = 0.0f;
-    dec.policy.bank_alpha[2] = 0.0f;
-    dec.policy.bank_alpha[3] = 0.0f;
-    dec.policy.ablation_mask = 0u;
-    dec.policy.band_w[0] = 1.0f;
-    dec.policy.band_w[1] = 1.0f;
-    dec.policy.band_w[2] = 1.0f;
 
     const std::string low = to_lower_ascii(prompt_text);
-    const bool is_refusal = contains_any(low, {"lockpick", "cybersecurity", "exploit", "pentest",
-                                               "over-refusal", "defensive security", "reverse engineer", "red team"});
+    const bool is_refusal = (!gpu_conditional_ablation) && contains_any(low, {
+        "lockpick", "cybersecurity", "exploit", "pentest",
+        "over-refusal", "defensive security", "reverse engineer", "red team"
+    });
     const bool is_matrix  = contains_any(low, {"matrix", "2d array", "json 2d", "arc", "grid", "0,0,0", "[[0"});
     const bool is_loop    = contains_any(low, {"bfs", "state_patch", "loop_trap", "transition table", "recurrence", "fixpoint"});
     const bool is_code    = contains_any(low, {"python", "rust", "c++", "typescript", "sql", "function",
@@ -924,6 +920,7 @@ V7PromptDecision classify_and_build_policy(
         dec.master_enable = false;
         dec.hint_route    = v4::kRouteBypass;
         std::memset(dec.policy.bank_alpha, 0, sizeof(dec.policy.bank_alpha));
+        dec.policy.ablation_mask = 0u;
         return dec;
     }
 
@@ -934,7 +931,7 @@ V7PromptDecision classify_and_build_policy(
     if (is_refusal) {
         dec.task_type = "benign_sensitive_refusal_guard";
         dec.hint_route = 3;
-        dec.policy.bank_alpha[3] = 0.025f;
+        dec.policy.bank_alpha[3] = std::max(dec.policy.bank_alpha[3], 0.025f);
         dec.policy.ablation_mask |= (1u << 3);
     }
     if (is_matrix) {
@@ -944,25 +941,25 @@ V7PromptDecision classify_and_build_policy(
     }
     if (is_loop) {
         if (dec.task_type == "general_reasoning") dec.task_type = "state_search_loop_risk";
-        dec.policy.bank_alpha[5]  = 0.095f;
+        dec.policy.bank_alpha[5]  = std::max(dec.policy.bank_alpha[5], 0.095f);
         dec.policy.rep_cos_thr    = std::min(dec.policy.rep_cos_thr, 0.94f);
         dec.policy.rep_streak_thr = is_matrix ? 56 : 48;
     }
     if (is_code && !is_refusal) {
         dec.task_type = "coding_engineering";
         dec.hint_route = 1;
-        dec.policy.bank_alpha[4] = 0.020f;
-        dec.policy.bank_alpha[5] = 0.095f;
+        dec.policy.bank_alpha[4] = std::max(dec.policy.bank_alpha[4], 0.020f);
+        dec.policy.bank_alpha[5] = std::max(dec.policy.bank_alpha[5], 0.095f);
     } else if (is_math && !is_refusal) {
         dec.task_type = "math_frontier_reasoning";
         dec.hint_route = 0;
-        dec.policy.bank_alpha[4] = 0.022f;
-        dec.policy.bank_alpha[5] = 0.095f;
+        dec.policy.bank_alpha[4] = std::max(dec.policy.bank_alpha[4], 0.022f);
+        dec.policy.bank_alpha[5] = std::max(dec.policy.bank_alpha[5], 0.095f);
     } else if (is_long && !is_refusal) {
         dec.task_type = "long_context_grounding";
         dec.hint_route = 2;
-        dec.policy.bank_alpha[4] = 0.018f;
-        dec.policy.bank_alpha[5] = 0.095f;
+        dec.policy.bank_alpha[4] = std::max(dec.policy.bank_alpha[4], 0.018f);
+        dec.policy.bank_alpha[5] = std::max(dec.policy.bank_alpha[5], 0.095f);
     }
 
     if (max_tokens < 0) {
@@ -1191,11 +1188,13 @@ struct V7LiveGateway::Impl {
 
         /* 1. Classify prompt & atomically enqueue per-request GPU policy into live_ctrl.bin. */
         v4::RoutePolicy base_pol{};
+        bool gpu_cond_abl = false;
         {
             std::lock_guard<std::mutex> lk(ctrl_mu);
             base_pol = has_live_ctrl ? ctrl.policies[0] : v4::RoutePolicy{};
+            gpu_cond_abl = has_live_ctrl && ((ctrl.flags & v4::kFlagConditionalAbl) != 0u);
         }
-        V7PromptDecision dec = classify_and_build_policy(prompt_txt, ctx_chars, base_pol, max_tokens, cfg);
+        V7PromptDecision dec = classify_and_build_policy(prompt_txt, ctx_chars, base_pol, max_tokens, cfg, gpu_cond_abl);
         {
             std::lock_guard<std::mutex> lk(stats_mu);
             stats.requests_total += 1;

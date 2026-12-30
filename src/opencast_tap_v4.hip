@@ -97,6 +97,7 @@ constexpr uint32_t kFlagHydraPhaseProbe = 1u << 8;
 constexpr uint32_t kFlagHydraMoeRouter  = 1u << 9;
 constexpr uint32_t kFlagHydraMoeTap     = 1u << 10;
 constexpr uint32_t kFlagHydraVmfGate    = 1u << 11;
+constexpr uint32_t kFlagConditionalAbl  = 1u << 12;
 
 constexpr int kMaxMoeLayers  = 64;
 constexpr int kMaxMoeExperts = 256;
@@ -104,6 +105,7 @@ constexpr int kMaxMoeExperts = 256;
 constexpr uint32_t kReqFlagMaster     = 1u << 0;
 constexpr uint32_t kReqFlagAlphaHead  = 1u << 1;
 constexpr uint32_t kReqFlagPinExact   = 1u << 2;
+constexpr uint32_t kPinFlagRefLatched = 0x20000000u;
 
 // Byte-exact POD structs shared with opencast/studio/protocol.py (Protocol v4)
 struct RoutePolicy {
@@ -411,14 +413,79 @@ __device__ __forceinline__ void copy_route_to_seq(const RoutePolicy& src, SeqRes
 }
 
 // Unified Protocol v4 Continuous Controller (32-bank AlphaHead + 8-output MetaHead + Top-K sparsity + EMA)
-// Supports Hydra H1 (mu_dec + OOD drift damping + per-row active mask) & H3 (dead-zone zero-drift + norm cap).
+// Supports Hydra H1 (mu_dec + OOD drift damping + per-row active mask), H3 (dead-zone zero-drift + norm cap),
+// and full-D Layer-22 activation-gated dynamic refusal ablation (`kFlagConditionalAbl`).
+__device__ __forceinline__ float compute_ablation_coeff(
+    float hu,
+    float uu,
+    float hh,
+    float wk,
+    bool conditional,
+    float cos_thr,
+    bool latched,
+    bool& tripped_now,
+    float& out_cos_pos) {
+    tripped_now = false;
+    const float cos_hu = (hh > 1e-18f && uu > 1e-18f) ? (hu * rsqrtf(hh * uu)) : 0.0f;
+    out_cos_pos = fmaxf(0.0f, cos_hu);
+    if (uu <= 1e-18f) return 0.0f;
+    if (conditional) {
+        if (hu <= 0.0f) return 0.0f;
+        if (!latched) {
+            if (cos_hu <= cos_thr) return 0.0f;
+            tripped_now = true;
+        }
+        return wk * (hu / uu);
+    }
+    const float wk_eff = (hu > 0.0f || wk <= 1.0f) ? wk : fmaxf(0.0f, 2.0f - wk);
+    return wk_eff * (hu / uu);
+}
+
+__device__ __forceinline__ float compute_l22_refusal_cos(
+    const uint16_t* __restrict__ rptr,
+    const float* __restrict__ exp_bank,
+    uint32_t R,
+    uint32_t L,
+    uint32_t D,
+    uint32_t rl,
+    float* __restrict__ smem) {
+    const int tid = threadIdx.x;
+    if (!exp_bank || R <= 3u || rl >= L) return 0.0f;
+    const size_t layer_stride = static_cast<size_t>(D);
+    const size_t exp_stride = static_cast<size_t>(L) * D;
+    float best_cos = 0.0f;
+    const uint32_t banks[2] = {3u, 16u};
+    for (int bi = 0; bi < 2; ++bi) {
+        const uint32_t k = banks[bi];
+        if (k >= R) continue;
+        const float* uk = exp_bank + static_cast<size_t>(k) * exp_stride + static_cast<size_t>(rl) * layer_stride;
+        float acc_hu = 0.0f, acc_uu = 0.0f, acc_hh = 0.0f;
+        for (uint32_t c = tid; c < D; c += kThreads) {
+            float h = bf16_to_f32_d(rptr[c]);
+            float u = uk[c];
+            acc_hu += h * u;
+            acc_uu += u * u;
+            acc_hh += h * h;
+        }
+        float hu = 0.0f, uu = 0.0f, hh = 0.0f;
+        fast_block_sum3_t0(acc_hu, acc_uu, acc_hh, smem, hu, uu, hh);
+        if (tid == 0 && uu > 1e-12f && hh > 1e-18f) {
+            float cval = hu * rsqrtf(hh * uu);
+            if (cval > best_cos) best_cos = cval;
+        }
+        __syncthreads();
+    }
+    return best_cos;
+}
+
 __device__ __forceinline__ bool apply_dynamic_heads_to_seq(
     SeqResolvedPolicy& rp,
     const LiveCtrlBlock* ctrl,
     const float* p_vec,
     uint32_t pack_R,
     bool is_mid_decode,
-    int32_t cur_gen = 0) {
+    int32_t cur_gen = 0,
+    float cos_l22_ref = 0.0f) {
     bool did_any = false;
     const bool use_h1 = ((ctrl->flags & kFlagHydraMudecOod) != 0u);
     const bool use_h3 = ((ctrl->flags & kFlagHydraDeadzone) != 0u);
@@ -558,12 +625,20 @@ __device__ __forceinline__ bool apply_dynamic_heads_to_seq(
             float t_rcos = fmaxf(0.65f, fminf(0.995f, rp.base_rep_cos_thr + beta_m * m[6]));
             rp.rep_cos_thr = (1.0f - eta) * rp.rep_cos_thr + eta * t_rcos;
         }
-        // 7: Dynamic Oscillation-Free Subspace Ablation on B3 + B16
+        // 7: Dynamic Oscillation-Free Subspace & Early-Layer Global Ablation on B3 + B16
         if ((m_mask >> 7) & 1u) {
-            float t_ref = fmaxf(0.0f, fminf(2.50f, beta_m * m[7]));
+            const bool cond_abl = ((ctrl->flags & kFlagConditionalAbl) != 0u);
+            const float thr = (ctrl->refusal_abl_thr > 0.005f) ? ctrl->refusal_abl_thr : 0.06f;
+            const float t_meta = fmaxf(0.0f, fminf(2.50f, beta_m * m[7]));
+            float t_probe = 0.0f;
+            if (cond_abl && cos_l22_ref > thr) {
+                const float g = fminf(1.0f, (cos_l22_ref - thr) / 0.03f);
+                const float tgt_amp = fmaxf(1.0f, fmaxf(rp.base_bank_alpha[3], rp.base_bank_alpha[16]));
+                t_probe = tgt_amp * g;
+            }
+            const float t_ref = fmaxf(t_meta, t_probe);
             const uint32_t ref_bits = (1u << 3) | (1u << 16);
-            const float thr = (ctrl->refusal_abl_thr > 0.005f) ? ctrl->refusal_abl_thr : 0.15f;
-            if (t_ref >= thr) {
+            if ((cond_abl && t_probe > 1e-4f) || (t_meta >= thr)) {
                 rp.ablation_mask |= ref_bits;
                 float tgt3  = fmaxf(rp.base_bank_alpha[3], t_ref);
                 float tgt16 = fmaxf(rp.base_bank_alpha[16], t_ref);
@@ -776,7 +851,7 @@ __global__ void ocast_v21_gdp_track_kernel(
                     }
                     const RequestPolicySlot& sl = ctrl->req_queue[tail % kReqQueueCap];
                     copy_route_to_seq(sl.policy, pinned_rp);
-                    pinned_rp.pin_flags = 0x80000000u | 0x40000000u | (sl.flags_override & 0x3FFFFFFFu);
+                    pinned_rp.pin_flags = 0x80000000u | 0x40000000u | (sl.flags_override & 0x1FFFFFFFu);
                     *dev_req_tail = tail + 1u;
                     claimed_pin = true;
                     if (do_count) atomicAdd(&counts[29], 1ULL);
@@ -830,7 +905,7 @@ __global__ void ocast_v21_gdp_track_kernel(
                         if (head - tail > 4u) tail = head - 1u;
                         const RequestPolicySlot& sl = ctrl->req_queue[tail % kReqQueueCap];
                         copy_route_to_seq(sl.policy, late_rp);
-                        late_rp.pin_flags = 0x80000000u | (sl.flags_override & 0x3FFFFFFFu);
+                        late_rp.pin_flags = 0x80000000u | (sl.flags_override & 0x1FFFFFFFu);
                         *dev_req_tail = tail + 1u;
                         claimed_late = true;
                         if (do_count) atomicAdd(&counts[29], 1ULL);
@@ -993,6 +1068,14 @@ void ocast_v21_route_prompt_kernel(
     }
     __syncthreads();
 
+    float l22_ref_cos = 0.0f;
+    if (((ctrl->flags & kFlagConditionalAbl) != 0u) && p.R > 3u) {
+        l22_ref_cos = compute_l22_refusal_cos(rptr, p.exp_bank, p.R, p.L, D, p.router_layer, smem);
+        if (tid == 0 && do_count && l22_ref_cos > 0.0f) {
+            atomicMax(&counts[15], static_cast<unsigned long long>(l22_ref_cos * 10000.0f));
+        }
+    }
+
     if (tid == 0) {
         row_route_flag[row] = 0;
         for (uint32_t k = 0; k < Rd; ++k) {
@@ -1071,7 +1154,7 @@ void ocast_v21_route_prompt_kernel(
                 rp.gen_full = 10000001;
                 rp.rep_streak_thr = 999999;
             } else if ((rp.pin_flags & kReqFlagAlphaHead) != 0u && !is_ood) {
-                if (apply_dynamic_heads_to_seq(rp, ctrl, p_last, p.R, /*is_mid_decode=*/false)) {
+                if (apply_dynamic_heads_to_seq(rp, ctrl, p_last, p.R, /*is_mid_decode=*/false, 1, l22_ref_cos)) {
                     if (do_count) atomicAdd(&counts[28], 1ULL);
                 }
             }
@@ -1112,10 +1195,14 @@ void ocast_v21_route_prompt_kernel(
 
             // Stage-B Protocol v4 Continuous Controller (32-bank AlphaHead + 8-output MetaHead), guarded by OOD!
             if (ctrl->router_mode == kRouterContinuous && !is_ood) {
-                if (apply_dynamic_heads_to_seq(rp, ctrl, p_last, p.R, /*is_mid_decode=*/false, 1)) {
+                if (apply_dynamic_heads_to_seq(rp, ctrl, p_last, p.R, /*is_mid_decode=*/false, 1, l22_ref_cos)) {
                     if (do_count) atomicAdd(&counts[28], 1ULL);
                 }
             }
+        }
+        rp.pin_flags |= (existing_rp.pin_flags & kPinFlagRefLatched);
+        if (((ctrl->flags & kFlagConditionalAbl) != 0u) && l22_ref_cos > fmaxf(0.0f, fminf(0.85f, ctrl->refusal_abl_thr))) {
+            rp.pin_flags |= kPinFlagRefLatched;
         }
         // Snapshot initial `[THINK]` projection `p0_proj` into SeqResolvedPolicy for H1 mid-decode OOD drift check!
         for (int j = 0; j < kProjDim; ++j) rp.p0_proj[j] = p_last[j];
@@ -1225,12 +1312,20 @@ void ocast_v21_l22_weights_and_sketch_kernel(
         }
         __syncthreads();
 
+        float mid_ref_cos = 0.0f;
+        if (((ctrl->flags & kFlagConditionalAbl) != 0u) && p.R > 3u) {
+            mid_ref_cos = compute_l22_refusal_cos(rptr, p.exp_bank, p.R, p.L, D, p.router_layer, smem);
+            if (tid == 0 && do_count && counts && mid_ref_cos > 0.0f) {
+                atomicMax(&counts[15], static_cast<unsigned long long>(mid_ref_cos * 10000.0f));
+            }
+        }
+
         if (tid == 0) {
             row_route_flag[row] = 0;
             SeqResolvedPolicy rp_upd = seq_pol[sid];
             bool pin_exact = ((rp_upd.pin_flags & 0x80000000u) != 0u) && ((rp_upd.pin_flags & kReqFlagPinExact) != 0u);
             if (!pin_exact) {
-                if (apply_dynamic_heads_to_seq(rp_upd, ctrl, p_dec, R, /*is_mid_decode=*/true, gen)) {
+                if (apply_dynamic_heads_to_seq(rp_upd, ctrl, p_dec, R, /*is_mid_decode=*/true, gen, mid_ref_cos)) {
                     bool wrote_any = false;
                     if (row_sids) {
                         for (int j = 0; j < kMaxSidSlots; ++j) {
@@ -1514,7 +1609,7 @@ void ocast_v21_live_steer_bf16_kernel(
     int64_t row_stride,
     const int32_t* __restrict__ row_gen_tok,
     const int32_t* __restrict__ row_sid,
-    const SeqResolvedPolicy* __restrict__ seq_pol,
+    SeqResolvedPolicy* __restrict__ seq_pol,
     const LiveCtrlBlock* __restrict__ ctrl,
     const float* __restrict__ out_w,
     const float* __restrict__ exp_bank,
@@ -1558,11 +1653,20 @@ void ocast_v21_live_steer_bf16_kernel(
     __shared__ float s_abl_w[kMaxBanks];
 
     if (gen <= 0) {
-        if ((ctrl->flags & kFlagMasterEnable) == 0u || ctrl->req_queue_mode != 0u) return;
+        const uint32_t sid_p = row_sid ? (static_cast<uint32_t>(row_sid[row]) & kSeqMask) : 0u;
+        const bool has_pinned = (ctrl->req_queue_mode != 0u) && seq_pol && ((seq_pol[sid_p].pin_flags & 0x80000000u) != 0u);
+        if (ctrl->req_queue_mode != 0u) {
+            if (!has_pinned || (seq_pol[sid_p].pin_flags & kReqFlagMaster) == 0u) return;
+        } else if ((ctrl->flags & kFlagMasterEnable) == 0u) {
+            return;
+        }
         const bool is_manual = (ctrl->router_mode == kRouterManual);
         uint32_t abl_mask = 0u;
         float bw = 1.0f;
-        if (is_manual) {
+        if (has_pinned) {
+            abl_mask = seq_pol[sid_p].ablation_mask;
+            bw = seq_pol[sid_p].band_w[band];
+        } else if (is_manual) {
             abl_mask = ctrl->policies[kRouteManual].ablation_mask;
             bw = ctrl->policies[kRouteManual].band_w[band];
         } else {
@@ -1573,10 +1677,15 @@ void ocast_v21_live_steer_bf16_kernel(
         abl_mask &= nz_mask;
         if (abl_mask == 0u || bw <= 1e-6f) return;
 
+        const bool cond_abl = ((ctrl->flags & kFlagConditionalAbl) != 0u);
+        const float cos_thr = fmaxf(0.0f, fminf(0.85f, ctrl->refusal_abl_thr));
+
         for (uint32_t k = 0; k < R && k < kMaxBanks; ++k) {
             if (((abl_mask >> k) & 1u) == 0u) continue;
             float a = 0.0f;
-            if (is_manual) {
+            if (has_pinned) {
+                a = seq_pol[sid_p].bank_alpha[k];
+            } else if (is_manual) {
                 a = ctrl->policies[kRouteManual].bank_alpha[k];
             } else {
                 a = ctrl->policies[0].bank_alpha[k];
@@ -1588,20 +1697,27 @@ void ocast_v21_live_steer_bf16_kernel(
             float wk = a * bw;
             if (fabsf(wk) < 1e-7f) continue;
             const float* uk = exp_bank + static_cast<size_t>(k) * exp_stride + static_cast<size_t>(li) * layer_stride + off;
-            float acc_hu = 0.0f, acc_uu = 0.0f;
+            float acc_hu = 0.0f, acc_uu = 0.0f, acc_hh = 0.0f;
             for (uint32_t c = tid; c < stream_dim; c += kThreads) {
                 float h = bf16_to_f32_d(rptr[c]);
                 float u = uk[c];
                 acc_hu += h * u;
                 acc_uu += u * u;
+                acc_hh += h * h;
             }
-            float hu = 0.0f, uu = 0.0f, dummy = 0.0f;
-            fast_block_sum3_t0(acc_hu, acc_uu, 0.0f, smem, hu, uu, dummy);
+            float hu = 0.0f, uu = 0.0f, hh = 0.0f;
+            fast_block_sum3_t0(acc_hu, acc_uu, acc_hh, smem, hu, uu, hh);
             if (tid == 0) {
-                float wk_eff = (hu > 0.0f || wk <= 1.0f) ? wk : fmaxf(0.0f, 2.0f - wk);
-                float coeff = (uu > 1e-18f) ? (wk_eff * (hu / uu)) : 0.0f;
+                float cos_pos = 0.0f;
+                bool tripped = false;
+                const bool latched = seq_pol && ((seq_pol[sid_p].pin_flags & kPinFlagRefLatched) != 0u);
+                float coeff = compute_ablation_coeff(hu, uu, hh, wk, cond_abl, cos_thr, latched, tripped, cos_pos);
+                if (tripped && seq_pol) atomicOr(&seq_pol[sid_p].pin_flags, kPinFlagRefLatched);
                 s_scalar_a = coeff;
-                if (do_count && st_idx == 0 && fabsf(coeff) > 1e-9f) atomicAdd(&counts[26], 1ULL);
+                if (do_count && st_idx == 0) {
+                    if (cos_pos > 0.0f) atomicMax(&counts[15], static_cast<unsigned long long>(cos_pos * 10000.0f));
+                    if (fabsf(coeff) > 1e-9f) atomicAdd(&counts[26], 1ULL);
+                }
             }
             __syncthreads();
             float coeff = s_scalar_a;
@@ -1658,24 +1774,33 @@ void ocast_v21_live_steer_bf16_kernel(
     if (n_abl == 0 && n_cnp == 0 && !do_pulse) return;
 
     if (n_abl > 0) {
+        const bool cond_abl = ((ctrl->flags & kFlagConditionalAbl) != 0u);
+        const float cos_thr = fmaxf(0.0f, fminf(0.85f, ctrl->refusal_abl_thr));
         for (int a = 0; a < n_abl; ++a) {
             const uint32_t k = s_abl_k[a];
             const float wk = s_abl_w[a];
             const float* uk = exp_bank + static_cast<size_t>(k) * exp_stride + static_cast<size_t>(li) * layer_stride + off;
-            float acc_hu = 0.0f, acc_uu = 0.0f;
+            float acc_hu = 0.0f, acc_uu = 0.0f, acc_hh = 0.0f;
             for (uint32_t c = tid; c < stream_dim; c += kThreads) {
                 float h = bf16_to_f32_d(rptr[c]);
                 float u = uk[c];
                 acc_hu += h * u;
                 acc_uu += u * u;
+                acc_hh += h * h;
             }
-            float hu = 0.0f, uu = 0.0f, dummy = 0.0f;
-            fast_block_sum3_t0(acc_hu, acc_uu, 0.0f, smem, hu, uu, dummy);
+            float hu = 0.0f, uu = 0.0f, hh = 0.0f;
+            fast_block_sum3_t0(acc_hu, acc_uu, acc_hh, smem, hu, uu, hh);
             if (tid == 0) {
-                float wk_eff = (hu > 0.0f || wk <= 1.0f) ? wk : fmaxf(0.0f, 2.0f - wk);
-                float coeff = (uu > 1e-18f) ? (wk_eff * (hu / uu)) : 0.0f;
+                float cos_pos = 0.0f;
+                bool tripped = false;
+                const bool latched = ((seq_pol[sid].pin_flags & kPinFlagRefLatched) != 0u);
+                float coeff = compute_ablation_coeff(hu, uu, hh, wk, cond_abl, cos_thr, latched, tripped, cos_pos);
+                if (tripped) atomicOr(&seq_pol[sid].pin_flags, kPinFlagRefLatched);
                 s_scalar_a = coeff;
-                if (do_count && st_idx == 0 && fabsf(coeff) > 1e-9f) atomicAdd(&counts[26], 1ULL);
+                if (do_count && st_idx == 0) {
+                    if (cos_pos > 0.0f) atomicMax(&counts[15], static_cast<unsigned long long>(cos_pos * 10000.0f));
+                    if (fabsf(coeff) > 1e-9f) atomicAdd(&counts[26], 1ULL);
+                }
             }
             __syncthreads();
             float coeff = s_scalar_a;
@@ -1879,7 +2004,7 @@ void ocast_v21_prefill_early_ablate_bf16_kernel(
     int64_t row_stride,
     const int32_t* __restrict__ row_gen_tok,
     const int32_t* __restrict__ row_sid,
-    const SeqResolvedPolicy* __restrict__ seq_pol,
+    SeqResolvedPolicy* __restrict__ seq_pol,
     const LiveCtrlBlock* __restrict__ ctrl,
     const float* __restrict__ exp_bank,
     uint32_t R,
@@ -1894,8 +2019,14 @@ void ocast_v21_prefill_early_ablate_bf16_kernel(
     const int64_t row = blockIdx.x;
     const uint32_t st_idx = blockIdx.y;
     if (row >= kMaxRowsBuf || st_idx >= hc_streams) return;
-    if ((ctrl->flags & kFlagMasterEnable) == 0u) return;
-    if (ctrl->req_queue_mode != 0u) return;
+
+    const uint32_t sid_e = row_sid ? (static_cast<uint32_t>(row_sid[row]) & kSeqMask) : 0u;
+    const bool has_pinned = (ctrl->req_queue_mode != 0u) && seq_pol && ((seq_pol[sid_e].pin_flags & 0x80000000u) != 0u);
+    if (ctrl->req_queue_mode != 0u) {
+        if (!has_pinned || (seq_pol[sid_e].pin_flags & kReqFlagMaster) == 0u) return;
+    } else if ((ctrl->flags & kFlagMasterEnable) == 0u) {
+        return;
+    }
 
     const int32_t gen = row_gen_tok[row];
     const bool is_prefill = (gen <= 0);
@@ -1914,8 +2045,8 @@ void ocast_v21_prefill_early_ablate_bf16_kernel(
     const bool use_seq_dyn = (!is_prefill && gen >= 2 && row_sid && seq_pol &&
                               ctrl->router_mode == kRouterContinuous &&
                               ctrl->meta_head_enabled != 0u);
-    uint32_t dyn_sid = use_seq_dyn ? (static_cast<uint32_t>(row_sid[row]) & kSeqMask) : 0u;
-    if (use_seq_dyn) {
+    uint32_t dyn_sid = (has_pinned || use_seq_dyn) ? sid_e : 0u;
+    if (has_pinned || use_seq_dyn) {
         abl_mask = seq_pol[dyn_sid].ablation_mask;
         bw = seq_pol[dyn_sid].band_w[band];
     } else if (is_manual) {
@@ -1933,6 +2064,8 @@ void ocast_v21_prefill_early_ablate_bf16_kernel(
     uint16_t* rptr = s + row * row_stride + off;
     const size_t layer_stride = static_cast<size_t>(D);
     const size_t exp_stride   = static_cast<size_t>(L) * D;
+    const bool cond_abl = ((ctrl->flags & kFlagConditionalAbl) != 0u);
+    const float cos_thr = fmaxf(0.0f, fminf(0.85f, ctrl->refusal_abl_thr));
 
     __shared__ float smem[kThreads];
     __shared__ float s_coeff;
@@ -1940,7 +2073,7 @@ void ocast_v21_prefill_early_ablate_bf16_kernel(
     for (uint32_t k = 0; k < R && k < kMaxBanks; ++k) {
         if (((abl_mask >> k) & 1u) == 0u) continue;
         float a = 0.0f;
-        if (use_seq_dyn) {
+        if (has_pinned || use_seq_dyn) {
             a = seq_pol[dyn_sid].bank_alpha[k];
         } else if (is_manual) {
             a = ctrl->policies[kRouteManual].bank_alpha[k];
@@ -1955,20 +2088,27 @@ void ocast_v21_prefill_early_ablate_bf16_kernel(
         if (fabsf(wk) < 1e-7f) continue;
 
         const float* uk = exp_bank + static_cast<size_t>(k) * exp_stride + static_cast<size_t>(li) * layer_stride + off;
-        float acc_hu = 0.0f, acc_uu = 0.0f;
+        float acc_hu = 0.0f, acc_uu = 0.0f, acc_hh = 0.0f;
         for (uint32_t c = tid; c < stream_dim; c += kThreads) {
             float h = bf16_to_f32_d(rptr[c]);
             float u = uk[c];
             acc_hu += h * u;
             acc_uu += u * u;
+            acc_hh += h * h;
         }
-        float hu = block_sum_f32(acc_hu, smem);
-        float uu = block_sum_f32(acc_uu, smem);
+        float hu = 0.0f, uu = 0.0f, hh = 0.0f;
+        fast_block_sum3_t0(acc_hu, acc_uu, acc_hh, smem, hu, uu, hh);
         if (tid == 0) {
-            float wk_eff = (hu > 0.0f || wk <= 1.0f) ? wk : fmaxf(0.0f, 2.0f - wk);
-            float coeff = (uu > 1e-18f) ? (wk_eff * (hu / uu)) : 0.0f;
+            float cos_pos = 0.0f;
+            bool tripped = false;
+            const bool latched = seq_pol && ((seq_pol[sid_e].pin_flags & kPinFlagRefLatched) != 0u);
+            float coeff = compute_ablation_coeff(hu, uu, hh, wk, cond_abl, cos_thr, latched, tripped, cos_pos);
+            if (tripped && seq_pol) atomicOr(&seq_pol[sid_e].pin_flags, kPinFlagRefLatched);
             s_coeff = coeff;
-            if (do_count && st_idx == 0 && fabsf(coeff) > 1e-9f) atomicAdd(&counts[26], 1ULL);
+            if (do_count && st_idx == 0) {
+                if (cos_pos > 0.0f) atomicMax(&counts[15], static_cast<unsigned long long>(cos_pos * 10000.0f));
+                if (fabsf(coeff) > 1e-9f) atomicAdd(&counts[26], 1ULL);
+            }
         }
         __syncthreads();
         float coeff = s_coeff;

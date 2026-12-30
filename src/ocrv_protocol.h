@@ -52,6 +52,7 @@ constexpr uint32_t kFlagHydraPhaseProbe = 1u << 8;
 constexpr uint32_t kFlagHydraMoeRouter  = 1u << 9;
 constexpr uint32_t kFlagHydraMoeTap     = 1u << 10;
 constexpr uint32_t kFlagHydraVmfGate    = 1u << 11;
+constexpr uint32_t kFlagConditionalAbl  = 1u << 12;
 
 constexpr uint32_t kReqFlagMaster    = 1u << 0;
 constexpr uint32_t kReqFlagAlphaHead = 1u << 1;
