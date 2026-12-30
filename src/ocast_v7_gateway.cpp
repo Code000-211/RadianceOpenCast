@@ -1024,7 +1024,7 @@ struct V7LiveGateway::Impl {
         if (v4::load_live_ctrl_file(cfg.live_ctrl_path, &disk_blk) && disk_blk.ctrl_seq > ctrl.ctrl_seq) {
             ctrl = disk_blk;
         }
-        v4::enqueue_live_ctrl_request(&ctrl, dec.policy, dec.master_enable, true, cfg.allow_alpha_head, dec.hint_route);
+        v4::enqueue_live_ctrl_request(&ctrl, dec.policy, dec.master_enable, !dec.master_enable, cfg.allow_alpha_head, dec.hint_route);
         if (!v4::save_live_ctrl_atomic(cfg.live_ctrl_path, ctrl)) {
             return false;
         }

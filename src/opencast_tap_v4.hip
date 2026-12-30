@@ -709,6 +709,11 @@ __global__ void ocast_v21_gdp_track_kernel(
     if (do_count) atomicAdd(&counts[8], 1ULL);
     if (total_rows <= 0) return;
 
+    if (ctrl && dev_req_tail && ctrl->req_queue_mode == 0u) {
+        // Keep GPU tail synchronized in direct mode so switching back to req_queue never claims stale slots.
+        *dev_req_tail = ctrl->req_queue_head;
+    }
+
     int64_t ns = (cu_ptr && n_seqs > 0) ? n_seqs : 1;
     int64_t st = sid_stride > 0 ? sid_stride : 1;
     for (int64_t s = 0; s < ns; ++s) {
@@ -757,19 +762,21 @@ __global__ void ocast_v21_gdp_track_kernel(
         int32_t rlim = r1 < kMaxRowsBuf ? r1 : kMaxRowsBuf;
 
         if (is_prefill) {
-            // Claim a per-request pinned System-1 policy on the first prefill chunk (`has_init == 0`)!
+            // Claim a per-request pinned System-1 policy on the first prefill chunk (both fresh has_init==0
+            // AND prefix-cache-hit prefills where bit 30 is clear, without double-claiming chunk 2!).
+            const bool is_new_prefill = (has_init == 0) || ((seq_pol[sid].pin_flags & 0x40000000u) == 0u);
             bool claimed_pin = false;
             SeqResolvedPolicy pinned_rp{};
-            if (has_init == 0 && ctrl && dev_req_tail && ctrl->req_queue_mode != 0u) {
+            if (is_new_prefill && ctrl && dev_req_tail && ctrl->req_queue_mode != 0u) {
                 uint32_t head = ctrl->req_queue_head;
                 uint32_t tail = *dev_req_tail;
                 if (head > tail) {
-                    if (head - tail > static_cast<uint32_t>(kReqQueueCap)) {
-                        tail = head - static_cast<uint32_t>(kReqQueueCap);
+                    if (head - tail > 4u) {
+                        tail = head - 1u;
                     }
                     const RequestPolicySlot& sl = ctrl->req_queue[tail % kReqQueueCap];
                     copy_route_to_seq(sl.policy, pinned_rp);
-                    pinned_rp.pin_flags = 0x80000000u | (sl.flags_override & 0x7FFFFFFFu);
+                    pinned_rp.pin_flags = 0x80000000u | 0x40000000u | (sl.flags_override & 0x3FFFFFFFu);
                     *dev_req_tail = tail + 1u;
                     claimed_pin = true;
                     if (do_count) atomicAdd(&counts[29], 1ULL);
@@ -784,9 +791,9 @@ __global__ void ocast_v21_gdp_track_kernel(
                 seq_routed[sj] = 0;
                 if (claimed_pin) {
                     seq_pol[sj] = pinned_rp;
-                } else if (has_init == 0) {
+                } else if (is_new_prefill) {
                     for (int k = 0; k < kMaxBanks; ++k) seq_pol[sj].bank_alpha[k] = 0.0f;
-                    seq_pol[sj].pin_flags = 0u;
+                    seq_pol[sj].pin_flags = 0x40000000u;
                 }
             }
             for (int32_t r = r0; r < rlim; ++r) {
@@ -814,8 +821,29 @@ __global__ void ocast_v21_gdp_track_kernel(
                     }
                 }
             } else {
+                bool claimed_late = false;
+                SeqResolvedPolicy late_rp{};
+                if (((seq_pol[sid].pin_flags & 0x80000000u) == 0u) && ctrl && dev_req_tail && ctrl->req_queue_mode != 0u) {
+                    uint32_t head = ctrl->req_queue_head;
+                    uint32_t tail = *dev_req_tail;
+                    if (head > tail) {
+                        if (head - tail > 4u) tail = head - 1u;
+                        const RequestPolicySlot& sl = ctrl->req_queue[tail % kReqQueueCap];
+                        copy_route_to_seq(sl.policy, late_rp);
+                        late_rp.pin_flags = 0x80000000u | (sl.flags_override & 0x3FFFFFFFu);
+                        *dev_req_tail = tail + 1u;
+                        claimed_late = true;
+                        if (do_count) atomicAdd(&counts[29], 1ULL);
+                    }
+                }
                 for (int u = 0; u < n_slots; ++u) {
-                    seq_routed[static_cast<uint32_t>(slots[u])] = 1;
+                    uint32_t sj = static_cast<uint32_t>(slots[u]);
+                    seq_routed[sj] = 1;
+                    if (claimed_late) {
+                        seq_pol[sj] = late_rp;
+                    } else {
+                        seq_pol[sj].pin_flags &= ~0x40000000u;
+                    }
                 }
             }
 
