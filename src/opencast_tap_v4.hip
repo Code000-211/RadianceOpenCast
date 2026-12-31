@@ -2947,7 +2947,7 @@ static int64_t tensor_numel(const RadTensor* t) {
 
 static void handle_gdp_track(int kind, const RadArgs* a, RadStream stream) {
     if (!g_pack_loaded || !a) return;
-    int r = a->rank;
+    int r = eff_rank(a);
     if (r < 0 || r >= kMaxRanks) return;
     const bool is_chunk = (kind == 13);
     if (is_chunk) { if (g_gdp_chunk_cap[r]) return; }
@@ -3167,7 +3167,7 @@ static int resolve_moe_layer_idx(int r, const void* bias_ptr) {
 
 static int launch_moe_router_wrapped(int K, const RadArgs* a, RadStream stream) {
     if (!a || !g_pack_loaded) return g_orig_launch[K](a, stream);
-    int r = a->rank;
+    int r = eff_rank(a);
     if (r < 0 || r >= kMaxRanks || !g_rank_ready[r]) return g_orig_launch[K](a, stream);
     int wk = g_wrap_kind[K];
     int bias_idx = (wk == 20) ? 2 : 1;
