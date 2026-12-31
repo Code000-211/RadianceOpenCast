@@ -2344,9 +2344,29 @@ static int classify_op(const char* op) {
     if (std::strcmp(op, "ar_wres_write") == 0) return 4;
     if (std::strcmp(op, "nemo_gdp_chunk") == 0) return 13;
     if (std::strcmp(op, "nemo_gdp_update_rsplit") == 0) return 14;
+    // Mesh GDP ops: operand indices verified identical to stock (state_idx@8,
+    // cu@9, num_accepted@10 [update], has_init@10 [chunk] / @11 [update] -- the
+    // tracker's "hi" operand is has_init in both), so kinds 13/14 apply verbatim.
+    if (std::strcmp(op, "gdp_chunk") == 0) return 13;
+    if (std::strcmp(op, "gdp_update") == 0) return 14;
     if (std::strcmp(op, "nemo_router_sigmoid_gemm_topk_scatter") == 0) return 20;
     if (std::strcmp(op, "nemo_router_sigmoid_topk") == 0) return 21;
     if (std::strcmp(op, "nemo_router_sigmoid_topk_scatter") == 0) return 22;
+    // Mesh (mesh-r214 monolithic libr4d) renames: stock libr4d_nemochonk op names
+    // without the nemo_ prefix and read_norm -> read_rmsnorm. Operand layouts were
+    // verified against the mesh schemas: residual stream `s` is operand 4 in every
+    // wres junction op below, matching the stock kinds (GDP ops classified above:
+    // their tracker operands state_idx/cu/num_accepted/has_init sit at the same
+    // indices as stock).
+    if (std::strcmp(op, "wres_write_read_rmsnorm_had_quant_i8g") == 0 ||
+        std::strcmp(op, "wres_write_read_rmsnorm") == 0 ||
+        std::strcmp(op, "ar_wres_write_read_rmsnorm_had_quant_i8g") == 0 ||
+        std::strcmp(op, "ar_wres_write_read_rmsnorm") == 0 ||
+        std::strcmp(op, "ar_wres_write_read_had_quant_i8g") == 0) return 1;
+    if (std::strcmp(op, "wres_write") == 0) return 4;
+    if (std::strcmp(op, "router_sigmoid_gemm_topk_scatter") == 0) return 20;
+    if (std::strcmp(op, "router_sigmoid_topk") == 0) return 21;
+    if (std::strcmp(op, "router_sigmoid_topk_scatter") == 0) return 22;
     return 0;
 }
 
@@ -3164,7 +3184,7 @@ template <size_t... Is>
 constexpr auto make_thunk_table(std::index_sequence<Is...>) {
     return std::array<RadLaunchFn, sizeof...(Is)>{ &launch_thunk<static_cast<int>(Is)>... };
 }
-constexpr size_t kMaxKernels = 512;
+constexpr size_t kMaxKernels = 1024;  // mesh monolithic libr4d: 722 kernels (stock libr4d_nemochonk fit in 512)
 const auto kThunks = make_thunk_table(std::make_index_sequence<kMaxKernels>{});
 
 static void ensure_loaded() {
