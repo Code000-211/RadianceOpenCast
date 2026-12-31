@@ -3309,6 +3309,11 @@ static void ensure_loaded() {
         if (slash != std::string::npos) {
             const std::string sib = self_path.substr(0, slash + 1) + "libr4d_nemochonk.so";
             if (sib != self_path) push_unique(sib);
+            // Mesh (mesh-r214): the underlying Nemo kernels live in the
+            // monolithic libr4d.so next to the tap, not a separate
+            // libr4d_nemochonk.so. Stock sibling keeps priority above.
+            const std::string sib_r4d = self_path.substr(0, slash + 1) + "libr4d.so";
+            if (sib_r4d != self_path) push_unique(sib_r4d);
         }
     }
     if (const char* rh = std::getenv("RADIANCE_HOME"); rh && *rh) {
