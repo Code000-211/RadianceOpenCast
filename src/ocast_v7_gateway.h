@@ -132,7 +132,8 @@ V7PromptDecision classify_and_build_policy(
     const v4::RoutePolicy& base_pol,
     int max_tokens, /* <0 means unlimited / --no-cap */
     const V7GatewayConfig& cfg,
-    bool gpu_conditional_ablation = false
+    bool gpu_conditional_ablation = false,
+    bool has_tools = false
 );
 
 class V7LiveGateway {

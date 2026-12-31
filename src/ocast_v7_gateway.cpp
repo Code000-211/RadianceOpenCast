@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <functional>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -716,10 +717,14 @@ struct PassResult {
     std::string                   finish_reason = "stop";
     std::string                   abort_reason;
     int                           prompt_tokens = 0;
+    int                           cached_tokens = 0;
+    bool                          has_cached_tokens = false;
     int                           completion_tokens = 0;
+    int                           reasoning_tokens = -1;
     int                           think_tok_est = 0;
     int                           ans_tok_est = 0;
     std::vector<TokenLogprobInfo> ans_logprobs;
+    bool                          saw_sse_done = false;
     bool                          ok = false;
     std::string                   error;
 };
@@ -779,7 +784,8 @@ PassResult stream_upstream_pass(
     const std::atomic<bool>* cancel_flag = nullptr,
     const std::atomic<bool>* stop_flag = nullptr,
     const DeepConfConfig* deepconf_cfg = nullptr,
-    int deepconf_max_abort_tok = -1
+    int deepconf_max_abort_tok = -1,
+    const std::function<bool(const std::string&)>& live_sse_cb = nullptr
 ) {
     PassResult pr;
     if ((cancel_flag && cancel_flag->load(std::memory_order_acquire)) ||
@@ -831,13 +837,47 @@ PassResult stream_upstream_pass(
         if (t.rfind("data:", 0) != 0) return;
         std::string data = trim_ws(t.substr(5));
         if (data.empty()) return;
-        if (data == "[DONE]") { saw_sse_done = true; return; }
+        if (data == "[DONE]") {
+            saw_sse_done = true;
+            if (live_sse_cb) {
+                if (!live_sse_cb(data)) {
+                    pr.error = "client disconnected";
+                    aborted = true;
+                }
+            }
+            return;
+        }
+
+        if (live_sse_cb) {
+            if (!live_sse_cb(data)) {
+                pr.error = "client disconnected";
+                aborted = true;
+                return;
+            }
+        }
 
         std::string usage_raw;
         if (json_find_top_key(data, "usage", &usage_raw) && !usage_raw.empty() && usage_raw[0] == '{') {
             int pt = 0, ct = 0;
             if (json_get_int(usage_raw, "prompt_tokens", &pt) && pt > 0) pr.prompt_tokens = pt;
             if (json_get_int(usage_raw, "completion_tokens", &ct) && ct > 0) pr.completion_tokens = ct;
+            std::string ptd_raw;
+            if (json_find_top_key(usage_raw, "prompt_tokens_details", &ptd_raw) &&
+                !ptd_raw.empty() && ptd_raw[0] == '{') {
+                int cached = 0;
+                if (json_get_int(ptd_raw, "cached_tokens", &cached) && cached >= 0) {
+                    pr.cached_tokens = cached;
+                    pr.has_cached_tokens = true;
+                }
+            }
+            std::string ctd_raw;
+            if (json_find_top_key(usage_raw, "completion_tokens_details", &ctd_raw) &&
+                !ctd_raw.empty() && ctd_raw[0] == '{') {
+                int rtok = -1;
+                if (json_get_int(ctd_raw, "reasoning_tokens", &rtok) && rtok >= 0) {
+                    pr.reasoning_tokens = rtok;
+                }
+            }
         }
 
         std::string choices_raw;
@@ -1120,6 +1160,7 @@ PassResult stream_upstream_pass(
         pr.safe_reasoning = pr.reasoning;
     }
 
+    pr.saw_sse_done = saw_sse_done;
     pr.ok = pr.error.empty();
     return pr;
 }
@@ -1302,7 +1343,8 @@ V7PromptDecision classify_and_build_policy(
     const v4::RoutePolicy& base_pol,
     int max_tokens,
     const V7GatewayConfig& cfg,
-    bool gpu_conditional_ablation
+    bool gpu_conditional_ablation,
+    bool has_tools
 ) {
     V7PromptDecision dec{};
     // Preserve Champion's tuned B0..B3/B16, ablation_mask, and Layer-Depth EQ (`band_w`)!
@@ -1324,7 +1366,9 @@ V7PromptDecision classify_and_build_policy(
                                                 "chat", "water expands", "acrostic", "lipogram", "sonnet",
                                                 "without using the letter", "forbidden letter", "prose paragraph"});
 
-    if (cfg.creative_stock_bypass && is_creative && !(is_code || is_math || is_matrix || is_loop || is_refusal)) {
+    /* Never creative-bypass tool-calling agent turns (coding/agent tickets often contain words like
+     * "summarize" or "chat" in tool outputs or user instructions!). */
+    if (cfg.creative_stock_bypass && !has_tools && is_creative && !(is_code || is_math || is_matrix || is_loop || is_refusal)) {
         dec.task_type     = "creative_stock_bypass";
         dec.master_enable = false;
         dec.hint_route    = v4::kRouteBypass;
@@ -1610,7 +1654,8 @@ struct V7LiveGateway::Impl {
             base_pol = has_live_ctrl ? ctrl.policies[0] : v4::RoutePolicy{};
             gpu_cond_abl = has_live_ctrl && ((ctrl.flags & v4::kFlagConditionalAbl) != 0u);
         }
-        V7PromptDecision dec = classify_and_build_policy(prompt_txt, ctx_chars, base_pol, max_tokens, cfg, gpu_cond_abl);
+        const bool has_tools = !tools_raw.empty();
+        V7PromptDecision dec = classify_and_build_policy(prompt_txt, ctx_chars, base_pol, max_tokens, cfg, gpu_cond_abl, has_tools);
         {
             std::lock_guard<std::mutex> lk(stats_mu);
             stats.requests_total += 1;
@@ -1652,7 +1697,6 @@ struct V7LiveGateway::Impl {
 
         /* 3. Execute upstream completion with DeepConf 1x Rewind, DEER+EAT, s1 Budget Forcing,
          * and Deterministic Structural Guard (max 1x repair per request). */
-        const bool has_tools = !tools_raw.empty();
         const bool allow_s1 = cfg.s1_budget_forcing && dec.master_enable && max_tokens >= 4096 &&
                               max_tokens > (cfg.s1_min_answer_tokens + 256) && !has_tools;
         const int s1_cap_total = allow_s1
@@ -1666,6 +1710,14 @@ struct V7LiveGateway::Impl {
                                     dec.master_enable && !has_tools;
         const bool want_lp = (allow_deer_req || allow_s1 || allow_deepconf_req);
 
+        /* Zero-latency live SSE passthrough when no mid-stream or post-stream proxy modification can fire
+         * (e.g. 100% of tool-calling agent turns, creative bypass non-JSON streams, or all TTC disabled). */
+        const bool can_struct_guard_fire =
+            cfg.struct_guard && !has_tools && cfg.struct_guard_max_repairs > 0 &&
+            (dec.master_enable || strict_json_req);
+        const bool live_passthrough_sse =
+            want_stream && !allow_s1 && !allow_deer_req && !allow_deepconf_req && !can_struct_guard_fire;
+
         DeepConfConfig dc_cfg{};
         dc_cfg.window        = cfg.deepconf_window;
         dc_cfg.min_think_tok = cfg.deepconf_min_think_tok;
@@ -1674,6 +1726,29 @@ struct V7LiveGateway::Impl {
         dc_cfg.streak        = cfg.deepconf_streak;
 
         int total_pt = 0, total_ct = 0, cum_think_tok = 0;
+        int total_cached_pt = 0;
+        bool has_cached_pt = false;
+        int total_reasoning_ct = 0;
+        bool has_reasoning_ct = false;
+        bool live_sent_any = false;
+        bool live_sent_done = false;
+        auto record_pass_usage = [&](const PassResult& p) {
+            if (p.prompt_tokens > total_pt) {
+                total_pt = p.prompt_tokens;
+                if (p.has_cached_tokens) {
+                    total_cached_pt = p.cached_tokens;
+                    has_cached_pt = true;
+                }
+            } else if (p.prompt_tokens == total_pt && p.has_cached_tokens && !has_cached_pt) {
+                total_cached_pt = p.cached_tokens;
+                has_cached_pt = true;
+            }
+            if (p.reasoning_tokens >= 0) {
+                total_reasoning_ct += p.reasoning_tokens;
+                has_reasoning_ct = true;
+            }
+        };
+
         int deer_probes_used = 0;
         int deepconf_rewinds_used = 0;
         int struct_guard_repairs_used = 0;
@@ -1681,6 +1756,35 @@ struct V7LiveGateway::Impl {
         std::string final_content, final_reasoning, final_tool_calls;
         std::string final_fr = "stop";
         std::string err_msg;
+
+        std::function<bool(const std::string&)> live_cb = nullptr;
+        if (live_passthrough_sse) {
+            live_cb = [&](const std::string& raw_data) -> bool {
+                if (client_disconnected.load(std::memory_order_acquire)) return false;
+                std::lock_guard<std::mutex> lk(write_mu);
+                if (!live_sent_any && raw_data != "[DONE]" &&
+                    raw_data.find("\"role\"") == std::string::npos) {
+                    const long long ts0 = static_cast<long long>(std::time(nullptr));
+                    const std::string role_frame =
+                        "data: {\"id\":\"chatcmpl-v7-live\",\"object\":\"chat.completion.chunk\",\"created\":" +
+                        std::to_string(ts0) + ",\"model\":\"" + json_escape(model) +
+                        "\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n";
+                    if (!send_all(cfd, role_frame.data(), role_frame.size())) {
+                        client_disconnected.store(true, std::memory_order_release);
+                        return false;
+                    }
+                    live_sent_any = true;
+                }
+                std::string frame = "data: " + raw_data + "\n\n";
+                if (!send_all(cfd, frame.data(), frame.size())) {
+                    client_disconnected.store(true, std::memory_order_release);
+                    return false;
+                }
+                live_sent_any = true;
+                if (raw_data == "[DONE]") live_sent_done = true;
+                return true;
+            };
+        }
 
         while (true) {
             if (client_disconnected.load(std::memory_order_acquire) ||
@@ -1716,13 +1820,14 @@ struct V7LiveGateway::Impl {
                 cfg.backend_host, cfg.backend_port, up_body, cfg.upstream_timeout_sec,
                 think_abort, allow_deer, cfg.deer_min_think_tok, cum_think_tok,
                 &client_disconnected, &stop_flag,
-                allow_deepconf ? &dc_cfg : nullptr, dc_max_abort
+                allow_deepconf ? &dc_cfg : nullptr, dc_max_abort,
+                live_cb
             );
             if (!pr.ok) {
                 err_msg = pr.error;
                 break;
             }
-            if (pr.prompt_tokens > total_pt) total_pt = pr.prompt_tokens;
+            record_pass_usage(pr);
             int step_ct = pr.completion_tokens > 0 ? pr.completion_tokens : (pr.think_tok_est + pr.ans_tok_est);
             total_ct += step_ct;
             cum_think_tok += pr.think_tok_est;
@@ -1967,6 +2072,15 @@ struct V7LiveGateway::Impl {
         const uint64_t rseq = req_id_seq.fetch_add(1u, std::memory_order_relaxed) + 1u;
         const std::string cid = "chatcmpl-v7-" + std::to_string(now_ts) + "-" + std::to_string(rseq);
 
+        if (live_passthrough_sse && live_sent_any) {
+            if (!live_sent_done && !client_disconnected.load(std::memory_order_acquire)) {
+                std::lock_guard<std::mutex> lk(write_mu);
+                const char done[] = "data: [DONE]\n\n";
+                send_all(cfd, done, sizeof(done) - 1);
+            }
+            return;
+        }
+
         if (!err_msg.empty()) {
             if (!want_stream) {
                 send_json(cfd, 502, "{\"error\":\"" + json_escape(err_msg) + "\"}");
@@ -1979,6 +2093,21 @@ struct V7LiveGateway::Impl {
             return;
         }
 
+        auto append_usage_json = [&](std::ostringstream& os) {
+            const int eff_cached = std::max(0, std::min(total_cached_pt, total_pt));
+            const int eff_reason = std::max(0, std::min(total_reasoning_ct, total_ct));
+            os << "{\"prompt_tokens\":" << total_pt
+               << ",\"completion_tokens\":" << total_ct
+               << ",\"total_tokens\":" << (total_pt + total_ct);
+            if (has_cached_pt) {
+                os << ",\"prompt_tokens_details\":{\"cached_tokens\":" << eff_cached << "}";
+            }
+            if (has_reasoning_ct) {
+                os << ",\"completion_tokens_details\":{\"reasoning_tokens\":" << eff_reason << "}";
+            }
+            os << "}";
+        };
+
         if (!want_stream) {
             std::ostringstream os;
             os << "{\"id\":\"" << cid << "\",\"object\":\"chat.completion\",\"created\":" << now_ts
@@ -1986,10 +2115,9 @@ struct V7LiveGateway::Impl {
                << "\"role\":\"assistant\",\"content\":\"" << json_escape(final_content) << "\"";
             if (!final_reasoning.empty()) os << ",\"reasoning_content\":\"" << json_escape(final_reasoning) << "\"";
             if (!final_tool_calls.empty()) os << ",\"tool_calls\":" << final_tool_calls;
-            os << "},\"finish_reason\":\"" << json_escape(final_fr) << "\"}]"
-               << ",\"usage\":{\"prompt_tokens\":" << total_pt
-               << ",\"completion_tokens\":" << total_ct
-               << ",\"total_tokens\":" << (total_pt + total_ct) << "}}";
+            os << "},\"finish_reason\":\"" << json_escape(final_fr) << "\"}],\"usage\":";
+            append_usage_json(os);
+            os << "}";
             send_json(cfd, 200, os.str());
             return;
         }
@@ -2004,9 +2132,8 @@ struct V7LiveGateway::Impl {
             else os << "null";
             os << "}]";
             if (with_usage) {
-                os << ",\"usage\":{\"prompt_tokens\":" << total_pt
-                   << ",\"completion_tokens\":" << total_ct
-                   << ",\"total_tokens\":" << (total_pt + total_ct) << "}";
+                os << ",\"usage\":";
+                append_usage_json(os);
             }
             os << "}\n\n";
             std::string s = os.str();

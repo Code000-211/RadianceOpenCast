@@ -3576,6 +3576,12 @@ void test_v71_deepconf_and_struct_guard() {
                 sse = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"```json\\n{\\\"ok\\\":true}\\n```\"},\"finish_reason\":\"stop\"}],"
                       "\"usage\":{\"prompt_tokens\":8,\"completion_tokens\":8}}\n\n"
                       "data: [DONE]\n\n";
+            } else if (body.find("CACHE_USAGE_TEST") != std::string::npos) {
+                sse = "data: {\"id\":\"up-live-1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"CACHED_OK\"},\"finish_reason\":\"stop\"}],"
+                      "\"usage\":{\"prompt_tokens\":70000,\"completion_tokens\":200,\"total_tokens\":70200,"
+                      "\"prompt_tokens_details\":{\"cached_tokens\":60000},"
+                      "\"completion_tokens_details\":{\"reasoning_tokens\":120}}}\n\n"
+                      "data: [DONE]\n\n";
             } else {
                 sse = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"PLAIN_PROSE_OK\"},\"finish_reason\":\"stop\"}],"
                       "\"usage\":{\"prompt_tokens\":8,\"completion_tokens\":5}}\n\n"
@@ -3692,6 +3698,13 @@ void test_v71_deepconf_and_struct_guard() {
         CHECK(dt_once.feed(bad_lps, 10, 10, -1) == true);
         CHECK(dt_once.feed(bad_lps, 20, 20, -1) == false);
         CHECK(ocast::v7::is_strict_json_requested("{\"response_format\":{\"type\":\"JSON_SCHEMA\"}}"));
+        /* Tool-calling requests must NEVER trigger creative_stock_bypass even with words like "summarize"/"chat"! */
+        ocast::v7::V7GatewayConfig tc_cfg{};
+        ocast::v4::RoutePolicy bp{};
+        auto dec_notools = ocast::v7::classify_and_build_policy("Please summarize this chat story.", 40, bp, -1, tc_cfg, false, false);
+        auto dec_tools   = ocast::v7::classify_and_build_policy("Please summarize this chat story.", 40, bp, -1, tc_cfg, false, true);
+        CHECK(dec_notools.master_enable == false);
+        CHECK(dec_tools.master_enable == true);
     }
 
     /* Test 9: Stats & GET /health JSON */
@@ -3702,6 +3715,21 @@ void test_v71_deepconf_and_struct_guard() {
     CHECK(st.struct_guard_repairs_total == 4); /* empty + unclosed + jfix + jbad */
     /* 2 (dc) + 1 (cre) + 2 (empty) + 2 (uncl) + 1 (lowb) + 2 (jfix) + 2 (jbad) + 1 (fp) + 1 (fenced) = 14 */
     CHECK(st.gpu_enqueues_total == 14);
+
+    /* Test 10: cached_tokens + reasoning_tokens preserved on non-stream AND live SSE tool-agent passthrough! */
+    std::string r_cache_ns = http_post("{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"Solve CACHE_USAGE_TEST\"}],\"stream\":false}");
+    CHECK(r_cache_ns.find("CACHED_OK") != std::string::npos);
+    CHECK(r_cache_ns.find("\"cached_tokens\":60000") != std::string::npos);
+    CHECK(r_cache_ns.find("\"reasoning_tokens\":120") != std::string::npos);
+
+    std::string r_tool_sse = http_post("{\"model\":\"m\",\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"run_cmd\",\"parameters\":{}}}],"
+                                       "\"messages\":[{\"role\":\"user\",\"content\":\"Please summarize CACHE_USAGE_TEST\"}],\"stream\":true}");
+    CHECK(r_tool_sse.find("up-live-1") != std::string::npos); /* verifies true live zero-buffer SSE passthrough! */
+    CHECK(r_tool_sse.find("\"cached_tokens\":60000") != std::string::npos);
+    CHECK(r_tool_sse.find("\"reasoning_tokens\":120") != std::string::npos);
+    CHECK(r_tool_sse.find("data: [DONE]") != std::string::npos);
+    auto st2 = gw.stats();
+    CHECK(st2.creative_bypass_total == 1); /* tool request with "summarize" MUST NOT creative-bypass! */
 
     std::string r_health = http_raw("GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
     CHECK(r_health.find("200 OK") != std::string::npos);
