@@ -24,6 +24,7 @@
 #include <cstring>
 #include <dlfcn.h>
 #include <mutex>
+#include <unordered_map>
 #include <string>
 #include <sys/stat.h>
 #include <thread>
@@ -1652,11 +1653,20 @@ void ocast_v21_live_steer_bf16_kernel(
     __shared__ uint16_t s_abl_k[kMaxBanks];
     __shared__ float s_abl_w[kMaxBanks];
 
-    if (gen <= 0) {
-        const uint32_t sid_p = row_sid ? (static_cast<uint32_t>(row_sid[row]) & kSeqMask) : 0u;
+    // Mesh PP port: on pipeline stage 1 the router-layer policy resolution ran
+    // on stage 0's buffers, so stage-1 seq_pol stays unresolved (band_w all zero,
+    // no pin). Fall back to the static path below for those rows instead of
+    // no-op'ing on bw==0 in the seq path. Device-side branch: graph-safe.
+    const uint32_t sid_probe = row_sid ? (static_cast<uint32_t>(row_sid[row]) & kSeqMask) : 0u;
+    const bool unresolved = (gen > 0) && seq_pol &&
+        (seq_pol[sid_probe].pin_flags & 0x80000000u) == 0u &&
+        seq_pol[sid_probe].band_w[0] == 0.0f && seq_pol[sid_probe].band_w[1] == 0.0f &&
+        seq_pol[sid_probe].band_w[2] == 0.0f;
+    if (gen <= 0 || unresolved) {
+        const uint32_t sid_p = sid_probe;
         const bool has_pinned = (ctrl->req_queue_mode != 0u) && seq_pol && ((seq_pol[sid_p].pin_flags & 0x80000000u) != 0u);
         if (ctrl->req_queue_mode != 0u) {
-            if (!has_pinned || (seq_pol[sid_p].pin_flags & kReqFlagMaster) == 0u) return;
+            if (!unresolved && (!has_pinned || (seq_pol[sid_p].pin_flags & kReqFlagMaster) == 0u)) return;
         } else if ((ctrl->flags & kFlagMasterEnable) == 0u) {
             return;
         }
@@ -2165,6 +2175,7 @@ std::string g_telem_path;
 std::string g_pack_swap_path;
 
 bool g_pack_loaded = false;
+bool g_explicitly_configured = false;  // any OPENCAST_* steering env set: failures are fatal, not declines
 uint32_t g_R = 0, g_R_dom = 0, g_L = 0, g_D = 0, g_rl = 0, g_dp = 0, g_dh = 0, g_or = 0;
 uint32_t g_hc_streams = 3, g_stream_dim = 3072;
 uint32_t g_hc_streams_env = 0;
@@ -2238,6 +2249,43 @@ std::array<bool, kMaxRanks> g_rank_ready{};
 std::array<uint32_t, kMaxRanks> g_rank_pack_gen{};
 std::array<int64_t, kMaxRanks> g_rank_layer{};
 std::array<int64_t, kMaxRanks> g_rank_steps{};
+// Mesh PP2 port: layers per pipeline stage from OPENCAST_PP_STAGE_LAYERS (0 = no pipeline).
+// Under --pp, RadArgs.rank is only the TP rank within a stage (stage 0 and stage 1
+// ranks collide), so tap state is keyed by HIP device ordinal instead: the launcher
+// orders HIP_VISIBLE_DEVICES stage-major, so devices >= 2 are stage 1.
+uint32_t g_pp_stage_layers = 0;
+uint32_t g_pp_stage_junctions = 0;  // junction ops in stage 0 graph (PP2: 36, verified via --debug-graph)
+bool g_debug_layer = false;  // OPENCAST_DEBUG_LAYER: log junction layer assignment
+static int eff_rank(const RadArgs* a) {
+    if (g_pp_stage_layers > 0) {
+        int d = 0;
+        if (hipGetDevice(&d) == hipSuccess && d >= 0 && d < kMaxRanks) return d;
+    }
+    return a ? a->rank : 0;
+}
+// Stateless junction layer resolution (mesh port): keyed by the junction's
+// write-logit weight pointer (operand 2; entry junctions without a write use
+// the read-logit pointer at operand 5). The mesh graph emits exactly one
+// junction op per sublayer boundary (73 total for L=72: entry + 71 boundaries
+// + fin readout, verified via --debug-graph), and first-seen registration
+// order follows graph order, so the registration index IS the layer index
+// (fin registers at index L and is skipped by the caller's range check).
+std::array<std::unordered_map<const void*, int64_t>, kMaxRanks> g_junc_ptr_table{};
+std::array<int64_t, kMaxRanks> g_junc_next_idx{};
+std::mutex g_junc_mu;
+static int64_t resolve_junction_layer(int r, const RadArgs* a) {
+    const void* key = nullptr;
+    if (a->n_t > 2 && a->t[2].data) key = a->t[2].data;
+    else if (a->n_t > 5 && a->t[5].data) key = a->t[5].data;
+    if (!key) return -1;
+    std::lock_guard<std::mutex> lk(g_junc_mu);
+    auto& tab = g_junc_ptr_table[r];
+    auto it = tab.find(key);
+    if (it != tab.end()) return it->second;
+    const int64_t idx = g_junc_next_idx[r]++;
+    tab.emplace(key, idx);
+    return idx;
+}
 std::array<bool, kMaxRanks> g_gdp_chunk_cap{};
 std::array<bool, kMaxRanks> g_gdp_upd_cap{};
 // Tier 3 MoE Router-Logit Hook buffers (host-mapped for zero-memcpy AQL-graph safety!)
@@ -2344,9 +2392,29 @@ static int classify_op(const char* op) {
     if (std::strcmp(op, "ar_wres_write") == 0) return 4;
     if (std::strcmp(op, "nemo_gdp_chunk") == 0) return 13;
     if (std::strcmp(op, "nemo_gdp_update_rsplit") == 0) return 14;
+    // Mesh GDP ops: operand indices verified identical to stock (state_idx@8,
+    // cu@9, num_accepted@10 [update], has_init@10 [chunk] / @11 [update] -- the
+    // tracker's "hi" operand is has_init in both), so kinds 13/14 apply verbatim.
+    if (std::strcmp(op, "gdp_chunk") == 0) return 13;
+    if (std::strcmp(op, "gdp_update") == 0) return 14;
     if (std::strcmp(op, "nemo_router_sigmoid_gemm_topk_scatter") == 0) return 20;
     if (std::strcmp(op, "nemo_router_sigmoid_topk") == 0) return 21;
     if (std::strcmp(op, "nemo_router_sigmoid_topk_scatter") == 0) return 22;
+    // Mesh (mesh-r214 monolithic libr4d) renames: stock libr4d_nemochonk op names
+    // without the nemo_ prefix and read_norm -> read_rmsnorm. Operand layouts were
+    // verified against the mesh schemas: residual stream `s` is operand 4 in every
+    // wres junction op below, matching the stock kinds (GDP ops classified above:
+    // their tracker operands state_idx/cu/num_accepted/has_init sit at the same
+    // indices as stock).
+    if (std::strcmp(op, "wres_write_read_rmsnorm_had_quant_i8g") == 0 ||
+        std::strcmp(op, "wres_write_read_rmsnorm") == 0 ||
+        std::strcmp(op, "ar_wres_write_read_rmsnorm_had_quant_i8g") == 0 ||
+        std::strcmp(op, "ar_wres_write_read_rmsnorm") == 0 ||
+        std::strcmp(op, "ar_wres_write_read_had_quant_i8g") == 0) return 1;
+    if (std::strcmp(op, "wres_write") == 0) return 4;
+    if (std::strcmp(op, "router_sigmoid_gemm_topk_scatter") == 0) return 20;
+    if (std::strcmp(op, "router_sigmoid_topk") == 0) return 21;
+    if (std::strcmp(op, "router_sigmoid_topk_scatter") == 0) return 22;
     return 0;
 }
 
@@ -2889,7 +2957,7 @@ static int64_t tensor_numel(const RadTensor* t) {
 
 static void handle_gdp_track(int kind, const RadArgs* a, RadStream stream) {
     if (!g_pack_loaded || !a) return;
-    int r = a->rank;
+    int r = eff_rank(a);
     if (r < 0 || r >= kMaxRanks) return;
     const bool is_chunk = (kind == 13);
     if (is_chunk) { if (g_gdp_chunk_cap[r]) return; }
@@ -2953,20 +3021,39 @@ static void handle_gdp_track(int kind, const RadArgs* a, RadStream stream) {
 
 static void maybe_route_and_steer(int idx, const RadArgs* a, RadStream stream) {
     if (!g_pack_loaded || !a) return;
-    int r = a->rank;
+    int r = eff_rank(a);
     if (r < 0 || r >= kMaxRanks) return;
     int kind = g_wrap_kind[idx];
-    if (kind >= 10) { handle_gdp_track(kind, a, stream); return; }
+    if (kind >= 10 && kind < 20) { handle_gdp_track(kind, a, stream); return; }
 
-    int64_t li = g_rank_layer[r];
-    if (kind == 2) {
-        g_rank_layer[r] = 0;
-        g_rank_moe_layer[r] = 0;
+    // Mesh port layer tracking (stateless): host counters desync across the
+    // mesh engine's recorded-pass plays (draft passes have no fin reset, so a
+    // counter starts verification plays mid-cycle and li arguments differ from
+    // the recording). Derive the layer from the junction weight pointer instead
+    // (see resolve_junction_layer). The fin/tail junction registers one past
+    // the last local layer and is skipped by the range check below. Under PP,
+    // stage 1 (device ordinal >= 2) offsets by stage_layers global layers.
+    const int64_t local_li = resolve_junction_layer(r, a);
+    if (local_li < 0) return;
+    // PP2 (verified via --debug-graph): stage 0 graph has 36 junction ops plus a
+    // standalone tail write; stage 1 graph has 37 (entry .. fin). Global junction
+    // index on stage 1 = stage0_junctions + local_idx. The stage-0 tail write
+    // (local == stage0 count) and the fin junction (global == L) are skipped.
+    const bool pp_mode = g_pp_stage_layers > 0;
+    const int64_t li = (pp_mode && r >= 2)
+        ? static_cast<int64_t>(g_pp_stage_junctions) + local_li : local_li;
+    const bool fin_skip = pp_mode
+        ? (r < 2 ? (local_li >= static_cast<int64_t>(g_pp_stage_junctions))
+                 : (li >= static_cast<int64_t>(g_L)))
+        : (local_li >= static_cast<int64_t>(g_L));
+    if (fin_skip) {
+        if (g_debug_layer) std::fprintf(stderr, "ocast_dbg SKIPFIN r=%d kind=%d local_li=%lld\n", r, kind, (long long)local_li);
+        // Fin junction: reset GDP-track launch caps so every recorded play
+        // launches the track kernels identically (deterministic launch count).
         g_gdp_chunk_cap[r] = false;
         g_gdp_upd_cap[r] = false;
         ++g_rank_steps[r];
-    } else {
-        g_rank_layer[r] = li + 1;
+        return;
     }
 
     const bool is_router_layer = (li == static_cast<int64_t>(g_rl));
@@ -2985,7 +3072,20 @@ static void maybe_route_and_steer(int idx, const RadArgs* a, RadStream stream) {
     int64_t row_stride = (st->rank == 1) ? cols : st->stride[st->rank - 2];
     if (row_stride <= 0) row_stride = cols;
 
+    if (g_debug_layer) {
+        std::fprintf(stderr, "ocast_dbg kind=%d li=%lld r=%d s_rank=%d shape=[%lld,%lld,%lld] stride1=%lld\n",
+                     kind, (long long)li, r, st->rank,
+                     (long long)(st->rank > 0 ? st->shape[0] : -1),
+                     (long long)(st->rank > 1 ? st->shape[1] : -1),
+                     (long long)(st->rank > 2 ? st->shape[2] : -1),
+                     (long long)(st->rank > 1 ? st->stride[st->rank - 2] : cols));
+    }
     if (!ensure_rank_buffers(r, stream)) return;
+
+    // PP stage 1 note: seq_pol/out_w resolved on stage 0 cannot be copied across
+    // devices here (rad_memcpy_async cross-device faults on pageable ranges);
+    // stage-1 rows fall back to the static steering path in the steer kernel
+    // (unresolved-policy check) instead.
 
     // Upload any staged Hot-Swap OCRV pack in-place on this rank's own stream (AQL-graph-safe!)
     DeviceRouterPack dp{};
@@ -3077,7 +3177,7 @@ static int resolve_moe_layer_idx(int r, const void* bias_ptr) {
 
 static int launch_moe_router_wrapped(int K, const RadArgs* a, RadStream stream) {
     if (!a || !g_pack_loaded) return g_orig_launch[K](a, stream);
-    int r = a->rank;
+    int r = eff_rank(a);
     if (r < 0 || r >= kMaxRanks || !g_rank_ready[r]) return g_orig_launch[K](a, stream);
     int wk = g_wrap_kind[K];
     int bias_idx = (wk == 20) ? 2 : 1;
@@ -3164,7 +3264,7 @@ template <size_t... Is>
 constexpr auto make_thunk_table(std::index_sequence<Is...>) {
     return std::array<RadLaunchFn, sizeof...(Is)>{ &launch_thunk<static_cast<int>(Is)>... };
 }
-constexpr size_t kMaxKernels = 512;
+constexpr size_t kMaxKernels = 1024;  // mesh monolithic libr4d: 722 kernels (stock libr4d_nemochonk fit in 512)
 const auto kThunks = make_thunk_table(std::make_index_sequence<kMaxKernels>{});
 
 static void ensure_loaded() {
@@ -3178,6 +3278,15 @@ static void ensure_loaded() {
     g_wrapped_info.version = "7.0.0";
     g_wrapped_info.description = "OpenCAST v7.0 (Protocol v4) Universal OCRV + Dynamic Mid-Decode GPU Steering";
     g_wrapped_info.build_target = "";
+
+    // Opt-in is explicit: the tap only serves models whose launcher set a
+    // steering env. Captured before the dlopen search so that, below, a
+    // missing underlying library can be told apart from "auto-discovered
+    // in a shared kernels/ directory but never configured" (rad_plugin_open).
+    auto env_set = [](const char* name) { const char* v = std::getenv(name); return v && *v; };
+    g_explicitly_configured = env_set("OPENCAST_REAL_NEMO_SO") || env_set("OPENCAST_ROUTER_PACK") ||
+                              env_set("OPENCAST_LIVE_CTRL") || env_set("OPENCAST_LIVE_TELEM") ||
+                              env_set("OPENCAST_PACK_SWAP_PATH");
 
     std::vector<std::string> candidates;
     auto push_unique = [&](const std::string& p) {
@@ -3200,6 +3309,11 @@ static void ensure_loaded() {
         if (slash != std::string::npos) {
             const std::string sib = self_path.substr(0, slash + 1) + "libr4d_nemochonk.so";
             if (sib != self_path) push_unique(sib);
+            // Mesh (mesh-r214): the underlying Nemo kernels live in the
+            // monolithic libr4d.so next to the tap, not a separate
+            // libr4d_nemochonk.so. Stock sibling keeps priority above.
+            const std::string sib_r4d = self_path.substr(0, slash + 1) + "libr4d.so";
+            if (sib_r4d != self_path) push_unique(sib_r4d);
         }
     }
     if (const char* rh = std::getenv("RADIANCE_HOME"); rh && *rh) {
@@ -3231,7 +3345,11 @@ static void ensure_loaded() {
         for (const auto& cand : candidates) {
             std::fprintf(stderr, "  tried: %s\n", cand.c_str());
         }
-        std::fprintf(stderr, "  Hint: set OPENCAST_REAL_NEMO_SO=/path/to/libr4d_nemochonk.so\n");
+        if (g_explicitly_configured) {
+            std::fprintf(stderr, "  Hint: set OPENCAST_REAL_NEMO_SO=/path/to/libr4d_nemochonk.so\n");
+        } else {
+            std::fprintf(stderr, "  Not configured (no OPENCAST_* steering env): declining, the rest of the installation carries on\n");
+        }
         return;
     }
     std::fprintf(stderr, "opencast_tap v7.0: wrapping %s\n", loaded_path.c_str());
@@ -3256,6 +3374,9 @@ static void ensure_loaded() {
     g_puses_generic = reinterpret_cast<CountFn>(dlsym(g_real, "rad_plugin_uses_generic"));
 
     if (const char* v = std::getenv("OPENCAST_HC_STREAMS"); v && *v) g_hc_streams_env = static_cast<uint32_t>(std::atoi(v));
+    if (const char* v = std::getenv("OPENCAST_PP_STAGE_LAYERS"); v && *v) g_pp_stage_layers = static_cast<uint32_t>(std::atoi(v));
+    if (const char* v = std::getenv("OPENCAST_PP_STAGE_JUNCTIONS"); v && *v) g_pp_stage_junctions = static_cast<uint32_t>(std::atoi(v));
+    if (const char* v = std::getenv("OPENCAST_DEBUG_LAYER"); v && *v) g_debug_layer = std::atoi(v) != 0;
     if (const char* v = std::getenv("OPENCAST_ROUTER_PACK"); v && *v) g_pack_path = v;
     if (const char* v = std::getenv("OPENCAST_LIVE_CTRL"); v && *v) g_ctrl_path = v;
     if (const char* v = std::getenv("OPENCAST_LIVE_TELEM"); v && *v) g_telem_path = v;
@@ -3288,8 +3409,8 @@ static void ensure_loaded() {
             if (wk >= 10) wrapped_gdp++; else wrapped_wres++;
         }
     }
-    std::fprintf(stderr, "opencast_tap v7.0 ready (%d kernels, %d wres + %d gdp wrapped, ctrl=%s telem=%s)\n",
-                 n, wrapped_wres, wrapped_gdp,
+    std::fprintf(stderr, "opencast_tap v7.0 ready (%d kernels, %d wres + %d gdp wrapped, pp_stage_layers=%u, ctrl=%s telem=%s)\n",
+                 n, wrapped_wres, wrapped_gdp, g_pp_stage_layers,
                  g_ctrl_path.empty() ? "<off>" : g_ctrl_path.c_str(),
                  g_telem_path.empty() ? "<off>" : g_telem_path.c_str());
 }
@@ -3305,8 +3426,44 @@ RAD_PLUGIN_ABI_LAYOUT_EXPORT
 const RadPluginInfo* rad_plugin_info(void) { ensure_loaded(); return &g_wrapped_info; }
 int rad_plugin_open(void) {
     ensure_loaded();
-    int rc = g_real ? (g_open ? g_open() : 0) : -1;
-    if (rc == 0) start_watcher_once();
+    // Radiance loads every library it finds in kernels/ by default, so an
+    // unconfigured tap must decline (RAD_E_UNSUPPORTED: unloaded, the rest
+    // carries on) rather than refuse the whole plugin set for models it
+    // was never configured to steer. Explicitly configured setups keep
+    // the hard failure: steering that was asked for must not silently
+    // degrade to unsteered serving.
+    if (!g_explicitly_configured) return RAD_E_UNSUPPORTED;
+    if (!g_pack_path.empty() && !g_pack_loaded) return RAD_E_SHAPE;
+    int rc = g_real ? (g_open ? g_open() : 0) : RAD_E_SHAPE;
+    if (rc == 0) {
+        // Mesh port: try to pre-initialize per-rank buffers before any pass is
+        // recorded, so recorded plays issue identical launches. Lazy first-call
+        // init launches upload memcpys whose presence depends on host state.
+        // Some engine builds cannot resolve the rad_* allocators this early;
+        // fall back to lazy init on first use (one summary line, not per-rank).
+        if (g_pack_loaded) {
+            int prev_dev = 0;
+            (void)hipGetDevice(&prev_dev);
+            int ndev = 0;
+            (void)hipGetDeviceCount(&ndev);
+            if (ndev > static_cast<int>(kMaxRanks)) ndev = static_cast<int>(kMaxRanks);
+            int preinit_failed = 0;
+            for (int r = 0; r < ndev; ++r) {
+                if (hipSetDevice(r) != hipSuccess) { ++preinit_failed; continue; }
+                if (!ensure_rank_buffers(r, nullptr)) {
+                    ++preinit_failed;
+                } else if (hipDeviceSynchronize() != hipSuccess) {
+                    ++preinit_failed;
+                }
+            }
+            (void)hipSetDevice(prev_dev);
+            if (preinit_failed > 0) {
+                std::fprintf(stderr, "opencast_tap v7.0: rank-buffer preinit unavailable at open (%d/%d ranks; lazy init on first use)\n",
+                             preinit_failed, ndev);
+            }
+        }
+        start_watcher_once();
+    }
     return rc;
 }
 void rad_plugin_close(void) {
