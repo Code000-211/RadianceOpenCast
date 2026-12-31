@@ -11,6 +11,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -38,6 +39,9 @@ void print_usage(const char* prog) {
                  "  -m, --model     <name>      Default model name for /v1/models (v7 mode)\n"
                  "      --no-deer               Disable Cost-Aware DEER+EAT early exit (v7 mode)\n"
                  "      --no-s1                 Disable s1 Budget Forcing on capped requests (v7 mode)\n"
+                 "      --no-deepconf           Disable DeepConf 1x rewind on reasoning collapse (v7 mode)\n"
+                 "      --deepconf-thr <f>      DeepConf window mean logprob threshold (default: -1.15)\n"
+                 "      --no-struct-guard       Disable deterministic Structural Guard repair (v7 mode)\n"
                  "      --no-creative-bypass    Disable Creative Stock-Bypass (v7 mode)\n"
                  "  -b, --bundle    <path>      Classic .ocast bundle (or $OPENCAST_BUNDLE)\n"
                  "  -l, --listen    <[host:]p>  Listen endpoint (default: 127.0.0.1:8200 v7 / :8081 classic)\n"
@@ -56,6 +60,8 @@ int main(int argc, char** argv) {
     std::string live_ctrl_path;
     bool v7_proxy_only = false;
     bool deer_on = true, s1_on = true, creative_bypass_on = true;
+    bool deepconf_on = true, struct_guard_on = true;
+    double deepconf_thr = -1.15;
     std::string model_name = "nemochonk-nano-95b-v1-next";
     if (const char* env_b = std::getenv("OPENCAST_BUNDLE"); env_b && *env_b) {
         bundle_path = env_b;
@@ -92,6 +98,20 @@ int main(int argc, char** argv) {
         }
         if (std::strcmp(a, "--no-deer") == 0) { deer_on = false; continue; }
         if (std::strcmp(a, "--no-s1") == 0) { s1_on = false; continue; }
+        if (std::strcmp(a, "--no-deepconf") == 0) { deepconf_on = false; continue; }
+        if (std::strcmp(a, "--deepconf-thr") == 0 && i + 1 < argc) {
+            const char* vs = argv[++i];
+            char* endp = nullptr;
+            errno = 0;
+            double v = std::strtod(vs, &endp);
+            if (errno == ERANGE || !endp || endp == vs || *endp != '\0' || !std::isfinite(v) || v >= 0.0) {
+                std::fprintf(stderr, "ocast-ttc-proxy: invalid --deepconf-thr value '%s' (expected finite < 0.0)\n", vs);
+                return 2;
+            }
+            deepconf_thr = v;
+            continue;
+        }
+        if (std::strcmp(a, "--no-struct-guard") == 0) { struct_guard_on = false; continue; }
         if (std::strcmp(a, "--no-creative-bypass") == 0) { creative_bypass_on = false; continue; }
         if ((std::strcmp(a, "-b") == 0 || std::strcmp(a, "--bundle") == 0) && i + 1 < argc) {
             bundle_path = argv[++i];
@@ -119,6 +139,9 @@ int main(int argc, char** argv) {
         cfg.deer_early_exit       = deer_on;
         cfg.cost_aware_deer_eat   = deer_on;
         cfg.s1_budget_forcing     = s1_on;
+        cfg.deepconf_backtrack    = deepconf_on;
+        cfg.deepconf_conf_thr     = deepconf_thr;
+        cfg.struct_guard          = struct_guard_on;
         cfg.creative_stock_bypass = creative_bypass_on;
         if (!ocast::parse_host_port_endpoint(listen_spec, "127.0.0.1", &cfg.listen_host, &cfg.listen_port)) {
             std::fprintf(stderr, "ocast-ttc-proxy: invalid --listen endpoint '%s'\n", listen_spec.c_str());
@@ -138,11 +161,13 @@ int main(int argc, char** argv) {
         std::signal(SIGTERM, on_signal);
         std::fprintf(stderr,
                      "ocast-ttc-proxy v7.0: listening on http://%s:%d/v1 -> backend http://%s:%d "
-                     "(live_ctrl=%s, deer_eat=%d, s1=%d, creative_bypass=%d)\n",
+                     "(live_ctrl=%s, deer_eat=%d, s1=%d, deepconf=%d[thr=%.2f], struct_guard=%d, creative_bypass=%d)\n",
                      cfg.listen_host.c_str(), gw.bound_port(),
                      cfg.backend_host.c_str(), cfg.backend_port,
                      live_ctrl_path.empty() ? "<proxy-only>" : live_ctrl_path.c_str(),
-                     (int)cfg.deer_early_exit, (int)cfg.s1_budget_forcing, (int)cfg.creative_stock_bypass);
+                     (int)cfg.deer_early_exit, (int)cfg.s1_budget_forcing,
+                     (int)cfg.deepconf_backtrack, cfg.deepconf_conf_thr,
+                     (int)cfg.struct_guard, (int)cfg.creative_stock_bypass);
         while (!g_quit.load(std::memory_order_acquire)) {
             std::this_thread::sleep_for(std::chrono::milliseconds(150));
         }

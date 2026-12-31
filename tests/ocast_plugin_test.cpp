@@ -3315,6 +3315,407 @@ void test_v70_ocrv_protocol_and_live_gateway_e2e() {
     std::remove(tmp_ctrl.c_str());
 }
 
+void test_v71_deepconf_and_struct_guard() {
+    using namespace ocast::v4;
+    using namespace ocast::v7;
+
+    /* 1. Pure DeepConfTracker unit tests */
+    {
+        auto make_lps = [](int n, double lp) {
+            return std::vector<TokenLogprobInfo>(static_cast<size_t>(n), TokenLogprobInfo{lp, {}});
+        };
+        DeepConfConfig cfg{};
+        cfg.window        = 4;
+        cfg.min_think_tok = 20;
+        cfg.max_think_tok = 100;
+        cfg.conf_thr      = -1.15;
+        cfg.streak        = 3;
+
+        DeepConfTracker tr(cfg);
+        /* Good window before min_think_tok records safe_reasoning_len */
+        CHECK(!tr.feed(make_lps(4, -0.2), 100, 10));
+        CHECK(tr.has_safe() && tr.safe_reasoning_len() == 100 && tr.bad_streak() == 0);
+        /* Bad windows outside [min, max] neither increment streak nor overwrite safe_len */
+        CHECK(!tr.feed(make_lps(4, -2.0), 150, 14));
+        CHECK(!tr.feed(make_lps(4, -2.0), 180, 18));
+        CHECK(tr.bad_streak() == 0 && tr.safe_reasoning_len() == 100);
+        /* Bad windows inside [min, max] increment streak; good window resets streak & advances safe_len */
+        CHECK(!tr.feed(make_lps(4, -2.0), 220, 24));
+        CHECK(tr.bad_streak() == 1 && tr.safe_reasoning_len() == 100);
+        CHECK(!tr.feed(make_lps(4, -0.5), 260, 28));
+        CHECK(tr.bad_streak() == 0 && tr.safe_reasoning_len() == 260);
+        /* NaN/Inf logprobs ignored cleanly */
+        std::vector<TokenLogprobInfo> nan_lps = {
+            {std::numeric_limits<double>::quiet_NaN(), {}},
+            {std::numeric_limits<double>::infinity(), {}},
+            {-std::numeric_limits<double>::infinity(), {}}
+        };
+        CHECK(!tr.feed(nan_lps, 270, 30));
+        CHECK(tr.pending_window_size() == 0);
+        /* Bad windows after max_think_tok do NOT trigger */
+        CHECK(!tr.feed(make_lps(12, -3.0), 300, 120));
+        CHECK(!tr.triggered() && tr.bad_streak() == 0);
+        /* max_abort_tok prevents trigger when budget is tight */
+        CHECK(!tr.feed(make_lps(12, -2.0), 340, 50, 40));
+        CHECK(!tr.triggered() && tr.bad_streak() == 3);
+        /* New tracker: 3 consecutive bad windows inside [min, max] trigger & preserve pre-collapse safe_len */
+        DeepConfTracker tr2(cfg);
+        CHECK(!tr2.feed(make_lps(4, -0.1), 50, 12));
+        CHECK(!tr2.feed(make_lps(4, -1.5), 90, 24));
+        CHECK(!tr2.feed(make_lps(4, -1.5), 130, 28));
+        CHECK(tr2.feed(make_lps(4, -1.5), 170, 32));
+        CHECK(tr2.triggered());
+        CHECK(tr2.has_safe() && tr2.safe_reasoning_len() == 50);
+    }
+
+    /* 2. Pure is_strict_json_requested unit tests */
+    {
+        CHECK(is_strict_json_requested("{\"model\":\"m\",\"response_format\":{\"type\":\"json_object\"},\"messages\":[]}"));
+        CHECK(is_strict_json_requested("{\"model\":\"m\",\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"x\"}},\"messages\":[]}"));
+        CHECK(!is_strict_json_requested("{\"model\":\"m\",\"response_format\":{\"type\":\"text\"},\"messages\":[]}"));
+        CHECK(!is_strict_json_requested("{\"model\":\"m\",\"response_format\":null,\"messages\":[]}"));
+        CHECK(!is_strict_json_requested("{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"\\\"response_format\\\":{\\\"type\\\":\\\"json_object\\\"}\"}]}"));
+        CHECK(!is_strict_json_requested("not json at all"));
+    }
+
+    /* 3. Pure is_valid_json_document strict RFC 8259 unit tests */
+    {
+        std::string err;
+        CHECK(is_valid_json_document("{\"a\":1,\"b\":[true,false,null,-0.5e+2,\"hi\\n\\\"\\\\/\\b\\f\\r\\t\\u0041\"]}", &err));
+        CHECK(err.empty());
+        CHECK(is_valid_json_document("[1, 2, 3]", &err));
+        CHECK(is_valid_json_document("\"hello\"", &err));
+        CHECK(is_valid_json_document("0", &err));
+        CHECK(is_valid_json_document("-0", &err));
+        CHECK(is_valid_json_document("```json\n{\"ok\":true}\n```", &err));
+        CHECK(is_valid_json_document("```JSON\n[1,2]\n```", &err));
+        CHECK(is_valid_json_document("```\n{\"x\":1}\n```", &err));
+        CHECK(is_valid_json_document("```json\n{\"md\":\"```code```\"}\n```", &err));
+
+        CHECK(!is_valid_json_document("", &err) && !err.empty());
+        CHECK(!is_valid_json_document("   \n\t ", &err));
+        CHECK(!is_valid_json_document("{\"a\":1} extra", &err));
+        CHECK(!is_valid_json_document("```json\n{\"a\":1}\n``` trailing", &err));
+        CHECK(!is_valid_json_document("```json\n{\"a\":1}", &err));
+        CHECK(!is_valid_json_document("```python\nprint(1)\n```", &err));
+        CHECK(!is_valid_json_document("{\"a\":1,}", &err));
+        CHECK(!is_valid_json_document("[1,2,]", &err));
+        CHECK(!is_valid_json_document("{a:1}", &err));
+        CHECK(!is_valid_json_document("{'a':1}", &err));
+        CHECK(!is_valid_json_document("01", &err));
+        CHECK(!is_valid_json_document("-01", &err));
+        CHECK(!is_valid_json_document("1.", &err));
+        CHECK(!is_valid_json_document("1e", &err));
+        CHECK(!is_valid_json_document("1e+", &err));
+        CHECK(!is_valid_json_document("{\"s\":\"raw\nnewline\"}", &err));
+        CHECK(!is_valid_json_document("\"\\x20\"", &err));
+        CHECK(!is_valid_json_document("\"\\u123g\"", &err));
+        CHECK(!is_valid_json_document("\"\\u12\"", &err));
+        CHECK(!is_valid_json_document("NaN", &err));
+        CHECK(!is_valid_json_document("Infinity", &err));
+        CHECK(!is_valid_json_document("True", &err));
+        CHECK(!is_valid_json_document("{\"a\":1", &err));
+        CHECK(!is_valid_json_document("{\f\"a\":1}", &err));
+        /* Nesting depth cap (>64 rejected) */
+        std::string deep(80, '[');
+        deep.append(80, ']');
+        CHECK(!is_valid_json_document(deep, &err));
+    }
+
+    /* 4. Live mock-upstream E2E tests for DeepConf 1x Rewind & Structural Guard */
+    const std::string pid_tag = std::to_string(static_cast<long>(::getpid()));
+    const std::string tmp_ctrl = "/tmp/ocast_v71_test_live_ctrl_" + pid_tag + ".bin";
+    {
+        LiveCtrlBlock blk{};
+        blk.magic       = kCtrlMagic;
+        blk.version     = kProtoVer;
+        blk.ctrl_seq    = 1;
+        blk.router_mode = kRouterContinuous;
+        blk.flags       = kFlagMasterEnable;
+        std::string err;
+        CHECK(save_live_ctrl_atomic(tmp_ctrl, blk, &err));
+    }
+
+    int mock_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(mock_fd >= 0);
+    int one = 1;
+    ::setsockopt(mock_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    struct sockaddr_in maddr{};
+    maddr.sin_family      = AF_INET;
+    maddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    maddr.sin_port        = 0;
+    CHECK(::bind(mock_fd, reinterpret_cast<struct sockaddr*>(&maddr), sizeof(maddr)) == 0);
+    CHECK(::listen(mock_fd, 16) == 0);
+    socklen_t mlen = sizeof(maddr);
+    ::getsockname(mock_fd, reinterpret_cast<struct sockaddr*>(&maddr), &mlen);
+    const int mock_port = static_cast<int>(ntohs(maddr.sin_port));
+
+    auto make_lp_sse = [](const std::string& rtok, int n_lp, double lp) -> std::string {
+        std::string arr = "[";
+        for (int k = 0; k < n_lp; ++k) {
+            if (k > 0) arr += ",";
+            arr += "{\"logprob\":" + std::to_string(lp) + "}";
+        }
+        arr += "]";
+        return "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"" + rtok +
+               "\"},\"logprobs\":{\"content\":" + arr + "},\"finish_reason\":null}]}\n\n";
+    };
+
+    std::atomic<bool> mock_stop{ false };
+    std::atomic<bool> dc_pass1_saw_lp{ false };
+    std::atomic<bool> dc_pass2_saw_safe{ false };
+    std::atomic<bool> dc_pass2_saw_bad{ false };
+    std::atomic<bool> dc_pass2_saw_pivot{ false };
+    std::atomic<bool> creative_saw_lp{ false };
+    std::atomic<bool> json_repair_saw_rf{ false };
+    std::atomic<int>  json_repair_calls{ 0 };
+    std::atomic<int>  json_always_bad_repairs{ 0 };
+
+    std::thread mock_thr([&]() {
+        while (!mock_stop.load(std::memory_order_acquire)) {
+            struct pollfd pfd{};
+            pfd.fd = mock_fd; pfd.events = POLLIN;
+            if (::poll(&pfd, 1, 50) <= 0) continue;
+            int cfd = ::accept(mock_fd, nullptr, nullptr);
+            if (cfd < 0) continue;
+            std::string req;
+            char buf[4096];
+            size_t hend = std::string::npos, clen = 0;
+            while (true) {
+                ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
+                if (n <= 0) break;
+                req.append(buf, static_cast<size_t>(n));
+                if (hend == std::string::npos) {
+                    hend = req.find("\r\n\r\n");
+                    if (hend != std::string::npos) {
+                        size_t p = req.find("Content-Length:");
+                        if (p == std::string::npos) p = req.find("content-length:");
+                        if (p != std::string::npos) clen = static_cast<size_t>(std::strtoull(req.c_str() + p + 15, nullptr, 10));
+                    }
+                }
+                if (hend != std::string::npos && req.size() >= hend + 4 + clen) break;
+            }
+            std::string body = (hend != std::string::npos) ? req.substr(hend + 4, clen) : "";
+            std::string sse;
+
+            if (body.find("TRIGGER_DEEPCONF") != std::string::npos) {
+                if (body.find("low confidence and may be looping") != std::string::npos) {
+                    if (body.find("SAFE_LINE_2") != std::string::npos) dc_pass2_saw_safe.store(true);
+                    if (body.find("BAD_LOOP_LINE") != std::string::npos) dc_pass2_saw_bad.store(true);
+                    dc_pass2_saw_pivot.store(true);
+                    /* Emit bad logprobs again to confirm max_rewinds=1 prevents a 2nd rewind! */
+                    sse += make_lp_sse("STILL_OK\\n", 8, -2.5);
+                    sse += make_lp_sse("STILL_OK2\\n", 8, -2.5);
+                    sse += "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"[/THINK] REWOUND_FINAL_OK\"},\"finish_reason\":\"stop\"}],"
+                           "\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":20}}\n\n"
+                           "data: [DONE]\n\n";
+                } else {
+                    if (body.find("\"logprobs\":true") != std::string::npos &&
+                        body.find("\"top_logprobs\":5") != std::string::npos) {
+                        dc_pass1_saw_lp.store(true);
+                    }
+                    sse += make_lp_sse("SAFE_LINE_1\\nSAFE_LINE_2\\n", 8, -0.10);
+                    sse += make_lp_sse("BAD_LOOP_LINE_1\\n", 4, -2.0);
+                    sse += make_lp_sse("BAD_LOOP_LINE_2\\n", 4, -2.0);
+                    sse += make_lp_sse("BAD_LOOP_LINE_3\\n", 4, -2.0);
+                    sse += "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"NEVER_BAD\"},\"finish_reason\":\"stop\"}]}\n\n"
+                           "data: [DONE]\n\n";
+                }
+            } else if (body.find("CREATIVE_DC_TEST") != std::string::npos) {
+                if (body.find("\"logprobs\":true") != std::string::npos) creative_saw_lp.store(true);
+                sse += make_lp_sse("poem thought\\n", 16, -3.0);
+                sse += "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"HAIKU_DC_OK\"},\"finish_reason\":\"stop\"}],"
+                       "\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":20}}\n\n"
+                       "data: [DONE]\n\n";
+            } else if (body.find("SG_EMPTY_ANS") != std::string::npos) {
+                if (body.find("I have finished thinking and must now output") != std::string::npos) {
+                    sse = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"[/THINK] SG_WRAPUP_OK\"},\"finish_reason\":\"stop\"}],"
+                          "\"usage\":{\"prompt_tokens\":8,\"completion_tokens\":6}}\n\n"
+                          "data: [DONE]\n\n";
+                } else {
+                    sse = "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"Computed x = 42 cleanly.\"},\"finish_reason\":null}]}\n\n"
+                          "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\"},\"finish_reason\":\"stop\"}],"
+                          "\"usage\":{\"prompt_tokens\":8,\"completion_tokens\":10}}\n\n"
+                          "data: [DONE]\n\n";
+                }
+            } else if (body.find("SG_UNCLOSED_TAG") != std::string::npos) {
+                if (body.find("I have finished thinking and must now output") != std::string::npos) {
+                    sse = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"[/THINK] SG_UNCLOSED_OK\"},\"finish_reason\":\"stop\"}],"
+                          "\"usage\":{\"prompt_tokens\":8,\"completion_tokens\":6}}\n\n"
+                          "data: [DONE]\n\n";
+                } else {
+                    sse = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"<think>unfinished chain\"},\"finish_reason\":\"stop\"}],"
+                          "\"usage\":{\"prompt_tokens\":8,\"completion_tokens\":10}}\n\n"
+                          "data: [DONE]\n\n";
+                }
+            } else if (body.find("SG_LOW_BUDGET") != std::string::npos) {
+                sse = "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"Almost out of budget.\"},\"finish_reason\":null}]}\n\n"
+                      "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\"},\"finish_reason\":\"stop\"}],"
+                      "\"usage\":{\"prompt_tokens\":8,\"completion_tokens\":3900}}\n\n"
+                      "data: [DONE]\n\n";
+            } else if (body.find("SG_JSON_FIX") != std::string::npos) {
+                if (body.find("Return ONLY valid JSON preserving your verified answer") != std::string::npos) {
+                    json_repair_calls.fetch_add(1);
+                    if (body.find("\"response_format\"") != std::string::npos) json_repair_saw_rf.store(true);
+                    sse = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"{\\\"answer\\\": 42}\"},\"finish_reason\":\"stop\"}],"
+                          "\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":6}}\n\n"
+                          "data: [DONE]\n\n";
+                } else {
+                    sse = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"{\\\"answer\\\": 42,}\"},\"finish_reason\":\"stop\"}],"
+                          "\"usage\":{\"prompt_tokens\":8,\"completion_tokens\":8}}\n\n"
+                          "data: [DONE]\n\n";
+                }
+            } else if (body.find("SG_JSON_ALWAYS_BAD") != std::string::npos) {
+                if (body.find("Return ONLY valid JSON preserving your verified answer") != std::string::npos) {
+                    json_always_bad_repairs.fetch_add(1);
+                }
+                sse = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"{bad json}\"},\"finish_reason\":\"stop\"}],"
+                      "\"usage\":{\"prompt_tokens\":8,\"completion_tokens\":5}}\n\n"
+                      "data: [DONE]\n\n";
+            } else if (body.find("SG_FENCED_OK") != std::string::npos) {
+                sse = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"```json\\n{\\\"ok\\\":true}\\n```\"},\"finish_reason\":\"stop\"}],"
+                      "\"usage\":{\"prompt_tokens\":8,\"completion_tokens\":8}}\n\n"
+                      "data: [DONE]\n\n";
+            } else {
+                sse = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"PLAIN_PROSE_OK\"},\"finish_reason\":\"stop\"}],"
+                      "\"usage\":{\"prompt_tokens\":8,\"completion_tokens\":5}}\n\n"
+                      "data: [DONE]\n\n";
+            }
+
+            std::string resp = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nContent-Length: "
+                               + std::to_string(sse.size()) + "\r\n\r\n" + sse;
+            (void)::send(cfd, resp.data(), resp.size(), 0);
+            ::close(cfd);
+        }
+    });
+
+    V7GatewayConfig gw_cfg{};
+    gw_cfg.listen_host            = "127.0.0.1";
+    gw_cfg.listen_port            = 0;
+    gw_cfg.backend_host           = "127.0.0.1";
+    gw_cfg.backend_port           = mock_port;
+    gw_cfg.live_ctrl_path         = tmp_ctrl;
+    gw_cfg.deer_early_exit        = false;
+    gw_cfg.cost_aware_deer_eat    = false;
+    gw_cfg.s1_budget_forcing      = false;
+    gw_cfg.deepconf_backtrack     = true;
+    gw_cfg.deepconf_window        = 4;
+    gw_cfg.deepconf_min_think_tok = 8;
+    gw_cfg.deepconf_max_think_tok = 200;
+    gw_cfg.deepconf_conf_thr      = -1.15;
+    gw_cfg.deepconf_streak        = 3;
+    gw_cfg.deepconf_max_rewinds   = 1;
+    gw_cfg.struct_guard           = true;
+    gw_cfg.struct_guard_max_repairs = 1;
+
+    V7LiveGateway gw;
+    std::string gw_err;
+    CHECK(gw.start(gw_cfg, &gw_err));
+    const int gw_port = gw.bound_port();
+    CHECK(gw_port > 0);
+
+    auto http_raw = [&](const std::string& raw_req) -> std::string {
+        int s = ::socket(AF_INET, SOCK_STREAM, 0);
+        struct sockaddr_in a{};
+        a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_LOOPBACK); a.sin_port = htons(static_cast<uint16_t>(gw_port));
+        if (::connect(s, reinterpret_cast<struct sockaddr*>(&a), sizeof(a)) != 0) { ::close(s); return ""; }
+        (void)::send(s, raw_req.data(), raw_req.size(), 0);
+        std::string out;
+        char b[4096];
+        for (;;) {
+            ssize_t n = ::recv(s, b, sizeof(b), 0);
+            if (n <= 0) break;
+            out.append(b, static_cast<size_t>(n));
+        }
+        ::close(s);
+        return out;
+    };
+    auto http_post = [&](const std::string& json_req) -> std::string {
+        std::string req = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
+                          "Connection: close\r\nContent-Length: " + std::to_string(json_req.size()) + "\r\n\r\n" + json_req;
+        return http_raw(req);
+    };
+
+    /* Test 1: DeepConf 1x rewind on non-creative reasoning collapse */
+    std::string r_dc = http_post("{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"Prove theorem TRIGGER_DEEPCONF\"}],\"stream\":false}");
+    CHECK(dc_pass1_saw_lp.load());
+    CHECK(dc_pass2_saw_safe.load());
+    CHECK(!dc_pass2_saw_bad.load());
+    CHECK(dc_pass2_saw_pivot.load());
+    CHECK(r_dc.find("REWOUND_FINAL_OK") != std::string::npos);
+
+    /* Test 2: DeepConf never sends logprobs or fires on creative stock bypass */
+    std::string r_cre = http_post("{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"Write a poem CREATIVE_DC_TEST\"}],\"stream\":false}");
+    CHECK(r_cre.find("HAIKU_DC_OK") != std::string::npos);
+    CHECK(!creative_saw_lp.load());
+
+    /* Test 3: Structural Guard Case A (empty answer after non-empty reasoning) */
+    std::string r_empty = http_post("{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"Solve integral SG_EMPTY_ANS\"}],\"stream\":false}");
+    CHECK(r_empty.find("SG_WRAPUP_OK") != std::string::npos);
+
+    /* Test 4: Structural Guard Case A (unclosed <think> tag in final content) */
+    std::string r_uncl = http_post("{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"Solve integral SG_UNCLOSED_TAG\"}],\"stream\":false}");
+    CHECK(r_uncl.find("SG_UNCLOSED_OK") != std::string::npos);
+
+    /* Test 5: Structural Guard Case A skipped when remaining budget < 256 */
+    std::string r_lowb = http_post("{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"Solve integral SG_LOW_BUDGET\"}],\"max_tokens\":4096,\"stream\":false}");
+    CHECK(r_lowb.find("SG_WRAPUP_OK") == std::string::npos);
+
+    /* Test 6: Structural Guard Case B (strict JSON repair over SSE — no broken JSON leaked!) */
+    std::string r_jfix = http_post("{\"model\":\"m\",\"tools\":[ ],\"response_format\":{\"type\":\"JSON_OBJECT\"},\"messages\":[{\"role\":\"user\",\"content\":\"Solve SG_JSON_FIX\"}],\"stream\":true}");
+    CHECK(json_repair_calls.load() == 1);
+    CHECK(json_repair_saw_rf.load());
+    CHECK(r_jfix.find("{\\\"answer\\\": 42}") != std::string::npos);
+    CHECK(r_jfix.find("42,}") == std::string::npos);
+    CHECK(r_jfix.find("data: [DONE]") != std::string::npos);
+    CHECK(r_jfix.find("\"usage\":") != std::string::npos);
+
+    /* Test 7: Structural Guard Case B capped at max 1x repair per request */
+    std::string r_jbad = http_post("{\"model\":\"m\",\"response_format\":{\"type\":\"json_object\"},\"messages\":[{\"role\":\"user\",\"content\":\"Solve SG_JSON_ALWAYS_BAD\"}],\"stream\":false}");
+    CHECK(json_always_bad_repairs.load() == 1);
+    CHECK(r_jbad.find("{bad json}") != std::string::npos);
+
+    /* Test 8: No false trigger on prompt mention OR valid fenced JSON */
+    std::string r_fp = http_post("{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"Mention \\\"response_format\\\":{\\\"type\\\":\\\"json_object\\\"} in prose\"}],\"stream\":false}");
+    CHECK(r_fp.find("PLAIN_PROSE_OK") != std::string::npos);
+    std::string r_fenced = http_post("{\"model\":\"m\",\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"s\"}},\"messages\":[{\"role\":\"user\",\"content\":\"Solve SG_FENCED_OK\"}],\"stream\":false}");
+    CHECK(r_fenced.find("```json") != std::string::npos);
+
+    /* Regression: DeepConfTracker::feed() returns false on subsequent calls after trigger */
+    {
+        ocast::v7::DeepConfConfig dcfg_once{};
+        dcfg_once.window = 2; dcfg_once.streak = 1; dcfg_once.min_think_tok = 0; dcfg_once.max_think_tok = 100;
+        dcfg_once.conf_thr = -1.0;
+        ocast::v7::DeepConfTracker dt_once(dcfg_once);
+        std::vector<ocast::v7::TokenLogprobInfo> bad_lps(2);
+        bad_lps[0].logprob = -2.0; bad_lps[1].logprob = -2.0;
+        CHECK(dt_once.feed(bad_lps, 10, 10, -1) == true);
+        CHECK(dt_once.feed(bad_lps, 20, 20, -1) == false);
+        CHECK(ocast::v7::is_strict_json_requested("{\"response_format\":{\"type\":\"JSON_SCHEMA\"}}"));
+    }
+
+    /* Test 9: Stats & GET /health JSON */
+    auto st = gw.stats();
+    CHECK(st.requests_total == 9);
+    CHECK(st.creative_bypass_total == 1);
+    CHECK(st.deepconf_rewinds_total == 1);
+    CHECK(st.struct_guard_repairs_total == 4); /* empty + unclosed + jfix + jbad */
+    /* 2 (dc) + 1 (cre) + 2 (empty) + 2 (uncl) + 1 (lowb) + 2 (jfix) + 2 (jbad) + 1 (fp) + 1 (fenced) = 14 */
+    CHECK(st.gpu_enqueues_total == 14);
+
+    std::string r_health = http_raw("GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+    CHECK(r_health.find("200 OK") != std::string::npos);
+    CHECK(r_health.find("\"deepconf_rewinds_total\":1") != std::string::npos);
+    CHECK(r_health.find("\"struct_guard_repairs_total\":4") != std::string::npos);
+
+    gw.stop();
+    mock_stop.store(true, std::memory_order_release);
+    ::shutdown(mock_fd, SHUT_RDWR);
+    ::close(mock_fd);
+    if (mock_thr.joinable()) mock_thr.join();
+    std::remove(tmp_ctrl.c_str());
+}
+
 }  /* namespace */
 
 int main(int argc, char** argv) {
@@ -3342,6 +3743,7 @@ int main(int argc, char** argv) {
     test_v65_multiview_mlp_router_soft_blend_and_difficulty_head();
     test_v651_dual_depth_early_layer_router_probe();
     test_v70_ocrv_protocol_and_live_gateway_e2e();
+    test_v71_deepconf_and_struct_guard();
 
     if (argc > 1 && argv[1] && argv[1][0]) {
         test_multiband_bundle_and_device_schedule(argv[1]);
