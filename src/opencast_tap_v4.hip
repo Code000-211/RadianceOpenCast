@@ -24,6 +24,7 @@
 #include <cstring>
 #include <dlfcn.h>
 #include <mutex>
+#include <unordered_map>
 #include <string>
 #include <sys/stat.h>
 #include <thread>
@@ -2238,6 +2239,43 @@ std::array<bool, kMaxRanks> g_rank_ready{};
 std::array<uint32_t, kMaxRanks> g_rank_pack_gen{};
 std::array<int64_t, kMaxRanks> g_rank_layer{};
 std::array<int64_t, kMaxRanks> g_rank_steps{};
+// Mesh PP2 port: layers per pipeline stage from OPENCAST_PP_STAGE_LAYERS (0 = no pipeline).
+// Under --pp, RadArgs.rank is only the TP rank within a stage (stage 0 and stage 1
+// ranks collide), so tap state is keyed by HIP device ordinal instead: the launcher
+// orders HIP_VISIBLE_DEVICES stage-major, so devices >= 2 are stage 1.
+uint32_t g_pp_stage_layers = 0;
+uint32_t g_pp_stage_junctions = 0;  // junction ops in stage 0 graph (PP2: 36, verified via --debug-graph)
+bool g_debug_layer = false;  // OPENCAST_DEBUG_LAYER: log junction layer assignment
+static int eff_rank(const RadArgs* a) {
+    if (g_pp_stage_layers > 0) {
+        int d = 0;
+        if (hipGetDevice(&d) == hipSuccess && d >= 0 && d < kMaxRanks) return d;
+    }
+    return a ? a->rank : 0;
+}
+// Stateless junction layer resolution (mesh port): keyed by the junction's
+// write-logit weight pointer (operand 2; entry junctions without a write use
+// the read-logit pointer at operand 5). The mesh graph emits exactly one
+// junction op per sublayer boundary (73 total for L=72: entry + 71 boundaries
+// + fin readout, verified via --debug-graph), and first-seen registration
+// order follows graph order, so the registration index IS the layer index
+// (fin registers at index L and is skipped by the caller's range check).
+std::array<std::unordered_map<const void*, int64_t>, kMaxRanks> g_junc_ptr_table{};
+std::array<int64_t, kMaxRanks> g_junc_next_idx{};
+std::mutex g_junc_mu;
+static int64_t resolve_junction_layer(int r, const RadArgs* a) {
+    const void* key = nullptr;
+    if (a->n_t > 2 && a->t[2].data) key = a->t[2].data;
+    else if (a->n_t > 5 && a->t[5].data) key = a->t[5].data;
+    if (!key) return -1;
+    std::lock_guard<std::mutex> lk(g_junc_mu);
+    auto& tab = g_junc_ptr_table[r];
+    auto it = tab.find(key);
+    if (it != tab.end()) return it->second;
+    const int64_t idx = g_junc_next_idx[r]++;
+    tab.emplace(key, idx);
+    return idx;
+}
 std::array<bool, kMaxRanks> g_gdp_chunk_cap{};
 std::array<bool, kMaxRanks> g_gdp_upd_cap{};
 // Tier 3 MoE Router-Logit Hook buffers (host-mapped for zero-memcpy AQL-graph safety!)
@@ -2973,20 +3011,39 @@ static void handle_gdp_track(int kind, const RadArgs* a, RadStream stream) {
 
 static void maybe_route_and_steer(int idx, const RadArgs* a, RadStream stream) {
     if (!g_pack_loaded || !a) return;
-    int r = a->rank;
+    int r = eff_rank(a);
     if (r < 0 || r >= kMaxRanks) return;
     int kind = g_wrap_kind[idx];
-    if (kind >= 10) { handle_gdp_track(kind, a, stream); return; }
+    if (kind >= 10 && kind < 20) { handle_gdp_track(kind, a, stream); return; }
 
-    int64_t li = g_rank_layer[r];
-    if (kind == 2) {
-        g_rank_layer[r] = 0;
-        g_rank_moe_layer[r] = 0;
+    // Mesh port layer tracking (stateless): host counters desync across the
+    // mesh engine's recorded-pass plays (draft passes have no fin reset, so a
+    // counter starts verification plays mid-cycle and li arguments differ from
+    // the recording). Derive the layer from the junction weight pointer instead
+    // (see resolve_junction_layer). The fin/tail junction registers one past
+    // the last local layer and is skipped by the range check below. Under PP,
+    // stage 1 (device ordinal >= 2) offsets by stage_layers global layers.
+    const int64_t local_li = resolve_junction_layer(r, a);
+    if (local_li < 0) return;
+    // PP2 (verified via --debug-graph): stage 0 graph has 36 junction ops plus a
+    // standalone tail write; stage 1 graph has 37 (entry .. fin). Global junction
+    // index on stage 1 = stage0_junctions + local_idx. The stage-0 tail write
+    // (local == stage0 count) and the fin junction (global == L) are skipped.
+    const bool pp_mode = g_pp_stage_layers > 0;
+    const int64_t li = (pp_mode && r >= 2)
+        ? static_cast<int64_t>(g_pp_stage_junctions) + local_li : local_li;
+    const bool fin_skip = pp_mode
+        ? (r < 2 ? (local_li >= static_cast<int64_t>(g_pp_stage_junctions))
+                 : (li >= static_cast<int64_t>(g_L)))
+        : (local_li >= static_cast<int64_t>(g_L));
+    if (fin_skip) {
+        if (g_debug_layer) std::fprintf(stderr, "ocast_dbg SKIPFIN r=%d kind=%d local_li=%lld\n", r, kind, (long long)local_li);
+        // Fin junction: reset GDP-track launch caps so every recorded play
+        // launches the track kernels identically (deterministic launch count).
         g_gdp_chunk_cap[r] = false;
         g_gdp_upd_cap[r] = false;
         ++g_rank_steps[r];
-    } else {
-        g_rank_layer[r] = li + 1;
+        return;
     }
 
     const bool is_router_layer = (li == static_cast<int64_t>(g_rl));
@@ -3005,7 +3062,20 @@ static void maybe_route_and_steer(int idx, const RadArgs* a, RadStream stream) {
     int64_t row_stride = (st->rank == 1) ? cols : st->stride[st->rank - 2];
     if (row_stride <= 0) row_stride = cols;
 
+    if (g_debug_layer) {
+        std::fprintf(stderr, "ocast_dbg kind=%d li=%lld r=%d s_rank=%d shape=[%lld,%lld,%lld] stride1=%lld\n",
+                     kind, (long long)li, r, st->rank,
+                     (long long)(st->rank > 0 ? st->shape[0] : -1),
+                     (long long)(st->rank > 1 ? st->shape[1] : -1),
+                     (long long)(st->rank > 2 ? st->shape[2] : -1),
+                     (long long)(st->rank > 1 ? st->stride[st->rank - 2] : cols));
+    }
     if (!ensure_rank_buffers(r, stream)) return;
+
+    // PP stage 1 note: seq_pol/out_w resolved on stage 0 cannot be copied across
+    // devices here (rad_memcpy_async cross-device faults on pageable ranges);
+    // stage-1 rows fall back to the static steering path in the steer kernel
+    // (unresolved-policy check) instead.
 
     // Upload any staged Hot-Swap OCRV pack in-place on this rank's own stream (AQL-graph-safe!)
     DeviceRouterPack dp{};
@@ -3276,6 +3346,9 @@ static void ensure_loaded() {
     g_puses_generic = reinterpret_cast<CountFn>(dlsym(g_real, "rad_plugin_uses_generic"));
 
     if (const char* v = std::getenv("OPENCAST_HC_STREAMS"); v && *v) g_hc_streams_env = static_cast<uint32_t>(std::atoi(v));
+    if (const char* v = std::getenv("OPENCAST_PP_STAGE_LAYERS"); v && *v) g_pp_stage_layers = static_cast<uint32_t>(std::atoi(v));
+    if (const char* v = std::getenv("OPENCAST_PP_STAGE_JUNCTIONS"); v && *v) g_pp_stage_junctions = static_cast<uint32_t>(std::atoi(v));
+    if (const char* v = std::getenv("OPENCAST_DEBUG_LAYER"); v && *v) g_debug_layer = std::atoi(v) != 0;
     if (const char* v = std::getenv("OPENCAST_ROUTER_PACK"); v && *v) g_pack_path = v;
     if (const char* v = std::getenv("OPENCAST_LIVE_CTRL"); v && *v) g_ctrl_path = v;
     if (const char* v = std::getenv("OPENCAST_LIVE_TELEM"); v && *v) g_telem_path = v;
@@ -3308,8 +3381,8 @@ static void ensure_loaded() {
             if (wk >= 10) wrapped_gdp++; else wrapped_wres++;
         }
     }
-    std::fprintf(stderr, "opencast_tap v7.0 ready (%d kernels, %d wres + %d gdp wrapped, ctrl=%s telem=%s)\n",
-                 n, wrapped_wres, wrapped_gdp,
+    std::fprintf(stderr, "opencast_tap v7.0 ready (%d kernels, %d wres + %d gdp wrapped, pp_stage_layers=%u, ctrl=%s telem=%s)\n",
+                 n, wrapped_wres, wrapped_gdp, g_pp_stage_layers,
                  g_ctrl_path.empty() ? "<off>" : g_ctrl_path.c_str(),
                  g_telem_path.empty() ? "<off>" : g_telem_path.c_str());
 }
