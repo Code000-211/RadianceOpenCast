@@ -3408,7 +3408,35 @@ const RadPluginInfo* rad_plugin_info(void) { ensure_loaded(); return &g_wrapped_
 int rad_plugin_open(void) {
     ensure_loaded();
     int rc = g_real ? (g_open ? g_open() : 0) : -1;
-    if (rc == 0) start_watcher_once();
+    if (rc == 0) {
+        // Mesh port: try to pre-initialize per-rank buffers before any pass is
+        // recorded, so recorded plays issue identical launches. Lazy first-call
+        // init launches upload memcpys whose presence depends on host state.
+        // Some engine builds cannot resolve the rad_* allocators this early;
+        // fall back to lazy init on first use (one summary line, not per-rank).
+        if (g_pack_loaded) {
+            int prev_dev = 0;
+            (void)hipGetDevice(&prev_dev);
+            int ndev = 0;
+            (void)hipGetDeviceCount(&ndev);
+            if (ndev > static_cast<int>(kMaxRanks)) ndev = static_cast<int>(kMaxRanks);
+            int preinit_failed = 0;
+            for (int r = 0; r < ndev; ++r) {
+                if (hipSetDevice(r) != hipSuccess) { ++preinit_failed; continue; }
+                if (!ensure_rank_buffers(r, nullptr)) {
+                    ++preinit_failed;
+                } else if (hipDeviceSynchronize() != hipSuccess) {
+                    ++preinit_failed;
+                }
+            }
+            (void)hipSetDevice(prev_dev);
+            if (preinit_failed > 0) {
+                std::fprintf(stderr, "opencast_tap v7.0: rank-buffer preinit unavailable at open (%d/%d ranks; lazy init on first use)\n",
+                             preinit_failed, ndev);
+            }
+        }
+        start_watcher_once();
+    }
     return rc;
 }
 void rad_plugin_close(void) {
