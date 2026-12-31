@@ -1653,11 +1653,20 @@ void ocast_v21_live_steer_bf16_kernel(
     __shared__ uint16_t s_abl_k[kMaxBanks];
     __shared__ float s_abl_w[kMaxBanks];
 
-    if (gen <= 0) {
-        const uint32_t sid_p = row_sid ? (static_cast<uint32_t>(row_sid[row]) & kSeqMask) : 0u;
+    // Mesh PP port: on pipeline stage 1 the router-layer policy resolution ran
+    // on stage 0's buffers, so stage-1 seq_pol stays unresolved (band_w all zero,
+    // no pin). Fall back to the static path below for those rows instead of
+    // no-op'ing on bw==0 in the seq path. Device-side branch: graph-safe.
+    const uint32_t sid_probe = row_sid ? (static_cast<uint32_t>(row_sid[row]) & kSeqMask) : 0u;
+    const bool unresolved = (gen > 0) && seq_pol &&
+        (seq_pol[sid_probe].pin_flags & 0x80000000u) == 0u &&
+        seq_pol[sid_probe].band_w[0] == 0.0f && seq_pol[sid_probe].band_w[1] == 0.0f &&
+        seq_pol[sid_probe].band_w[2] == 0.0f;
+    if (gen <= 0 || unresolved) {
+        const uint32_t sid_p = sid_probe;
         const bool has_pinned = (ctrl->req_queue_mode != 0u) && seq_pol && ((seq_pol[sid_p].pin_flags & 0x80000000u) != 0u);
         if (ctrl->req_queue_mode != 0u) {
-            if (!has_pinned || (seq_pol[sid_p].pin_flags & kReqFlagMaster) == 0u) return;
+            if (!unresolved && (!has_pinned || (seq_pol[sid_p].pin_flags & kReqFlagMaster) == 0u)) return;
         } else if ((ctrl->flags & kFlagMasterEnable) == 0u) {
             return;
         }
