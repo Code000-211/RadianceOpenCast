@@ -14,7 +14,11 @@ namespace ocast::v4 {
 
 constexpr int kRingDepth = 16;
 constexpr int kSketchDim = 64;
+constexpr uint32_t kSeqTableSz = 512;
+constexpr uint32_t kSeqMask = kSeqTableSz - 1;
+constexpr int kMaxSidSlots = 6;
 constexpr uint32_t kPinFlagPinned = 0x80000000u;
+constexpr uint32_t kPinFlagPrefillFresh = 0x40000000u;
 constexpr uint32_t kPinFlagRefLatched = 0x20000000u;
 constexpr uint32_t kPinFlagStock = 0x10000000u;  // Private to a sequence. Cleared on fresh prefill.
 
@@ -63,6 +67,7 @@ struct SeqResolvedPolicy {
     float    pi_brake_add;
     float    pi_pivot_add;
     float    target_gate; // Last accepted confidence for auxiliary PI and pulse targets.
+    uint32_t req_epoch;   // Monotonic request generation assigned on fresh prefill; prevents cross-request sibling hijack.
 };
 
 OCAST_HEAD_INLINE void snapshot_seq_bases(SeqResolvedPolicy& dst) {
@@ -137,8 +142,10 @@ OCAST_HEAD_INLINE bool allow_shared_moe_bias(const LiveCtrlBlock* ctrl) {
 // A true result asks the caller to publish the cleared state to all speculative
 // slots. A rejected mid-decode update must never leave the previous EMA in place.
 OCAST_HEAD_INLINE bool latch_stock(SeqResolvedPolicy& rp) {
+    const uint32_t epoch = rp.req_epoch;
     rp = SeqResolvedPolicy{};
     rp.pin_flags = kPinFlagStock;
+    rp.req_epoch = epoch;
     return true;
 }
 

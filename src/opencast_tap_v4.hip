@@ -32,6 +32,7 @@
 #include <vector>
 
 #include "ocast_dynamic_heads.h"
+#include "ocast_seq_tracker.h"
 #include "rad_abi.h"
 #if defined(__has_include)
 #if __has_include("rad_abi_layout.h")
@@ -61,11 +62,8 @@ constexpr int kRadMemDevice      = 0;
 constexpr int kRadMemHostMapped  = 3;
 constexpr int kMaxRanks          = 16;
 constexpr int kMaxRowsBuf        = 32768;
-constexpr uint32_t kSeqTableSz   = 512;
-constexpr uint32_t kSeqMask      = kSeqTableSz - 1;
-// Shared wire layout with the gateway.
+// Shared wire layout and sequence-slot constants from ocast::v4.
 using namespace ocast::v4;
-constexpr int kMaxSidSlots = 6;
 constexpr int kThreads = 256;
 constexpr int kMaxMoeLayers = 64;
 constexpr int kMaxMoeExperts = 256;
@@ -332,10 +330,11 @@ __global__ void ocast_v21_gdp_track_kernel(
     int32_t* __restrict__ seq_rep_head,
     int32_t* __restrict__ seq_rep_len,
     int32_t* __restrict__ seq_rep_streak,
+    float* __restrict__ seq_ring,
     int32_t* __restrict__ seq_routed,
     SeqResolvedPolicy* __restrict__ seq_pol,
     const LiveCtrlBlock* __restrict__ ctrl,
-    uint32_t* __restrict__ dev_req_tail,
+    uint32_t* __restrict__ dev_req_state, // [0] = dev_req_tail, [1] = dev_req_epoch
     int32_t* __restrict__ row_gen_tok,
     int32_t* __restrict__ row_sid,
     int32_t* __restrict__ row_commit_flag,
@@ -347,6 +346,8 @@ __global__ void ocast_v21_gdp_track_kernel(
     if (do_count) atomicAdd(&counts[8], 1ULL);
     if (total_rows <= 0) return;
 
+    uint32_t* dev_req_tail  = dev_req_state ? (dev_req_state + 0) : nullptr;
+    uint32_t* dev_req_epoch = dev_req_state ? (dev_req_state + 1) : nullptr;
     if (ctrl && dev_req_tail && ctrl->req_queue_mode == 0u) {
         // Keep GPU tail synchronized in direct mode so switching back to req_queue never claims stale slots.
         *dev_req_tail = ctrl->req_queue_head;
@@ -369,30 +370,18 @@ __global__ void ocast_v21_gdp_track_kernel(
         if (r1 <= r0) continue;
 
         int32_t q_len = r1 - r0;
-        uint32_t sid = static_cast<uint32_t>(s) & kSeqMask;
         int64_t sid_off = s * st;
-        int32_t slots[kMaxSidSlots];
-        int n_slots = 0;
-        for (int j = 0; j < kMaxSidSlots; ++j) slots[j] = -1;
+        int32_t raw_slots[kMaxSidSlots];
+        int n_raw = 0;
         if (sid_ptr && sid_off < n_sid) {
-            int32_t sv0 = read_int_elem(sid_ptr, sid_dtype, sid_off);
-            if (sv0 >= 0) sid = static_cast<uint32_t>(sv0) & kSeqMask;
             for (int64_t j = 0; j < st && j < kMaxSidSlots && (sid_off + j) < n_sid; ++j) {
-                int32_t sv = read_int_elem(sid_ptr, sid_dtype, sid_off + j);
-                if (sv >= 0) {
-                    int32_t sj = static_cast<int32_t>(static_cast<uint32_t>(sv) & kSeqMask);
-                    bool dup = false;
-                    for (int u = 0; u < n_slots; ++u) {
-                        if (slots[u] == sj) { dup = true; break; }
-                    }
-                    if (!dup && n_slots < kMaxSidSlots) slots[n_slots++] = sj;
-                }
+                raw_slots[n_raw++] = read_int_elem(sid_ptr, sid_dtype, sid_off + j);
             }
         }
-        if (n_slots == 0) {
-            slots[0] = static_cast<int32_t>(sid);
-            n_slots = 1;
-        }
+        int32_t slots[kMaxSidSlots];
+        int n_slots = 0;
+        uint32_t sid = 0u;
+        resolve_seq_slots(raw_slots, n_raw, static_cast<uint32_t>(s), slots, n_slots, sid);
 
         int32_t has_init = 1;
         if (hi_ptr && s < n_hi) has_init = read_int_elem(hi_ptr, hi_dtype, s);
@@ -400,96 +389,32 @@ __global__ void ocast_v21_gdp_track_kernel(
         int32_t rlim = r1 < kMaxRowsBuf ? r1 : kMaxRowsBuf;
 
         if (is_prefill) {
-            // Claim a per-request pinned System-1 policy on the first prefill chunk (both fresh has_init==0
-            // AND prefix-cache-hit prefills where bit 30 is clear, without double-claiming chunk 2!).
-            const bool is_new_prefill = (has_init == 0) || ((seq_pol[sid].pin_flags & 0x40000000u) == 0u);
-            bool claimed_pin = false;
-            SeqResolvedPolicy pinned_rp{};
-            if (is_new_prefill && ctrl && dev_req_tail && ctrl->req_queue_mode != 0u) {
-                uint32_t head = ctrl->req_queue_head;
-                uint32_t tail = *dev_req_tail;
-                if (head > tail) {
-                    if (head - tail > 4u) {
-                        tail = head - 1u;
-                    }
-                    const RequestPolicySlot& sl = ctrl->req_queue[tail % kReqQueueCap];
-                    copy_route_to_seq(sl.policy, pinned_rp);
-                    pinned_rp.pin_flags = kPinFlagPinned | 0x40000000u | (sl.flags_override & 0x0FFFFFFFu);
-                    *dev_req_tail = tail + 1u;
-                    claimed_pin = true;
-                    if (do_count) atomicAdd(&counts[29], 1ULL);
-                }
-            }
-            for (int u = 0; u < n_slots; ++u) {
-                uint32_t sj = static_cast<uint32_t>(slots[u]);
-                seq_gen_tok[sj] = 0;
-                seq_rep_head[sj] = 0;
-                seq_rep_len[sj] = 0;
-                seq_rep_streak[sj] = 0;
-                seq_routed[sj] = 0;
-                if (claimed_pin) {
-                    seq_pol[sj] = pinned_rp;
-                } else if (is_new_prefill) {
-                    for (int k = 0; k < kMaxBanks; ++k) seq_pol[sj].bank_alpha[k] = 0.0f;
-                    seq_pol[sj].pin_flags = 0x40000000u;
-                    seq_pol[sj].p0_valid = 0u;
-                }
-            }
+            const bool claimed_pin = track_prefill_sequence(
+                slots, n_slots, sid, has_init,
+                seq_gen_tok, seq_rep_head, seq_rep_len, seq_rep_streak,
+                seq_routed, seq_pol, ctrl, dev_req_tail, dev_req_epoch);
+            if (claimed_pin && do_count) atomicAdd(&counts[29], 1ULL);
             for (int32_t r = r0; r < rlim; ++r) {
                 row_gen_tok[r] = 0;
                 row_sid[r] = static_cast<int32_t>(sid);
                 row_commit_flag[r] = 0;
                 row_route_flag[r] = 0;
+                for (int j = 0; j < kMaxSidSlots; ++j) {
+                    row_sids[static_cast<size_t>(r) * kMaxSidSlots + j] = (j < n_slots) ? slots[j] : -1;
+                }
             }
         } else {
-            int32_t src_routed_sid = -1;
-            for (int u = 0; u < n_slots; ++u) {
-                uint32_t sj = static_cast<uint32_t>(slots[u]);
-                if (seq_routed[sj] != 0) {
-                    src_routed_sid = static_cast<int32_t>(sj);
-                    break;
-                }
-            }
-            bool need_route = (src_routed_sid < 0);
-            if (!need_route) {
-                for (int u = 0; u < n_slots; ++u) {
-                    uint32_t sj = static_cast<uint32_t>(slots[u]);
-                    if (static_cast<int32_t>(sj) != src_routed_sid) {
-                        seq_routed[sj] = 1;
-                        seq_pol[sj] = seq_pol[static_cast<uint32_t>(src_routed_sid)];
-                    }
-                }
-            } else {
-                bool claimed_late = false;
-                SeqResolvedPolicy late_rp{};
-                if (((seq_pol[sid].pin_flags & kPinFlagPinned) == 0u) && ctrl && dev_req_tail && ctrl->req_queue_mode != 0u) {
-                    uint32_t head = ctrl->req_queue_head;
-                    uint32_t tail = *dev_req_tail;
-                    if (head > tail) {
-                        if (head - tail > 4u) tail = head - 1u;
-                        const RequestPolicySlot& sl = ctrl->req_queue[tail % kReqQueueCap];
-                        copy_route_to_seq(sl.policy, late_rp);
-                        late_rp.pin_flags = kPinFlagPinned | (sl.flags_override & 0x0FFFFFFFu);
-                        *dev_req_tail = tail + 1u;
-                        claimed_late = true;
-                        if (do_count) atomicAdd(&counts[29], 1ULL);
-                    }
-                }
-                for (int u = 0; u < n_slots; ++u) {
-                    uint32_t sj = static_cast<uint32_t>(slots[u]);
-                    seq_routed[sj] = 1;
-                    if (claimed_late) {
-                        seq_pol[sj] = late_rp;
-                    } else {
-                        seq_pol[sj].pin_flags &= ~0x40000000u;
-                    }
-                }
-            }
+            const DecodeTrackResult tr = track_decode_sequence(
+                slots, n_slots, sid,
+                seq_gen_tok, seq_rep_head, seq_rep_len, seq_rep_streak, seq_ring,
+                seq_routed, seq_pol, ctrl, dev_req_tail, dev_req_epoch);
+            if (tr.claimed_late && do_count) atomicAdd(&counts[29], 1ULL);
+            const bool need_route = tr.need_route;
 
             int32_t acc = 0;
             if (acc_ptr && s < n_acc) acc = read_int_elem(acc_ptr, acc_dtype, s);
             int32_t adv = (acc > 0 && acc <= 16) ? acc : 1;
-            int32_t prev_base = seq_gen_tok[sid];
+            int32_t prev_base = tr.prev_base;
             int32_t base = prev_base + adv;
             for (int u = 0; u < n_slots; ++u) {
                 seq_gen_tok[static_cast<uint32_t>(slots[u])] = base;
@@ -509,19 +434,16 @@ __global__ void ocast_v21_gdp_track_kernel(
                 row_gen_tok[r] = g;
                 row_sid[r] = static_cast<int32_t>(sid);
                 row_commit_flag[r] = (off < commit_n) ? 1 : 0;
+                for (int j = 0; j < kMaxSidSlots; ++j) {
+                    row_sids[static_cast<size_t>(r) * kMaxSidSlots + j] = (j < n_slots) ? slots[j] : -1;
+                }
                 if (need_route && r == r0) {
                     row_route_flag[r] = 1;
-                    for (int j = 0; j < kMaxSidSlots; ++j) {
-                        row_sids[static_cast<size_t>(r) * kMaxSidSlots + j] = (j < n_slots) ? slots[j] : -1;
-                    }
                 } else if (allow_mid_decode && !mid_fired && off < commit_n && d_stride > 0 &&
                            g > 1 && ((g / d_stride) > (prev_base / d_stride))) {
                     // Race-free Mid-Decode trigger: at most ONE committed row per sequence per step!
                     row_route_flag[r] = 2;
                     mid_fired = true;
-                    for (int j = 0; j < kMaxSidSlots; ++j) {
-                        row_sids[static_cast<size_t>(r) * kMaxSidSlots + j] = (j < n_slots) ? slots[j] : -1;
-                    }
                 } else {
                     row_route_flag[r] = 0;
                 }
@@ -745,6 +667,9 @@ void ocast_v21_route_prompt_kernel(
                 snapshot_seq_bases(rp);
             }
         }
+
+        // Preserve request generation assigned on prefill across base copy & dynamic heads.
+        rp.req_epoch = existing_rp.req_epoch;
 
         // Resolve OOD after the base policy, including the default nonzero BYPASS
         // governors. Report the route actually used, not the pre-gate choice.
@@ -982,6 +907,7 @@ __global__ void ocast_v21_rep_detect_kernel(
     const int32_t* __restrict__ row_gen_tok,
     const int32_t* __restrict__ row_sid,
     const int32_t* __restrict__ row_commit_flag,
+    const int32_t* __restrict__ row_sids,
     const float* __restrict__ row_sketch,
     float* __restrict__ seq_ring,
     int32_t* __restrict__ seq_rep_head,
@@ -1044,9 +970,24 @@ __global__ void ocast_v21_rep_detect_kernel(
                 }
             }
             ring_base[static_cast<size_t>(rhead) * kSketchDim + tid] = cur_v;
+            const int32_t next_head = (rhead + 1) & (kRingDepth - 1);
+            const int32_t next_len = (rlen < kRingDepth) ? (rlen + 1) : rlen;
+            if (row_sids) {
+                for (int j = 0; j < kMaxSidSlots; ++j) {
+                    int32_t sj = row_sids[static_cast<size_t>(r) * kMaxSidSlots + j];
+                    if (sj < 0 || sj >= static_cast<int32_t>(kSeqTableSz) || static_cast<uint32_t>(sj) == sid) continue;
+                    float* sib_ring = seq_ring + static_cast<size_t>(sj) * kRingDepth * kSketchDim;
+                    sib_ring[static_cast<size_t>(rhead) * kSketchDim + tid] = cur_v;
+                    if (tid == 0) {
+                        seq_rep_head[sj] = next_head;
+                        seq_rep_len[sj] = next_len;
+                        seq_rep_streak[sj] = eff_streak;
+                    }
+                }
+            }
             if (tid == 0) {
-                seq_rep_head[sid] = (rhead + 1) & (kRingDepth - 1);
-                if (rlen < kRingDepth) seq_rep_len[sid] = rlen + 1;
+                seq_rep_head[sid] = next_head;
+                seq_rep_len[sid] = next_len;
                 seq_rep_streak[sid] = eff_streak;
                 if (do_count && rlen >= 2) {
                     unsigned long long cm = static_cast<unsigned long long>(fmaxf(0.0f, best_cos * 1000.0f));
@@ -2373,9 +2314,9 @@ static bool ensure_rank_buffers(int r, RadStream stream) {
     uint32_t* dph = phm && g_rad_dev_device_ptr ? static_cast<uint32_t*>(g_rad_dev_device_ptr(phm)) : nullptr;
     if (hph) *hph = 0u;
 
-    uint32_t* drt = static_cast<uint32_t*>(g_rad_dev_alloc(sizeof(uint32_t), kRadMemDevice));
-    uint32_t init_tail = g_init_ctrl.req_queue_head;
-    if (drt) g_rad_memcpy_async(drt, &init_tail, sizeof(uint32_t), stream);
+    uint32_t* drt = static_cast<uint32_t*>(g_rad_dev_alloc(2 * sizeof(uint32_t), kRadMemDevice));
+    uint32_t init_req_state[2] = { g_init_ctrl.req_queue_head, 0u };
+    if (drt) g_rad_memcpy_async(drt, init_req_state, 2 * sizeof(uint32_t), stream);
 
     // Tier 3 MoE Router buffers (host-mapped bias + per-layer scratch + host-mapped hist)
     int64_t mb_bytes = static_cast<int64_t>(kMaxMoeLayers) * kMaxMoeExperts * sizeof(float);
@@ -2521,7 +2462,7 @@ static void handle_gdp_track(int kind, const RadArgs* a, RadStream stream) {
         t_acc ? t_acc->data : nullptr, t_acc ? static_cast<int>(t_acc->dtype) : RAD_I32, n_acc,
         t_hi  ? t_hi->data  : nullptr, t_hi  ? static_cast<int>(t_hi->dtype)  : RAD_I32, n_hi,
         g_dev_seq_gen[r], g_dev_seq_head[r], g_dev_seq_len[r], g_dev_seq_streak[r],
-        g_dev_seq_routed[r], g_dev_seq_pol[r], g_dev_ctrl[r], g_dev_req_tail[r],
+        g_dev_seq_ring[r], g_dev_seq_routed[r], g_dev_seq_pol[r], g_dev_ctrl[r], g_dev_req_tail[r],
         g_dev_row_gen[r], g_dev_row_sid[r], g_dev_row_commit[r], g_dev_row_route_flag[r],
         g_dev_row_sids[r], g_dev_counts[r], r == 0 ? 1 : 0);
     if (is_chunk) g_gdp_chunk_cap[r] = true;
@@ -2609,7 +2550,7 @@ static void maybe_route_and_steer(int idx, const RadArgs* a, RadStream stream) {
         hipLaunchKernelGGL(
             ocast_v21_rep_detect_kernel,
             dim3(1), dim3(kSketchDim), 0, reinterpret_cast<hipStream_t>(stream),
-            rows, g_dev_row_gen[r], g_dev_row_sid[r], g_dev_row_commit[r], g_dev_row_sketch[r],
+            rows, g_dev_row_gen[r], g_dev_row_sid[r], g_dev_row_commit[r], g_dev_row_sids[r], g_dev_row_sketch[r],
             g_dev_seq_ring[r], g_dev_seq_head[r], g_dev_seq_len[r], g_dev_seq_streak[r],
             g_dev_seq_pol[r], g_dev_ctrl[r], dp, g_dev_outw[r], g_dev_counts[r], r == 0 ? 1 : 0);
     }

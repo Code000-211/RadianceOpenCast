@@ -1,9 +1,11 @@
 #include "ocast_dynamic_heads.h"
+#include "ocast_seq_tracker.h"
 
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
+#include <vector>
 
 using namespace ocast::v4;
 
@@ -128,7 +130,119 @@ static void check_soft_gate() {
     CHECK(std::fabs(rp.bank_alpha[4] - g * (0.020f + 0.25f * 0.012f)) < 1e-6f);
 }
 
+static void check_p01_seq_tracker() {
+    // 1. Negative leading slot (sv0 < 0) must still set sid = first valid slot.
+    {
+        const int32_t raw[4] = {-1, 7, 7, 19};
+        int32_t slots[kMaxSidSlots];
+        int n_slots = 0;
+        uint32_t sid = 999u;
+        resolve_seq_slots(raw, 4, 2u, slots, n_slots, sid);
+        CHECK(n_slots == 2 && slots[0] == 7 && slots[1] == 19 && sid == 7u);
+    }
+
+    // 2. Two distinguishable policies: fresh primary slot next to a foreign already-routed sibling
+    //    must route EXACTLY once, preserve its own pinned policy, and overwrite the sibling (never vice versa).
+    std::vector<int32_t> seq_gen(kSeqTableSz, 0);
+    std::vector<int32_t> seq_head(kSeqTableSz, 0);
+    std::vector<int32_t> seq_len(kSeqTableSz, 0);
+    std::vector<int32_t> seq_streak(kSeqTableSz, 0);
+    std::vector<int32_t> seq_routed(kSeqTableSz, 0);
+    std::vector<SeqResolvedPolicy> seq_pol(kSeqTableSz);
+    std::vector<float> seq_ring(static_cast<size_t>(kSeqTableSz) * kRingDepth * kSketchDim, 0.0f);
+
+    LiveCtrlBlock ctrl{};
+    ctrl.req_queue_mode = 1u;
+    ctrl.flags = kFlagMasterEnable;
+    ctrl.req_queue_head = 2u;
+    ctrl.req_queue[0].flags_override = kReqFlagMaster | kReqFlagPinExact;
+    ctrl.req_queue[0].policy.bank_alpha[0] = 0.025f; // Policy A (foreign prior request)
+    ctrl.req_queue[1].flags_override = kReqFlagMaster | kReqFlagPinExact;
+    ctrl.req_queue[1].policy.bank_alpha[1] = 0.031f; // Policy B (new request)
+
+    uint32_t dev_tail = 0u;
+    uint32_t dev_epoch = 0u;
+
+    // Request A prefill + decode on slots [3, 19], populating sibling slot 19 with Policy A & seq_routed=1.
+    int32_t slots_a[kMaxSidSlots]; int n_a = 0; uint32_t sid_a = 0u;
+    const int32_t raw_a[2] = {3, 19};
+    resolve_seq_slots(raw_a, 2, 0u, slots_a, n_a, sid_a);
+    CHECK(track_prefill_sequence(slots_a, n_a, sid_a, 0, seq_gen.data(), seq_head.data(), seq_len.data(),
+                                 seq_streak.data(), seq_routed.data(), seq_pol.data(), &ctrl, &dev_tail, &dev_epoch));
+    CHECK(dev_tail == 1u && dev_epoch == 1u);
+    auto tr_a1 = track_decode_sequence(slots_a, n_a, sid_a, seq_gen.data(), seq_head.data(), seq_len.data(),
+                                       seq_streak.data(), seq_ring.data(), seq_routed.data(), seq_pol.data(),
+                                       &ctrl, &dev_tail, &dev_epoch);
+    CHECK(tr_a1.need_route && !tr_a1.claimed_late && dev_tail == 1u);
+    CHECK(seq_routed[19] == 1 && std::fabs(seq_pol[19].bank_alpha[0] - 0.025f) < 1e-6f);
+    CHECK(seq_pol[19].req_epoch == 1u);
+
+    // Request B prefills ONLY on primary slot [5] (sibling 19 is invisible during prefill and still holds Policy A!).
+    int32_t slots_b_pf[kMaxSidSlots]; int n_b_pf = 0; uint32_t sid_b = 0u;
+    const int32_t raw_b_pf[1] = {5};
+    resolve_seq_slots(raw_b_pf, 1, 0u, slots_b_pf, n_b_pf, sid_b);
+    CHECK(track_prefill_sequence(slots_b_pf, n_b_pf, sid_b, 0, seq_gen.data(), seq_head.data(), seq_len.data(),
+                                 seq_streak.data(), seq_routed.data(), seq_pol.data(), &ctrl, &dev_tail, &dev_epoch));
+    CHECK(dev_tail == 2u && dev_epoch == 2u);
+    CHECK(seq_routed[5] == 0 && std::fabs(seq_pol[5].bank_alpha[1] - 0.031f) < 1e-6f && seq_pol[5].req_epoch == 2u);
+
+    // Request B first decode attaches recycled foreign sibling 19 (which still has seq_routed[19]==1, Policy A, epoch 1).
+    int32_t slots_b_dec[kMaxSidSlots]; int n_b_dec = 0; uint32_t sid_b_dec = 0u;
+    const int32_t raw_b_dec[2] = {5, 19};
+    resolve_seq_slots(raw_b_dec, 2, 0u, slots_b_dec, n_b_dec, sid_b_dec);
+    auto tr_b1 = track_decode_sequence(slots_b_dec, n_b_dec, sid_b_dec, seq_gen.data(), seq_head.data(),
+                                       seq_len.data(), seq_streak.data(), seq_ring.data(), seq_routed.data(),
+                                       seq_pol.data(), &ctrl, &dev_tail, &dev_epoch);
+    CHECK(tr_b1.need_route);             // Must route exactly once!
+    CHECK(!tr_b1.claimed_late);          // Must NOT double-claim req_queue!
+    CHECK(dev_tail == 2u);
+    CHECK(std::fabs(seq_pol[5].bank_alpha[1] - 0.031f) < 1e-6f && seq_pol[5].bank_alpha[0] == 0.0f);
+    CHECK(std::fabs(seq_pol[19].bank_alpha[1] - 0.031f) < 1e-6f && seq_pol[19].bank_alpha[0] == 0.0f);
+    CHECK(seq_pol[5].req_epoch == 2u && seq_pol[19].req_epoch == 2u && seq_routed[5] == 1 && seq_routed[19] == 1);
+
+    // Advance Request B token count & repetition history on primary slot 5 (and simulate rep kernel update on slot 5).
+    seq_gen[5] = 12;
+    seq_head[5] = 3;
+    seq_len[5] = 3;
+    seq_streak[5] = 2;
+    seq_ring[static_cast<size_t>(5) * kRingDepth * kSketchDim + 2 * kSketchDim + 7] = 0.75f;
+
+    // 3. Subsequent promotion: sibling 19 becomes the new primary slot (slots = [19, 5]), then old slot 5 drops ([19]).
+    //    Must preserve Policy B, token count, and repetition history WITHOUT re-routing or touching dev_tail!
+    int32_t slots_b_prom[kMaxSidSlots]; int n_b_prom = 0; uint32_t sid_b_prom = 0u;
+    const int32_t raw_b_prom[2] = {19, 5};
+    resolve_seq_slots(raw_b_prom, 2, 0u, slots_b_prom, n_b_prom, sid_b_prom);
+    auto tr_b2 = track_decode_sequence(slots_b_prom, n_b_prom, sid_b_prom, seq_gen.data(), seq_head.data(),
+                                       seq_len.data(), seq_streak.data(), seq_ring.data(), seq_routed.data(),
+                                       seq_pol.data(), &ctrl, &dev_tail, &dev_epoch);
+    CHECK(!tr_b2.need_route && !tr_b2.claimed_late && dev_tail == 2u);
+    CHECK(tr_b2.prev_base == 12 && seq_gen[19] == 12);
+    CHECK(seq_head[19] == 3 && seq_len[19] == 3 && seq_streak[19] == 2);
+    CHECK(std::fabs(seq_ring[static_cast<size_t>(19) * kRingDepth * kSketchDim + 2 * kSketchDim + 7] - 0.75f) < 1e-6f);
+    CHECK(std::fabs(seq_pol[19].bank_alpha[1] - 0.031f) < 1e-6f && seq_pol[19].req_epoch == 2u);
+
+    // 4. Recycling old slot 5 for a brand-new Request C must NOT disturb promoted Request B on slot 19.
+    ctrl.req_queue[2].flags_override = kReqFlagMaster | kReqFlagPinExact;
+    ctrl.req_queue[2].policy.bank_alpha[2] = 0.019f;
+    ctrl.req_queue_head = 3u;
+    CHECK(track_prefill_sequence(slots_b_pf, n_b_pf, 5u, 0, seq_gen.data(), seq_head.data(), seq_len.data(),
+                                 seq_streak.data(), seq_routed.data(), seq_pol.data(), &ctrl, &dev_tail, &dev_epoch));
+    CHECK(dev_tail == 3u && dev_epoch == 3u && seq_pol[5].req_epoch == 3u);
+    CHECK(seq_pol[19].req_epoch == 2u && std::fabs(seq_pol[19].bank_alpha[1] - 0.031f) < 1e-6f);
+
+    // Promoted Request B continues alone on [19] without re-routing or touching queue.
+    int32_t slots_b_alone[kMaxSidSlots]; int n_b_alone = 0; uint32_t sid_b_alone = 0u;
+    const int32_t raw_b_alone[1] = {19};
+    resolve_seq_slots(raw_b_alone, 1, 0u, slots_b_alone, n_b_alone, sid_b_alone);
+    auto tr_b3 = track_decode_sequence(slots_b_alone, n_b_alone, sid_b_alone, seq_gen.data(), seq_head.data(),
+                                       seq_len.data(), seq_streak.data(), seq_ring.data(), seq_routed.data(),
+                                       seq_pol.data(), &ctrl, &dev_tail, &dev_epoch);
+    CHECK(!tr_b3.need_route && !tr_b3.claimed_late && dev_tail == 3u && tr_b3.prev_base == 12);
+    CHECK(seq_len[19] == 3 && seq_streak[19] == 2);
+}
+
 int main() {
+    check_p01_seq_tracker();
     check_soft_gate();
     auto c = make_controller();
     auto rp = running(c);
