@@ -2074,6 +2074,9 @@ static void publish_live_ctrl_ordered(LiveCtrlBlock* dst, const LiveCtrlBlock& s
     dst->hopfield_energy_thr  = src.hopfield_energy_thr;
     dst->hopfield_energy_temp = src.hopfield_energy_temp;
     dst->hopfield_n_protos    = src.hopfield_n_protos;
+    dst->hopfield_stock_proto_mask    = src.hopfield_stock_proto_mask;
+    dst->hopfield_suppress_proto_mask = src.hopfield_suppress_proto_mask;
+    dst->hopfield_suppress_bank_mask  = src.hopfield_suppress_bank_mask;
     std::memcpy(dst->policies, src.policies, sizeof(src.policies));
     std::memcpy(dst->alpha_head_W, src.alpha_head_W, sizeof(src.alpha_head_W));
     std::memcpy(dst->alpha_head_b, src.alpha_head_b, sizeof(src.alpha_head_b));
