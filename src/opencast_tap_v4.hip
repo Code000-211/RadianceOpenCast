@@ -321,6 +321,7 @@ struct DeviceRouterPack {
 
 __global__ void ocast_v21_gdp_track_kernel(
     int is_chunk_op,
+    int32_t mixed_row_off,
     int64_t total_rows,
     const void* __restrict__ sid_ptr, int sid_dtype, int64_t n_sid, int64_t sid_stride,
     const void* __restrict__ cu_ptr,  int cu_dtype,  int64_t n_seqs,
@@ -355,6 +356,7 @@ __global__ void ocast_v21_gdp_track_kernel(
 
     int64_t ns = (cu_ptr && n_seqs > 0) ? n_seqs : 1;
     int64_t st = sid_stride > 0 ? sid_stride : 1;
+    const int32_t first_cu = (cu_ptr && n_seqs > 0) ? read_int_elem(cu_ptr, cu_dtype, 0) : 0;
     for (int64_t s = 0; s < ns; ++s) {
         int32_t r0 = static_cast<int32_t>(s);
         int32_t r1 = static_cast<int32_t>(s + 1);
@@ -365,8 +367,7 @@ __global__ void ocast_v21_gdp_track_kernel(
             r0 = 0;
             r1 = static_cast<int32_t>(total_rows);
         }
-        if (r0 < 0) r0 = 0;
-        if (r1 > static_cast<int32_t>(total_rows)) r1 = static_cast<int32_t>(total_rows);
+        resolve_mixed_row_range(is_chunk_op, mixed_row_off, first_cu, total_rows, kMaxRowsBuf, r0, r1);
         if (r1 <= r0) continue;
 
         int32_t q_len = r1 - r0;
@@ -466,6 +467,7 @@ void ocast_v21_route_prompt_kernel(
     const int32_t* __restrict__ row_sids,
     DeviceRouterPack p,
     const LiveCtrlBlock* __restrict__ ctrl,
+    int32_t* __restrict__ seq_routed,
     SeqResolvedPolicy* __restrict__ seq_pol,
     unsigned long long* __restrict__ counts,
     PromptLogEntry* __restrict__ prompt_ring,
@@ -702,19 +704,11 @@ void ocast_v21_route_prompt_kernel(
             }
         }
 
-        // Write resolved policy to all speculative slots of this sequence
-        bool wrote_any = false;
-        for (int j = 0; j < kMaxSidSlots; ++j) {
-            int32_t sj = row_sids[static_cast<size_t>(row) * kMaxSidSlots + j];
-            if (sj >= 0 && sj < static_cast<int32_t>(kSeqTableSz)) {
-                seq_pol[sj] = rp;
-                wrote_any = true;
-            }
-        }
-        if (!wrote_any) {
-            uint32_t sid = static_cast<uint32_t>(row_sid[row]) & kSeqMask;
-            seq_pol[sid] = rp;
-        }
+        // Commit resolved policy and mark seq_routed=1 across all speculative slots of this sequence.
+        commit_prompt_route(
+            row_sids ? (row_sids + static_cast<size_t>(row) * kMaxSidSlots) : nullptr,
+            static_cast<uint32_t>(row_sid[row]),
+            rp, seq_routed, seq_pol);
 
         // Log prompt `[THINK]` 64-D projection + scores into host-mapped PromptLogEntry ring
         if (do_count && prompt_ring && prompt_ring_head && (ctrl->flags & kFlagLogThinkProj)) {
@@ -1747,6 +1741,7 @@ std::array<int64_t, kMaxRanks> g_rank_layer{};
 std::array<int64_t, kMaxRanks> g_rank_steps{};
 std::array<bool, kMaxRanks> g_gdp_chunk_cap{};
 std::array<bool, kMaxRanks> g_gdp_upd_cap{};
+std::array<int64_t, kMaxRanks> g_gdp_upd_rows{};
 // Tier 3 MoE Router-Logit Hook buffers (host-mapped for zero-memcpy AQL-graph safety!)
 std::array<float*, kMaxRanks> g_dev_moe_bias{};
 std::array<float*, kMaxRanks> g_host_moe_bias{};
@@ -2454,9 +2449,11 @@ static void handle_gdp_track(int kind, const RadArgs* a, RadStream stream) {
     if (t_sid && t_sid->rank >= 2) sid_stride = t_sid->stride[0] > 0 ? t_sid->stride[0] : t_sid->shape[1];
     else if (n_seqs > 0 && n_sid >= n_seqs && (n_sid % n_seqs == 0)) sid_stride = n_sid / n_seqs;
 
+    const int32_t mixed_row_off = (is_chunk && g_gdp_upd_cap[r]) ? static_cast<int32_t>(g_gdp_upd_rows[r]) : 0;
+
     hipLaunchKernelGGL(
         ocast_v21_gdp_track_kernel, dim3(1), dim3(1), 0, reinterpret_cast<hipStream_t>(stream),
-        is_chunk ? 1 : 0, total_rows,
+        is_chunk ? 1 : 0, mixed_row_off, total_rows,
         t_sid ? t_sid->data : nullptr, t_sid ? static_cast<int>(t_sid->dtype) : RAD_I32, n_sid, sid_stride,
         t_cu  ? t_cu->data  : nullptr, t_cu  ? static_cast<int>(t_cu->dtype)  : RAD_I32, n_seqs,
         t_acc ? t_acc->data : nullptr, t_acc ? static_cast<int>(t_acc->dtype) : RAD_I32, n_acc,
@@ -2466,7 +2463,7 @@ static void handle_gdp_track(int kind, const RadArgs* a, RadStream stream) {
         g_dev_row_gen[r], g_dev_row_sid[r], g_dev_row_commit[r], g_dev_row_route_flag[r],
         g_dev_row_sids[r], g_dev_counts[r], r == 0 ? 1 : 0);
     if (is_chunk) g_gdp_chunk_cap[r] = true;
-    else g_gdp_upd_cap[r] = true;
+    else { g_gdp_upd_cap[r] = true; g_gdp_upd_rows[r] = total_rows; }
 }
 
 static void maybe_route_and_steer(int idx, const RadArgs* a, RadStream stream) {
@@ -2482,6 +2479,7 @@ static void maybe_route_and_steer(int idx, const RadArgs* a, RadStream stream) {
         g_rank_moe_layer[r] = 0;
         g_gdp_chunk_cap[r] = false;
         g_gdp_upd_cap[r] = false;
+        g_gdp_upd_rows[r] = 0;
         ++g_rank_steps[r];
     } else {
         g_rank_layer[r] = li + 1;
@@ -2538,7 +2536,7 @@ static void maybe_route_and_steer(int idx, const RadArgs* a, RadStream stream) {
             dim3(static_cast<unsigned int>(rows)), dim3(kThreads), 0, reinterpret_cast<hipStream_t>(stream),
             static_cast<const uint16_t*>(st->data), row_stride,
             g_dev_row_gen[r], g_dev_row_sid[r], g_dev_row_route_flag[r], g_dev_row_sids[r],
-            dp, g_dev_ctrl[r], g_dev_seq_pol[r], g_dev_counts[r],
+            dp, g_dev_ctrl[r], g_dev_seq_routed[r], g_dev_seq_pol[r], g_dev_counts[r],
             g_dev_prompt_ring[r], g_dev_prompt_head[r], r == 0 ? 1 : 0);
         hipLaunchKernelGGL(
             ocast_v21_l22_weights_and_sketch_kernel,

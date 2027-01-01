@@ -131,6 +131,22 @@ static void check_soft_gate() {
 }
 
 static void check_p01_seq_tracker() {
+    // 0. Mixed-batch row-range resolution must handle both 0-based prefill cu and absolute cu without clobbering decode rows.
+    {
+        // Case A: 0-based prefill cu=[0, 40] after DT=12 decode rows -> shifted to [12, 52].
+        int32_t r0 = 0, r1 = 40;
+        resolve_mixed_row_range(1, 12, 0, 40, 32768, r0, r1);
+        CHECK(r0 == 12 && r1 == 52);
+        // Case B: absolute prefill cu=[50, 90] with prefill-sliced total_rows=40 -> must NOT be truncated to empty!
+        r0 = 50; r1 = 90;
+        resolve_mixed_row_range(1, 50, 50, 40, 32768, r0, r1);
+        CHECK(r0 == 50 && r1 == 90);
+        // Case C: pure decode cu=[0, 12] -> unchanged [0, 12].
+        r0 = 0; r1 = 12;
+        resolve_mixed_row_range(0, 0, 0, 12, 32768, r0, r1);
+        CHECK(r0 == 0 && r1 == 12);
+    }
+
     // 1. Negative leading slot (sv0 < 0) must still set sid = first valid slot.
     {
         const int32_t raw[4] = {-1, 7, 7, 19};
@@ -174,6 +190,8 @@ static void check_p01_seq_tracker() {
                                        seq_streak.data(), seq_ring.data(), seq_routed.data(), seq_pol.data(),
                                        &ctrl, &dev_tail, &dev_epoch);
     CHECK(tr_a1.need_route && !tr_a1.claimed_late && dev_tail == 1u);
+    CHECK(seq_routed[3] == 0 && seq_routed[19] == 0); // Deferred until L22 commit_prompt_route!
+    commit_prompt_route(slots_a, sid_a, seq_pol[sid_a], seq_routed.data(), seq_pol.data());
     CHECK(seq_routed[19] == 1 && std::fabs(seq_pol[19].bank_alpha[0] - 0.025f) < 1e-6f);
     CHECK(seq_pol[19].req_epoch == 1u);
 
@@ -187,15 +205,21 @@ static void check_p01_seq_tracker() {
     CHECK(seq_routed[5] == 0 && std::fabs(seq_pol[5].bank_alpha[1] - 0.031f) < 1e-6f && seq_pol[5].req_epoch == 2u);
 
     // Request B first decode attaches recycled foreign sibling 19 (which still has seq_routed[19]==1, Policy A, epoch 1).
+    // Simulate step 1 landing on a mixed batch where L22 did not execute: step 2 must STILL route once without
+    // double-claiming dev_tail, then L22 commit_prompt_route marks both slots routed.
     int32_t slots_b_dec[kMaxSidSlots]; int n_b_dec = 0; uint32_t sid_b_dec = 0u;
     const int32_t raw_b_dec[2] = {5, 19};
     resolve_seq_slots(raw_b_dec, 2, 0u, slots_b_dec, n_b_dec, sid_b_dec);
+    auto tr_b1_mix = track_decode_sequence(slots_b_dec, n_b_dec, sid_b_dec, seq_gen.data(), seq_head.data(),
+                                           seq_len.data(), seq_streak.data(), seq_ring.data(), seq_routed.data(),
+                                           seq_pol.data(), &ctrl, &dev_tail, &dev_epoch);
+    CHECK(tr_b1_mix.need_route && !tr_b1_mix.claimed_late && dev_tail == 2u);
+    seq_gen[5] = seq_gen[19] = 1; // Token 1 advanced without L22 firing
     auto tr_b1 = track_decode_sequence(slots_b_dec, n_b_dec, sid_b_dec, seq_gen.data(), seq_head.data(),
                                        seq_len.data(), seq_streak.data(), seq_ring.data(), seq_routed.data(),
                                        seq_pol.data(), &ctrl, &dev_tail, &dev_epoch);
-    CHECK(tr_b1.need_route);             // Must route exactly once!
-    CHECK(!tr_b1.claimed_late);          // Must NOT double-claim req_queue!
-    CHECK(dev_tail == 2u);
+    CHECK(tr_b1.need_route && !tr_b1.claimed_late && dev_tail == 2u && tr_b1.prev_base == 1);
+    commit_prompt_route(slots_b_dec, sid_b_dec, seq_pol[sid_b_dec], seq_routed.data(), seq_pol.data());
     CHECK(std::fabs(seq_pol[5].bank_alpha[1] - 0.031f) < 1e-6f && seq_pol[5].bank_alpha[0] == 0.0f);
     CHECK(std::fabs(seq_pol[19].bank_alpha[1] - 0.031f) < 1e-6f && seq_pol[19].bank_alpha[0] == 0.0f);
     CHECK(seq_pol[5].req_epoch == 2u && seq_pol[19].req_epoch == 2u && seq_routed[5] == 1 && seq_routed[19] == 1);

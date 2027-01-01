@@ -24,6 +24,29 @@ OCAST_TRACK_INLINE uint32_t next_req_epoch(uint32_t* dev_req_epoch) {
     return ep;
 }
 
+OCAST_TRACK_INLINE void resolve_mixed_row_range(
+    int is_chunk_op,
+    int32_t mixed_row_off,
+    int32_t first_cu,
+    int64_t total_rows,
+    int32_t max_rows_buf,
+    int32_t& r0,
+    int32_t& r1) {
+    if (is_chunk_op != 0 && mixed_row_off > 0 && first_cu == 0) {
+        r0 += mixed_row_off;
+        r1 += mixed_row_off;
+    }
+    int64_t bound = total_rows;
+    if (is_chunk_op != 0 && mixed_row_off > 0) {
+        // Handle both absolute cu (r1 <= T) and prefill-sliced total_rows == PT (r1 <= DT + PT).
+        const int64_t shifted_bound = total_rows + static_cast<int64_t>(mixed_row_off);
+        if (shifted_bound > bound) bound = shifted_bound;
+    }
+    if (bound > static_cast<int64_t>(max_rows_buf)) bound = static_cast<int64_t>(max_rows_buf);
+    if (r0 < 0) r0 = 0;
+    if (r1 > static_cast<int32_t>(bound)) r1 = static_cast<int32_t>(bound);
+}
+
 OCAST_TRACK_INLINE void resolve_seq_slots(
     const int32_t* raw_slots,
     int n_raw,
@@ -214,19 +237,47 @@ OCAST_TRACK_INLINE DecodeTrackResult track_decode_sequence(
                 res.claimed_late = true;
             }
         }
-        base_pol.pin_flags &= ~kPinFlagPrefillFresh;
-        res.prev_base = 0;
+        // Keep seq_routed=0 and kPinFlagPrefillFresh until L22 route_prompt_kernel actually
+        // commits routing (in case decode step 1 falls on a mixed step where L22 is unfused).
+        res.prev_base = seq_gen_tok[sid];
         for (int u = 0; u < n_slots; ++u) {
             const uint32_t sj = static_cast<uint32_t>(slots[u]);
-            seq_routed[sj] = 1;
+            seq_routed[sj] = 0;
             seq_pol[sj] = base_pol;
-            seq_gen_tok[sj] = 0;
-            seq_rep_head[sj] = 0;
-            seq_rep_len[sj] = 0;
-            seq_rep_streak[sj] = 0;
+            seq_gen_tok[sj] = res.prev_base;
+            if (res.prev_base == 0) {
+                seq_rep_head[sj] = 0;
+                seq_rep_len[sj] = 0;
+                seq_rep_streak[sj] = 0;
+            }
         }
     }
     return res;
+}
+
+OCAST_TRACK_INLINE void commit_prompt_route(
+    const int32_t* row_sids_ptr,
+    uint32_t fallback_sid,
+    SeqResolvedPolicy& rp,
+    int32_t* seq_routed,
+    SeqResolvedPolicy* seq_pol) {
+    rp.pin_flags &= ~kPinFlagPrefillFresh;
+    bool wrote_any = false;
+    if (row_sids_ptr) {
+        for (int j = 0; j < kMaxSidSlots; ++j) {
+            const int32_t sj = row_sids_ptr[j];
+            if (sj >= 0 && sj < static_cast<int32_t>(kSeqTableSz)) {
+                seq_pol[sj] = rp;
+                seq_routed[sj] = 1;
+                wrote_any = true;
+            }
+        }
+    }
+    if (!wrote_any) {
+        const uint32_t sid = fallback_sid & kSeqMask;
+        seq_pol[sid] = rp;
+        seq_routed[sid] = 1;
+    }
 }
 
 } // namespace ocast::v4
