@@ -402,10 +402,34 @@ static void check_mid_decode_outcome_reasons() {
     }
 }
 
+static void check_mid_decode_stride_monotonic() {
+    // Exact scheduler boundary case: prev_base=13, adv=2, q_len=2 -> base=15 (draft off=1 has g=16),
+    // followed by prev_base=15, adv=1, q_len=2 -> base=16. Stride 16 must fire EXACTLY ONCE (on step 2, off=0).
+    int fired_s1 = 0;
+    for (int off = 0; off < 2; ++off) {
+        if (should_trigger_mid_decode(true, 13, 15, off, 16)) ++fired_s1;
+    }
+    CHECK(fired_s1 == 0);
+
+    int fired_s2 = 0;
+    for (int off = 0; off < 2; ++off) {
+        if (should_trigger_mid_decode(true, 15, 16, off, 16)) ++fired_s2;
+    }
+    CHECK(fired_s2 == 1);
+
+    // Multi-token advance crossing stride 16 and 32 fires exactly once per boundary on off=0 only.
+    CHECK(should_trigger_mid_decode(true, 14, 18, 0, 16));
+    CHECK(!should_trigger_mid_decode(true, 14, 18, 1, 16));
+    CHECK(!should_trigger_mid_decode(true, 18, 22, 0, 16));
+    CHECK(should_trigger_mid_decode(true, 31, 34, 0, 16));
+    CHECK(!should_trigger_mid_decode(false, 15, 16, 0, 16));
+}
+
 int main() {
     check_p01_seq_tracker();
     check_proto_winner_gates();
     check_mid_decode_outcome_reasons();
+    check_mid_decode_stride_monotonic();
     check_soft_gate();
     auto c = make_controller();
     auto rp = running(c);

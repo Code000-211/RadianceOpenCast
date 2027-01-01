@@ -440,9 +440,8 @@ __global__ void ocast_v21_gdp_track_kernel(
                 }
                 if (need_route && r == r0) {
                     row_route_flag[r] = 1;
-                } else if (allow_mid_decode && !mid_fired && off < commit_n && d_stride > 0 &&
-                           g > 1 && ((g / d_stride) > (prev_base / d_stride))) {
-                    // Race-free Mid-Decode trigger: at most ONE committed row per sequence per step!
+                } else if (!mid_fired && should_trigger_mid_decode(allow_mid_decode, prev_base, base, off, d_stride)) {
+                    // Race-free, monotonic Mid-Decode trigger strictly on committed r0 (off == 0, g == base).
                     row_route_flag[r] = 2;
                     mid_fired = true;
                 } else {
@@ -967,7 +966,7 @@ __global__ void ocast_v21_rep_detect_kernel(
         uint32_t sid = static_cast<uint32_t>(row_sid[r]) & kSeqMask;
         SeqResolvedPolicy& rp = seq_pol[sid];
         int32_t commit = row_commit_flag[r];
-        if (do_count && tid == 0 && gen >= 16 &&
+        if (do_count && tid == 0 && commit && gen >= 16 &&
             ((rp.pin_flags & kPinFlagInitActiveSeen) != 0u) &&
             ((rp.pin_flags & kPinFlagActiveGe16Seen) == 0u)) {
             bool mirrored = false;
