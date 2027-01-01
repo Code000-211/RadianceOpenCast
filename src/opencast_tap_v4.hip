@@ -420,7 +420,6 @@ __global__ void ocast_v21_gdp_track_kernel(
             for (int u = 0; u < n_slots; ++u) {
                 seq_gen_tok[static_cast<uint32_t>(slots[u])] = base;
             }
-            int32_t commit_n = adv < q_len ? adv : q_len;
             bool allow_mid_decode = (!need_route) && ctrl &&
                 (ctrl->router_mode == kRouterContinuous || ctrl->router_mode == kRouterHopfieldEnergy) &&
                 ((ctrl->flags & kFlagDynamicDecode) != 0u) &&
@@ -434,7 +433,7 @@ __global__ void ocast_v21_gdp_track_kernel(
                 int32_t g = base + off;
                 row_gen_tok[r] = g;
                 row_sid[r] = static_cast<int32_t>(sid);
-                row_commit_flag[r] = (off < commit_n) ? 1 : 0;
+                row_commit_flag[r] = row_is_guaranteed_commit(off) ? 1 : 0;
                 for (int j = 0; j < kMaxSidSlots; ++j) {
                     row_sids[static_cast<size_t>(r) * kMaxSidSlots + j] = (j < n_slots) ? slots[j] : -1;
                 }

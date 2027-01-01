@@ -283,17 +283,20 @@ OCAST_TRACK_INLINE void commit_prompt_route(
     }
 }
 
+OCAST_TRACK_INLINE bool row_is_guaranteed_commit(int32_t off) {
+    // Per Radiance scheduler.cpp (e.n_accepted is the previous step's committed count),
+    // only row off == 0 at g == base is guaranteed committed during the forward pass;
+    // off > 0 are speculative draft rows whose acceptance is decided only after sampling.
+    return off == 0;
+}
+
 OCAST_TRACK_INLINE bool should_trigger_mid_decode(
     bool allow_mid_decode,
     int32_t prev_base,
     int32_t base,
     int32_t off,
     int32_t d_stride) {
-    // Per Radiance scheduler.cpp (e.n_accepted = prev step committed count), row off == 0
-    // at g == base is the guaranteed-committed token; off > 0 are speculative drafts whose
-    // acceptance is unknown. Triggering strictly on off == 0 with (base / d_stride) > (prev_base / d_stride)
-    // guarantees monotonic stride crossings (a stride boundary can never fire twice).
-    return allow_mid_decode && off == 0 && d_stride > 0 &&
+    return allow_mid_decode && row_is_guaranteed_commit(off) && d_stride > 0 &&
            base > 1 && ((base / d_stride) > (prev_base / d_stride));
 }
 

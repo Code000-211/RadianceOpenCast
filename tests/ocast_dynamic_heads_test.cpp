@@ -423,6 +423,46 @@ static void check_mid_decode_stride_monotonic() {
     CHECK(!should_trigger_mid_decode(true, 18, 22, 0, 16));
     CHECK(should_trigger_mid_decode(true, 31, 34, 0, 16));
     CHECK(!should_trigger_mid_decode(false, 15, 16, 0, 16));
+
+    // Rejected speculative draft test: even when previous step accepted adv=2 tokens and current step
+    // proposes q_len=2 rows (off=0 guaranteed base at g=15, off=1 speculative draft at g=16 that is
+    // subsequently rejected so next step has adv=1, base=16), off=1 MUST NOT be marked committed, so
+    // it mutates neither repetition history nor post-16 / init_active_ge16 commit counters.
+    int rep_commits = 0;
+    int post16_commits = 0;
+    int ge16_triggers = 0;
+    // Step 1: prev_base=13, adv=2 -> base=15, q_len=2 (off=0 g=15 committed; off=1 g=16 draft later rejected!)
+    for (int off = 0; off < 2; ++off) {
+        const int g = 15 + off;
+        const bool is_commit = row_is_guaranteed_commit(off);
+        if (is_commit) {
+            ++rep_commits;
+            if (g > 16) ++post16_commits;
+            if (g >= 16) ++ge16_triggers;
+        }
+    }
+    CHECK(rep_commits == 1 && post16_commits == 0 && ge16_triggers == 0);
+    // Step 2: draft was rejected -> adv=1, base=16, q_len=2 (off=0 g=16 committed; off=1 g=17 draft rejected!)
+    for (int off = 0; off < 2; ++off) {
+        const int g = 16 + off;
+        const bool is_commit = row_is_guaranteed_commit(off);
+        if (is_commit) {
+            ++rep_commits;
+            if (g > 16) ++post16_commits;
+            if (g >= 16) ++ge16_triggers;
+        }
+    }
+    CHECK(rep_commits == 2 && post16_commits == 0 && ge16_triggers == 1);
+    // Step 3: adv=1, base=17, q_len=2 (off=0 g=17 committed -> first post-16 commit)
+    for (int off = 0; off < 2; ++off) {
+        const int g = 17 + off;
+        const bool is_commit = row_is_guaranteed_commit(off);
+        if (is_commit) {
+            ++rep_commits;
+            if (g > 16) ++post16_commits;
+        }
+    }
+    CHECK(rep_commits == 3 && post16_commits == 1);
 }
 
 int main() {
