@@ -155,9 +155,12 @@ struct LiveCtrlBlock {
     float    hopfield_energy_thr;
     float    hopfield_energy_temp;
     uint32_t hopfield_n_protos;
+    uint32_t hopfield_stock_proto_mask;    // bit m=1 => winner proto m triggers exact latch_stock() on first L22 route
+    uint32_t hopfield_suppress_proto_mask; // bit m=1 => winner proto m latches hopfield_suppress_bank_mask for request
+    uint32_t hopfield_suppress_bank_mask;  // bit k=1 => exact 0.0 on bank k (initial + mid-decode, no top-k redistribution)
     uint8_t  pad[32768 - (64 + kMaxRoutes * 176 + kMaxBanks * kProjDim * 4 + kMaxBanks * 12 + 8 +
                           kMetaDim * kProjDim * 4 + kMetaDim * 12 + 24 + 48 + kReqQueueCap * 192 +
-                          kHopfieldProtos * kProjDim * 4 + kMaxBanks * kHopfieldProtos * 4 + kMaxBanks * 4 + 16)];
+                          kHopfieldProtos * kProjDim * 4 + kMaxBanks * kHopfieldProtos * 4 + kMaxBanks * 4 + 28)];
 };
 static_assert(sizeof(LiveCtrlBlock) == 32768, "LiveCtrlBlock size mismatch");
 
@@ -170,7 +173,9 @@ struct PromptLogEntry {
     float    route_weights[4];
     float    applied_alphas[kMaxBanks];
     float    p_last[kProjDim];
-    uint32_t pad[3];
+    uint32_t route_gen;
+    uint32_t route_diag;
+    uint32_t pad[1];
 };
 static_assert(sizeof(PromptLogEntry) == 448, "PromptLogEntry size mismatch");
 

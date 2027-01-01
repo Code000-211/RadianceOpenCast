@@ -265,8 +265,83 @@ static void check_p01_seq_tracker() {
     CHECK(seq_len[19] == 3 && seq_streak[19] == 2);
 }
 
+static void check_proto_winner_gates() {
+    // 2 prototypes: proto 0 = [1, 0, ...], proto 1 = [0, 1, ...].
+    // Both have identical non-zero values on B0, B1, B13 + topk=2 so we can verify:
+    //  (a) stock_proto_mask latches exact stock on proto 0 and leaves proto 1 bit-exact to baseline;
+    //  (b) suppress_proto_mask + suppress_bank_mask=(1<<0) zeroes B0 on initial + mid-decode WITHOUT
+    //      redistributing top-k to B13, and leaves B1 bit-exact to baseline.
+    auto make_two_proto = []() {
+        auto c = make_controller();
+        c.hopfield_n_protos = 2;
+        c.hopfield_beta = 16.0f;
+        c.hopfield_energy_thr = -0.5f;
+        c.hopfield_energy_temp = 0.08f;
+        c.hopfield_K[0][0] = 1.0f;
+        c.hopfield_K[1][1] = 1.0f;
+        c.alpha_active_mask = (1u << 0) | (1u << 1) | (1u << 13);
+        c.active_topk = 2;
+        c.alpha_head_max[1] = c.alpha_head_max[13] = 0.04f;
+        c.hopfield_V[0][0] = 0.030f; c.hopfield_V[0][1] = 0.028f;
+        c.hopfield_V[1][0] = 0.020f; c.hopfield_V[1][1] = 0.022f;
+        c.hopfield_V[13][0] = 0.010f; c.hopfield_V[13][1] = 0.012f; // 3rd largest -> dropped by topk=2!
+        c.meta_head_enabled = 0;
+        c.meta_head_blend = 0.0f;
+        c.flags &= ~(kFlagHydraDeadzone | kFlagHydraChunkPi | kFlagHydraPhaseProbe | kFlagConditionalAbl);
+        return c;
+    };
+
+    const float p_math[kProjDim] = {1.0f, 0.0f};
+    const float p_reas[kProjDim] = {0.0f, 1.0f};
+
+    // Baseline unchanged v4 on both prompts
+    auto c_base = make_two_proto();
+    auto rp_m_base = running(c_base);
+    CHECK(apply_dynamic_heads_to_seq(rp_m_base, &c_base, p_math, 14, false, 1, 0.0f));
+    CHECK(rp_m_base.bank_alpha[0] > 0.01f && rp_m_base.bank_alpha[1] > 0.01f && rp_m_base.bank_alpha[13] == 0.0f);
+    auto rp_r_base = running(c_base);
+    CHECK(apply_dynamic_heads_to_seq(rp_r_base, &c_base, p_reas, 14, false, 1, 0.0f));
+
+    // Arm 4: stock_proto_mask = (1<<0) -> proto 0 latches Stock, proto 1 bit-exact to baseline
+    auto c_arm4 = make_two_proto();
+    c_arm4.hopfield_stock_proto_mask = (1u << 0);
+    auto rp_m4 = running(c_arm4);
+    CHECK(apply_dynamic_heads_to_seq(rp_m4, &c_arm4, p_math, 14, false, 1, 0.0f));
+    check_stock(rp_m4, c_arm4);
+    CHECK((rp_m4.route_diag_flags & kRouteDiagProtoStockGate) != 0u);
+    CHECK(((rp_m4.route_diag_flags >> kRouteDiagWinnerShift) & 0xFFu) == 0u);
+
+    auto rp_r4 = running(c_arm4);
+    CHECK(apply_dynamic_heads_to_seq(rp_r4, &c_arm4, p_reas, 14, false, 1, 0.0f));
+    CHECK(sequence_enabled(rp_r4.pin_flags, true));
+    CHECK(((rp_r4.route_diag_flags >> kRouteDiagWinnerShift) & 0xFFu) == 1u);
+    for (int k = 0; k < 14; ++k) CHECK(rp_r4.bank_alpha[k] == rp_r_base.bank_alpha[k]);
+
+    // Arm 3: suppress_proto_mask = (1<<0), suppress_bank_mask = (1<<0) -> B0==0 on initial & mid-decode,
+    // B1 bit-exact, B13 STILL 0.0 (no top-k redistribution!), proto 1 bit-exact to baseline.
+    auto c_arm3 = make_two_proto();
+    c_arm3.hopfield_suppress_proto_mask = (1u << 0);
+    c_arm3.hopfield_suppress_bank_mask = (1u << 0);
+    auto rp_m3 = running(c_arm3);
+    CHECK(apply_dynamic_heads_to_seq(rp_m3, &c_arm3, p_math, 14, false, 1, 0.0f));
+    CHECK(sequence_enabled(rp_m3.pin_flags, true));
+    CHECK((rp_m3.route_diag_flags & kRouteDiagProtoBankMask) != 0u);
+    CHECK(rp_m3.bank_alpha[0] == 0.0f && rp_m3.base_bank_alpha[0] == 0.0f);
+    CHECK(rp_m3.bank_alpha[1] == rp_m_base.bank_alpha[1]);
+    CHECK(rp_m3.bank_alpha[13] == 0.0f);
+    // Mid-decode update (even with a slightly shifted p_vec!) MUST keep B0 == 0.0!
+    const float p_math_mid[kProjDim] = {0.95f, 0.31225f};
+    CHECK(apply_dynamic_heads_to_seq(rp_m3, &c_arm3, p_math_mid, 14, true, 64, 0.0f));
+    CHECK(rp_m3.bank_alpha[0] == 0.0f && rp_m3.base_bank_alpha[0] == 0.0f);
+
+    auto rp_r3 = running(c_arm3);
+    CHECK(apply_dynamic_heads_to_seq(rp_r3, &c_arm3, p_reas, 14, false, 1, 0.0f));
+    for (int k = 0; k < 14; ++k) CHECK(rp_r3.bank_alpha[k] == rp_r_base.bank_alpha[k]);
+}
+
 int main() {
     check_p01_seq_tracker();
+    check_proto_winner_gates();
     check_soft_gate();
     auto c = make_controller();
     auto rp = running(c);

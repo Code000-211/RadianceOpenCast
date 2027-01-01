@@ -22,6 +22,16 @@ constexpr uint32_t kPinFlagPrefillFresh = 0x40000000u;
 constexpr uint32_t kPinFlagRefLatched = 0x20000000u;
 constexpr uint32_t kPinFlagStock = 0x10000000u;  // Private to a sequence. Cleared on fresh prefill.
 
+// Diagnostic bitfield logged in PromptLogEntry::route_diag (bits 8..15 store winner_proto, 0xFF=none).
+constexpr uint32_t kRouteDiagPackOod        = 1u << 0;
+constexpr uint32_t kRouteDiagHopfieldRej    = 1u << 1;
+constexpr uint32_t kRouteDiagProtoStockGate = 1u << 2;
+constexpr uint32_t kRouteDiagProtoBankMask  = 1u << 3;
+constexpr uint32_t kRouteDiagAlphaActive    = 1u << 4;
+constexpr uint32_t kRouteDiagDeferredStep   = 1u << 5;
+constexpr uint32_t kRouteDiagWinnerShift    = 8u;
+constexpr uint32_t kRouteDiagWinnerNone     = 0xFFu;
+
 OCAST_HEAD_INLINE float head_rsqrt(float x) {
 #if defined(__HIP_DEVICE_COMPILE__)
     return rsqrtf(x);
@@ -68,6 +78,8 @@ struct SeqResolvedPolicy {
     float    pi_pivot_add;
     float    target_gate; // Last accepted confidence for auxiliary PI and pulse targets.
     uint32_t req_epoch;   // Monotonic request generation assigned on fresh prefill; prevents cross-request sibling hijack.
+    uint32_t bank_suppress_mask; // Per-request hard bank suppression latched on initial L22 prototype winner.
+    uint32_t route_diag_flags;   // Per-request routing diagnostics (deferred, pack_ood, hopfield_rej, proto_gate, winner).
 };
 
 OCAST_HEAD_INLINE void snapshot_seq_bases(SeqResolvedPolicy& dst) {
@@ -109,6 +121,8 @@ OCAST_HEAD_INLINE void copy_route_to_seq(const RoutePolicy& src, SeqResolvedPoli
     dst.pi_last_recur   = 0.0f;
     dst.pi_brake_add    = 0.0f;
     dst.pi_pivot_add    = 0.0f;
+    dst.bank_suppress_mask = 0u;
+    dst.route_diag_flags = (kRouteDiagWinnerNone << kRouteDiagWinnerShift);
     for (int i = 0; i < kSketchDim; ++i) dst.chunk_acc[i] = 0.0f;
     snapshot_seq_bases(dst);
 }
@@ -143,16 +157,19 @@ OCAST_HEAD_INLINE bool allow_shared_moe_bias(const LiveCtrlBlock* ctrl) {
 // slots. A rejected mid-decode update must never leave the previous EMA in place.
 OCAST_HEAD_INLINE bool latch_stock(SeqResolvedPolicy& rp) {
     const uint32_t epoch = rp.req_epoch;
+    const uint32_t diag = rp.route_diag_flags & ~kRouteDiagAlphaActive;
     rp = SeqResolvedPolicy{};
     rp.pin_flags = kPinFlagStock;
     rp.req_epoch = epoch;
+    rp.route_diag_flags = diag;
     return true;
 }
 
 // The sigmoid still attenuates in-domain predictions. At and beyond the
 // calibrated boundary reject the whole policy, including every base and meta row.
 OCAST_HEAD_INLINE bool hopfield_membership(
-    const LiveCtrlBlock& ctrl, const float* p_vec, float* phi, int& count, float& gate) {
+    const LiveCtrlBlock& ctrl, const float* p_vec, float* phi, int& count, float& gate, int& winner_proto) {
+    winner_proto = -1;
     if (ctrl.hopfield_n_protos == 0u || ctrl.hopfield_n_protos > kHopfieldProtos ||
         !std::isfinite(ctrl.hopfield_beta)) return false;
     count = static_cast<int>(ctrl.hopfield_n_protos);
@@ -165,12 +182,18 @@ OCAST_HEAD_INLINE bool hopfield_membership(
     for (int j = 0; j < kProjDim; ++j) p_hat[j] = p_vec[j] * inv_p;
     const float beta = fmaxf(0.5f, fminf(64.0f, ctrl.hopfield_beta));
     float max_s = -1e30f;
+    int best_m = -1;
     for (int m = 0; m < count; ++m) {
         float dot = 0.0f;
         for (int j = 0; j < kProjDim; ++j) dot += p_hat[j] * ctrl.hopfield_K[m][j];
-        phi[m] = dot * beta;
-        if (phi[m] > max_s) max_s = phi[m];
+        const float sc = dot * beta;
+        phi[m] = sc;
+        if (sc > max_s) {
+            max_s = sc;
+            best_m = m;
+        }
     }
+    winner_proto = best_m;
     float sum_e = 0.0f;
     for (int m = 0; m < count; ++m) {
         phi[m] = expf(phi[m] - max_s);
@@ -209,9 +232,33 @@ OCAST_HEAD_INLINE bool apply_dynamic_heads_to_seq(
     float hop_phi[kHopfieldProtos];
     float hop_ood_gate = 1.0f;
     int hop_M = 0;
+    int hop_winner = -1;
     // Safety precedes blend, masks, the minimum decode age and both heads.
-    if (use_hopfield && (pack_ood || !hopfield_membership(*ctrl, p_vec, hop_phi, hop_M, hop_ood_gate))) {
-        return latch_stock(rp);
+    if (use_hopfield) {
+        const bool hop_ok = hopfield_membership(*ctrl, p_vec, hop_phi, hop_M, hop_ood_gate, hop_winner);
+        if (!is_mid_decode) {
+            const uint32_t keep_def = rp.route_diag_flags & kRouteDiagDeferredStep;
+            const uint32_t w_enc = (hop_winner >= 0 && hop_winner < kHopfieldProtos)
+                ? (static_cast<uint32_t>(hop_winner) << kRouteDiagWinnerShift)
+                : (kRouteDiagWinnerNone << kRouteDiagWinnerShift);
+            rp.route_diag_flags = keep_def | w_enc;
+            if (pack_ood) rp.route_diag_flags |= kRouteDiagPackOod;
+            if (!hop_ok) rp.route_diag_flags |= kRouteDiagHopfieldRej;
+        }
+        if (pack_ood || !hop_ok) {
+            return latch_stock(rp);
+        }
+        if (!is_mid_decode && hop_winner >= 0 && hop_winner < kHopfieldProtos) {
+            const uint32_t wbit = (1u << static_cast<uint32_t>(hop_winner));
+            if ((ctrl->hopfield_stock_proto_mask & wbit) != 0u) {
+                rp.route_diag_flags |= kRouteDiagProtoStockGate;
+                return latch_stock(rp);
+            }
+            if ((ctrl->hopfield_suppress_proto_mask & wbit) != 0u && ctrl->hopfield_suppress_bank_mask != 0u) {
+                rp.bank_suppress_mask = ctrl->hopfield_suppress_bank_mask;
+                rp.route_diag_flags |= kRouteDiagProtoBankMask;
+            }
+        }
     }
     const bool allow_heads = is_mid_decode || !pinned || (rp.pin_flags & kReqFlagAlphaHead);
     if (pack_ood || (!allow_heads && !use_hopfield)) return false;
@@ -336,6 +383,16 @@ OCAST_HEAD_INLINE bool apply_dynamic_heads_to_seq(
                 }
             }
         }
+        // Enforce per-request latched bank suppression AFTER top-k and budget scaling so no weight
+        // is redistributed to other banks, and persist suppression across all mid-decode updates.
+        if (rp.bank_suppress_mask != 0u) {
+            for (int k = 0; k < kMaxBanks; ++k) {
+                if ((rp.bank_suppress_mask >> k) & 1u) {
+                    rp.bank_alpha[k] = 0.0f;
+                    rp.base_bank_alpha[k] = 0.0f;
+                }
+            }
+        }
         did_any = true;
     }
 
@@ -408,6 +465,16 @@ OCAST_HEAD_INLINE bool apply_dynamic_heads_to_seq(
                 }
             }
         }
+        // Enforce per-request latched bank suppression AFTER top-k and budget scaling so no weight
+        // is redistributed to other banks, and persist suppression across all mid-decode updates.
+        if (rp.bank_suppress_mask != 0u) {
+            for (int k = 0; k < kMaxBanks; ++k) {
+                if ((rp.bank_suppress_mask >> k) & 1u) {
+                    rp.bank_alpha[k] = 0.0f;
+                    rp.base_bank_alpha[k] = 0.0f;
+                }
+            }
+        }
         did_any = true;
     }
 
@@ -432,7 +499,17 @@ OCAST_HEAD_INLINE bool apply_dynamic_heads_to_seq(
                 int32_t span = (rp.base_gen_span > 512) ? rp.base_gen_span : 512;
                 rp.gen_full = rp.gen_start + span;
             }
-            did_any = true;
+            // Enforce per-request latched bank suppression AFTER top-k and budget scaling so no weight
+        // is redistributed to other banks, and persist suppression across all mid-decode updates.
+        if (rp.bank_suppress_mask != 0u) {
+            for (int k = 0; k < kMaxBanks; ++k) {
+                if ((rp.bank_suppress_mask >> k) & 1u) {
+                    rp.bank_alpha[k] = 0.0f;
+                    rp.base_bank_alpha[k] = 0.0f;
+                }
+            }
+        }
+        did_any = true;
         }
     }
     return did_any;

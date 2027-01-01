@@ -670,8 +670,11 @@ void ocast_v21_route_prompt_kernel(
             }
         }
 
-        // Preserve request generation assigned on prefill across base copy & dynamic heads.
+        // Preserve request generation and deferred-step flag assigned on prefill/decode tracker.
         rp.req_epoch = existing_rp.req_epoch;
+        rp.route_diag_flags = (existing_rp.route_diag_flags & kRouteDiagDeferredStep) |
+                              (kRouteDiagWinnerNone << kRouteDiagWinnerShift);
+        if (is_ood) rp.route_diag_flags |= kRouteDiagPackOod;
 
         // Resolve OOD after the base policy, including the default nonzero BYPASS
         // governors. Report the route actually used, not the pre-gate choice.
@@ -685,7 +688,10 @@ void ocast_v21_route_prompt_kernel(
             for (float& w : w_dom) w = 0.0f;
             is_ood = true;
         } else {
-            if (updated && do_count) atomicAdd(&counts[28], 1ULL);
+            if (updated) {
+                rp.route_diag_flags |= kRouteDiagAlphaActive;
+                if (do_count) atomicAdd(&counts[28], 1ULL);
+            }
             rp.pin_flags |= (existing_rp.pin_flags & kPinFlagRefLatched);
             if (((ctrl->flags & kFlagConditionalAbl) != 0u) && l22_ref_cos > fmaxf(0.0f, fminf(0.85f, ctrl->refusal_abl_thr))) {
                 rp.pin_flags |= kPinFlagRefLatched;
@@ -725,6 +731,8 @@ void ocast_v21_route_prompt_kernel(
             }
             for (int k = 0; k < kMaxBanks; ++k) ent.applied_alphas[k] = rp.bank_alpha[k];
             for (int j = 0; j < kProjDim; ++j) ent.p_last[j] = p_last[j];
+            ent.route_gen = static_cast<uint32_t>(row_gen_tok[row]);
+            ent.route_diag = rp.route_diag_flags;
         }
     }
 }

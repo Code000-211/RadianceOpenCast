@@ -240,6 +240,9 @@ OCAST_TRACK_INLINE DecodeTrackResult track_decode_sequence(
         // Keep seq_routed=0 and kPinFlagPrefillFresh until L22 route_prompt_kernel actually
         // commits routing (in case decode step 1 falls on a mixed step where L22 is unfused).
         res.prev_base = seq_gen_tok[sid];
+        if (res.prev_base > 0) {
+            base_pol.route_diag_flags |= kRouteDiagDeferredStep;
+        }
         for (int u = 0; u < n_slots; ++u) {
             const uint32_t sj = static_cast<uint32_t>(slots[u]);
             seq_routed[sj] = 0;
