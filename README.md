@@ -20,6 +20,12 @@ Standalone out-of-tree **OpenCAST v7.0** kernel plugins (`opencast.so` for `.oca
 | **Protocol v4 `.ocrv` + `live_ctrl_*.bin`** *(e.g. `nemochonk-nano-95b-v1-next`)* | **`opencast_tap.so`** | `./build/ocast-ttc-proxy --live-ctrl live_ctrl_03da00.bin --listen 127.0.0.1:8200 --backend 127.0.0.1:8098` |
 | **Classic `.ocast` v1/v2/v3** *(e.g. Qwen4, Gemma4, HY4)* | **`opencast.so`** | Embedded via `plugin-options.opencast.ttc-port: 8081` or `./build/ocast-ttc-proxy --bundle control-vector.ocast` |
 
+### Hopfield OOD behavior in `opencast_tap.so`
+
+With `router_mode = 3`, a pack OOD decision, an invalid projection, or energy `E >= hopfield_energy_thr` disables steering for that sequence until its next request. The energy threshold is active below `-1e-4`. For lower energies, the sigmoid scales each bank’s full target after blending, including base-only rows, B4 and B5. The EMA then mixes this target with the prior state. The saved base and existing EMA keep their scale. MetaHead changes interpolate from their base settings with the same confidence, which also scales absolute ablation, phase, PI and pulse targets. A missing prototype set also disables steering. A fixed request with `pin_exact_policy=true` and `allow_alpha_head=false` explicitly bypasses Hopfield routing.
+
+The tap defers early ablation until routing and disables the optional batch-wide MoE bias in this mode because one shared bias cannot exclude an individual sequence. During generation a rejected energy or drift check clears the current policy, including governors and EMA state. This stops further steering without undoing previous tokens or KV-cache changes. The proxy’s budget and early-exit options operate separately.
+
 ### Quickstart: Protocol v4 `.ocrv` + System-1 Proxy (`v7.0.0`, Zero Python)
 
 1. **Build `opencast_tap.so` (requires ROCm/HIP) and `ocast-ttc-proxy`, then install `opencast_tap.so` into your Radiance `kernels/` directory:**

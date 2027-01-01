@@ -203,6 +203,11 @@ if(OPENCAST_BUILD_TESTS)
   add_dependencies(ocast_plugin_test opencast)
   add_test(NAME ocast_plugin_test COMMAND ocast_plugin_test)
 
+  add_executable(ocast_dynamic_heads_test tests/ocast_dynamic_heads_test.cpp)
+  target_include_directories(ocast_dynamic_heads_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_compile_options(ocast_dynamic_heads_test PRIVATE -ffp-contract=off -Wall -Wextra)
+  add_test(NAME ocast_dynamic_heads_test COMMAND ocast_dynamic_heads_test)
+
   find_package(Python3 COMPONENTS Interpreter QUIET)
   if(Python3_Interpreter_FOUND)
     add_test(

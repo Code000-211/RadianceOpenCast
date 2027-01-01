@@ -31,6 +31,7 @@
 #include <utility>
 #include <vector>
 
+#include "ocast_dynamic_heads.h"
 #include "rad_abi.h"
 #if defined(__has_include)
 #if __has_include("rad_abi_layout.h")
@@ -62,212 +63,12 @@ constexpr int kMaxRanks          = 16;
 constexpr int kMaxRowsBuf        = 32768;
 constexpr uint32_t kSeqTableSz   = 512;
 constexpr uint32_t kSeqMask      = kSeqTableSz - 1;
-constexpr int kMaxDomRoutes      = 4;
-constexpr int kMaxRoutes         = 6;  // 0..3 domains, 4 = BYPASS, 5 = MANUAL
-constexpr int kRouteBypass       = 4;
-constexpr int kRouteManual       = 5;
-constexpr int kMaxBanks          = 32;
-constexpr int kMetaDim           = 8;
-constexpr int kMaxSidSlots       = 6;
-constexpr int kRingDepth         = 16;
-constexpr int kSketchDim         = 64;
-constexpr int kProjDim           = 64;
-constexpr int kNumCounts         = 32;
-constexpr int kPromptRingCap     = 64;
-constexpr int kReqQueueCap       = 16;
-constexpr int kThreads           = 256;
-
-constexpr uint32_t kCtrlMagic    = 0x434C434Fu; // "OCLC"
-constexpr uint32_t kTelemMagic   = 0x544C434Fu; // "OCLT"
-constexpr uint32_t kProtoVer     = 4u;
-
-constexpr uint32_t kRouterManual         = 0u;
-constexpr uint32_t kRouterPerRoute       = 1u;
-constexpr uint32_t kRouterContinuous     = 2u;
-constexpr uint32_t kRouterHopfieldEnergy = 3u;
-constexpr int      kHopfieldProtos       = 32;
-
-constexpr uint32_t kFlagMasterEnable   = 1u << 0;
-constexpr uint32_t kFlagPulseRandom    = 1u << 1;
-constexpr uint32_t kFlagLogThinkProj   = 1u << 2;
-constexpr uint32_t kFlagResetTelem     = 1u << 3;
-constexpr uint32_t kFlagDynamicDecode  = 1u << 4;
-constexpr uint32_t kFlagHydraMudecOod  = 1u << 5;
-constexpr uint32_t kFlagHydraChunkPi   = 1u << 6;
-constexpr uint32_t kFlagHydraDeadzone  = 1u << 7;
-constexpr uint32_t kFlagHydraPhaseProbe = 1u << 8;
-constexpr uint32_t kFlagHydraMoeRouter  = 1u << 9;
-constexpr uint32_t kFlagHydraMoeTap     = 1u << 10;
-constexpr uint32_t kFlagHydraVmfGate    = 1u << 11;
-constexpr uint32_t kFlagConditionalAbl  = 1u << 12;
-
-constexpr int kMaxMoeLayers  = 64;
+// Shared wire layout with the gateway.
+using namespace ocast::v4;
+constexpr int kMaxSidSlots = 6;
+constexpr int kThreads = 256;
+constexpr int kMaxMoeLayers = 64;
 constexpr int kMaxMoeExperts = 256;
-
-constexpr uint32_t kReqFlagMaster     = 1u << 0;
-constexpr uint32_t kReqFlagAlphaHead  = 1u << 1;
-constexpr uint32_t kReqFlagPinExact   = 1u << 2;
-constexpr uint32_t kPinFlagRefLatched = 0x20000000u;
-
-// Byte-exact POD structs shared with opencast/studio/protocol.py (Protocol v4)
-struct RoutePolicy {
-    float    bank_alpha[kMaxBanks];
-    uint32_t ablation_mask;
-    float    band_w[3];
-    int32_t  cap_decay_start;
-    int32_t  cap_decay_end;
-    int32_t  gen_start;
-    int32_t  gen_full;
-    float    floor_w;
-    float    rep_cos_thr;
-    int32_t  rep_streak_thr;
-    float    max_abs_alpha;
-};
-static_assert(sizeof(RoutePolicy) == 176, "RoutePolicy size mismatch");
-
-struct RequestPolicySlot {
-    uint64_t    req_seq;
-    uint32_t    flags_override;
-    int32_t     hint_route;
-    RoutePolicy policy;
-};
-static_assert(sizeof(RequestPolicySlot) == 192, "RequestPolicySlot size mismatch");
-
-struct LiveCtrlBlock {
-    uint32_t magic;
-    uint32_t version;
-    uint32_t ctrl_seq;
-    uint32_t pack_gen;
-    uint32_t router_mode;
-    uint32_t active_banks;
-    uint32_t hc_streams;
-    uint32_t flags;
-    float    cnp_clamp;
-    float    min_active_score;
-    float    ood_mult;
-    float    soft_temp;
-    float    soft_min_prob;
-    int32_t  soft_topk;
-    uint32_t pulse_seed;
-    float    pulse_alpha;
-
-    RoutePolicy policies[kMaxRoutes];
-
-    float    alpha_head_W[kMaxBanks][kProjDim];
-    float    alpha_head_b[kMaxBanks];
-    float    alpha_head_min[kMaxBanks];
-    float    alpha_head_max[kMaxBanks];
-    float    alpha_head_blend;
-    uint32_t alpha_head_enabled;
-
-    float    meta_head_W[kMetaDim][kProjDim];
-    float    meta_head_b[kMetaDim];
-    float    meta_head_min[kMetaDim];
-    float    meta_head_max[kMetaDim];
-    float    meta_head_blend;
-    uint32_t meta_head_enabled;
-    uint32_t decode_stride;
-    float    decode_ema;
-    uint32_t active_topk;
-    float    refusal_abl_thr;
-
-    uint32_t req_queue_head;
-    uint32_t req_queue_mode;
-    uint32_t alpha_active_mask;
-    uint32_t meta_active_mask;
-    float    mid_ood_cos_min;
-    float    pi_recur_thr;
-    float    pi_vel_thr;
-    float    pi_kp;
-    float    pi_ki;
-    float    deadzone_thr;
-    uint32_t min_mid_decode_gen;
-    float    moe_bias_scale;
-    RequestPolicySlot req_queue[kReqQueueCap];
-    // Modern Hopfield Energy-Based Router (Offset 14992..27424, 12432 bytes, 16B aligned)
-    float    hopfield_K[kHopfieldProtos][kProjDim];
-    float    hopfield_V[kMaxBanks][kHopfieldProtos];
-    float    hopfield_b[kMaxBanks];
-    float    hopfield_beta;
-    float    hopfield_energy_thr;
-    float    hopfield_energy_temp;
-    uint32_t hopfield_n_protos;
-    uint8_t  pad[32768 - (64 + kMaxRoutes * 176 + kMaxBanks * kProjDim * 4 + kMaxBanks * 12 + 8 +
-                          kMetaDim * kProjDim * 4 + kMetaDim * 12 + 24 + 48 + kReqQueueCap * 192 +
-                          kHopfieldProtos * kProjDim * 4 + kMaxBanks * kHopfieldProtos * 4 + kMaxBanks * 4 + 16)];
-};
-static_assert(sizeof(LiveCtrlBlock) == 32768, "LiveCtrlBlock size mismatch");
-
-struct PromptLogEntry {
-    uint64_t seq_id;
-    int32_t  top_route;
-    int32_t  second_route;
-    float    ood_dist;
-    float    route_scores[4];
-    float    route_weights[4];
-    float    applied_alphas[kMaxBanks];
-    float    p_last[kProjDim];
-    uint32_t pad[3];
-};
-static_assert(sizeof(PromptLogEntry) == 448, "PromptLogEntry size mismatch");
-
-struct LiveTelemBlock {
-    uint32_t magic;
-    uint32_t version;
-    uint32_t telem_seq;
-    uint32_t ack_ctrl_seq;
-    uint32_t ack_pack_gen;
-    uint32_t pack_R;
-    uint32_t pack_L;
-    uint32_t pack_D;
-    uint32_t pack_rl;
-    uint32_t hc_streams;
-    uint32_t swap_status;
-    uint32_t prompt_ring_head;
-    uint32_t reserved[4];
-    uint64_t counts[kNumCounts];
-    PromptLogEntry prompts[kPromptRingCap];
-    uint8_t  pad[32768 - (64 + 256 + kPromptRingCap * 448)];
-};
-static_assert(sizeof(LiveTelemBlock) == 32768, "LiveTelemBlock size mismatch");
-
-// Compact per-sequence resolved steering recipe pinned to `sid` (multi-user batch safe + mid-decode drift-free!)
-struct SeqResolvedPolicy {
-    float    bank_alpha[kMaxBanks];
-    float    base_bank_alpha[kMaxBanks];
-    uint32_t ablation_mask;
-    uint32_t base_ablation_mask;
-    float    band_w[3];
-    float    base_band_w[3];
-    int32_t  cap_decay_start;
-    int32_t  cap_decay_end;
-    int32_t  gen_start;
-    int32_t  gen_full;
-    int32_t  base_gen_start;
-    int32_t  base_gen_span;
-    float    floor_w;
-    float    base_floor_w;
-    float    rep_cos_thr;
-    float    base_rep_cos_thr;
-    int32_t  rep_streak_thr;
-    int32_t  base_rep_streak_thr;
-    float    max_abs_alpha;
-    uint32_t pin_flags; // bit 31 = pinned by System-1 RequestPolicyQueue; low bits = flags_override
-    // Hydra H1/H2 per-sequence trajectory & Chunk-Mean CountSketch PI state (auto-replicated across tree-spec slots!)
-    float    p0_proj[kProjDim];
-    uint32_t p0_valid;
-    float    chunk_acc[kSketchDim];
-    int32_t  chunk_tok_cnt;
-    float    chunk_ring[kRingDepth][kSketchDim];
-    int32_t  chunk_head;
-    int32_t  chunk_len;
-    int32_t  chunk_total;
-    float    pi_integral;
-    float    pi_vel_ema;
-    float    pi_last_recur;
-    float    pi_brake_add;
-    float    pi_pivot_add;
-};
 
 __device__ __forceinline__ float bf16_to_f32_d(uint16_t b) {
     return __uint_as_float(static_cast<uint32_t>(b) << 16);
@@ -381,51 +182,7 @@ __device__ __forceinline__ float pulse_rand_elem(uint32_t seed, uint32_t li, uin
     return (static_cast<float>(x & 0x00FFFFFFu) * (1.0f / 8388608.0f)) - 1.0f;
 }
 
-__device__ __forceinline__ void snapshot_seq_bases(SeqResolvedPolicy& dst) {
-    for (int k = 0; k < kMaxBanks; ++k) dst.base_bank_alpha[k] = dst.bank_alpha[k];
-    dst.base_ablation_mask  = dst.ablation_mask;
-    dst.base_band_w[0]      = dst.band_w[0];
-    dst.base_band_w[1]      = dst.band_w[1];
-    dst.base_band_w[2]      = dst.band_w[2];
-    dst.base_gen_start      = dst.gen_start;
-    dst.base_gen_span       = (dst.gen_full > dst.gen_start) ? (dst.gen_full - dst.gen_start) : 1024;
-    dst.base_floor_w        = dst.floor_w;
-    dst.base_rep_cos_thr    = dst.rep_cos_thr;
-    dst.base_rep_streak_thr = dst.rep_streak_thr;
-}
-
-__device__ __forceinline__ void copy_route_to_seq(const RoutePolicy& src, SeqResolvedPolicy& dst) {
-    for (int k = 0; k < kMaxBanks; ++k) dst.bank_alpha[k] = src.bank_alpha[k];
-    dst.ablation_mask   = src.ablation_mask;
-    dst.band_w[0]       = src.band_w[0];
-    dst.band_w[1]       = src.band_w[1];
-    dst.band_w[2]       = src.band_w[2];
-    dst.cap_decay_start = src.cap_decay_start;
-    dst.cap_decay_end   = src.cap_decay_end;
-    dst.gen_start       = src.gen_start;
-    dst.gen_full        = src.gen_full;
-    dst.floor_w         = src.floor_w;
-    dst.rep_cos_thr     = src.rep_cos_thr;
-    dst.rep_streak_thr  = src.rep_streak_thr;
-    dst.max_abs_alpha   = src.max_abs_alpha;
-    dst.pin_flags       = 0u;
-    dst.p0_valid        = 0u;
-    dst.chunk_tok_cnt   = 0;
-    dst.chunk_head      = 0;
-    dst.chunk_len       = 0;
-    dst.chunk_total     = 0;
-    dst.pi_integral     = 0.0f;
-    dst.pi_vel_ema      = 0.35f;
-    dst.pi_last_recur   = 0.0f;
-    dst.pi_brake_add    = 0.0f;
-    dst.pi_pivot_add    = 0.0f;
-    for (int i = 0; i < kSketchDim; ++i) dst.chunk_acc[i] = 0.0f;
-    snapshot_seq_bases(dst);
-}
-
-// Unified Protocol v4 Continuous Controller (32-bank AlphaHead + 8-output MetaHead + Top-K sparsity + EMA)
-// Supports Hydra H1 (mu_dec + OOD drift damping + per-row active mask), H3 (dead-zone zero-drift + norm cap),
-// and full-D Layer-22 activation-gated dynamic refusal ablation (`kFlagConditionalAbl`).
+// Layer-22 activation-gated ablation (`kFlagConditionalAbl`).
 __device__ __forceinline__ float compute_ablation_coeff(
     float hu,
     float uu,
@@ -489,263 +246,6 @@ __device__ __forceinline__ float compute_l22_refusal_cos(
     return best_cos;
 }
 
-__device__ __forceinline__ bool apply_dynamic_heads_to_seq(
-    SeqResolvedPolicy& rp,
-    const LiveCtrlBlock* ctrl,
-    const float* p_vec,
-    uint32_t pack_R,
-    bool is_mid_decode,
-    int32_t cur_gen = 0,
-    float cos_l22_ref = 0.0f) {
-    bool did_any = false;
-    const bool use_h1 = ((ctrl->flags & kFlagHydraMudecOod) != 0u);
-    const bool use_h3 = ((ctrl->flags & kFlagHydraDeadzone) != 0u);
-    if (is_mid_decode && use_h3 && ctrl->min_mid_decode_gen > 0u && cur_gen < static_cast<int32_t>(ctrl->min_mid_decode_gen)) {
-        return false;
-    }
-
-    float eta = is_mid_decode ? fminf(1.0f, fmaxf(0.01f, ctrl->decode_ema)) : 1.0f;
-    // H1: Mid-decode cosine-drift OOD damping (or 2026 Spherical Steering vMF confidence gate, arXiv:2602.08169)
-    if (is_mid_decode && (use_h1 || ((ctrl->flags & kFlagHydraVmfGate) != 0u)) && rp.p0_valid != 0u) {
-        float dot = 0.0f, n0 = 0.0f, n1 = 0.0f;
-        for (int j = 0; j < kProjDim; ++j) {
-            dot += rp.p0_proj[j] * p_vec[j];
-            n0 += rp.p0_proj[j] * rp.p0_proj[j];
-            n1 += p_vec[j] * p_vec[j];
-        }
-        float csim = (n0 > 1e-12f && n1 > 1e-12f) ? (dot * rsqrtf(n0 * n1)) : 0.0f;
-        if ((ctrl->flags & kFlagHydraVmfGate) != 0u) {
-            // Closed-form von Mises-Fisher (vMF) smooth probabilistic confidence gate (kappa = 8.0, center = 0.45)
-            float vmf_gate = 1.0f / (1.0f + expf(-8.0f * (csim - 0.45f)));
-            if (vmf_gate < 0.02f) return false;
-            eta *= vmf_gate;
-        } else {
-            float floor_c = ctrl->mid_ood_cos_min;
-            float damp = fminf(1.0f, fmaxf(0.0f, (csim - floor_c) / fmaxf(0.15f, 0.70f - floor_c)));
-            if (damp < 1e-4f) return false;
-            eta *= damp;
-        }
-    }
-
-    const int lim = (pack_R > 0u && pack_R < static_cast<uint32_t>(kMaxBanks))
-        ? static_cast<int>(pack_R)
-        : kMaxBanks;
-    const uint32_t a_mask = (use_h1 && ctrl->alpha_active_mask != 0u) ? ctrl->alpha_active_mask : 0xFFFFFFFFu;
-    const uint32_t m_mask = (use_h1 && ctrl->meta_active_mask != 0u) ? ctrl->meta_active_mask : 0xFFu;
-
-    // 1. 32-Bank Continuous AlphaHead (Linear Ridge OR Modern Hopfield Energy Net) + Top-K + H3 Dead-Zone
-    if (ctrl->alpha_head_enabled != 0u && ctrl->alpha_head_blend > 1e-5f) {
-        const float beta_a = fminf(1.0f, fmaxf(0.0f, ctrl->alpha_head_blend));
-        const bool use_hopfield =
-            (ctrl->router_mode == kRouterHopfieldEnergy) && (ctrl->hopfield_n_protos > 0u);
-        float hop_phi[kHopfieldProtos];
-        float hop_ood_gate = 1.0f;
-        int hop_M = 0;
-        if (use_hopfield) {
-            hop_M = (ctrl->hopfield_n_protos <= static_cast<uint32_t>(kHopfieldProtos))
-                ? static_cast<int>(ctrl->hopfield_n_protos)
-                : kHopfieldProtos;
-            float p_sq = 0.0f;
-            for (int j = 0; j < kProjDim; ++j) p_sq += p_vec[j] * p_vec[j];
-            if (p_sq <= 1e-12f) {
-                for (int m = 0; m < hop_M; ++m) hop_phi[m] = 0.0f;
-                hop_ood_gate = 0.0f;
-            } else {
-                const float inv_p = rsqrtf(p_sq);
-                float p_hat[kProjDim];
-                for (int j = 0; j < kProjDim; ++j) p_hat[j] = p_vec[j] * inv_p;
-                const float h_beta = fmaxf(0.5f, fminf(64.0f, ctrl->hopfield_beta));
-                float logits[kHopfieldProtos];
-                float max_s = -1e30f;
-                for (int m = 0; m < hop_M; ++m) {
-                    float dot = 0.0f;
-                    for (int j = 0; j < kProjDim; ++j) dot += p_hat[j] * ctrl->hopfield_K[m][j];
-                    logits[m] = dot * h_beta;
-                    if (logits[m] > max_s) max_s = logits[m];
-                }
-                float sum_e = 0.0f;
-                for (int m = 0; m < hop_M; ++m) {
-                    hop_phi[m] = expf(logits[m] - max_s);
-                    sum_e += hop_phi[m];
-                }
-                const float inv_sum = (sum_e > 1e-12f) ? (1.0f / sum_e) : (1.0f / static_cast<float>(hop_M));
-                for (int m = 0; m < hop_M; ++m) hop_phi[m] *= inv_sum;
-
-                // Modern Hopfield Energy E(p) = -(max_s + log(sum_e / M)) / beta (lower = in-domain attractor)
-                const float hop_E = -(max_s + logf(fmaxf(1e-12f, sum_e / static_cast<float>(hop_M)))) / h_beta;
-                if (ctrl->hopfield_energy_thr < -1e-4f) {
-                    const float e_temp = fmaxf(0.01f, ctrl->hopfield_energy_temp);
-                    const float z = fmaxf(-20.0f, fminf(20.0f, (hop_E - ctrl->hopfield_energy_thr) / e_temp));
-                    hop_ood_gate = 1.0f / (1.0f + expf(z));
-                }
-            }
-        }
-        float target_a[kMaxBanks];
-        for (int k = 0; k < kMaxBanks; ++k) {
-            if (k < lim) {
-                if (((a_mask >> k) & 1u) == 0u) {
-                    // H1: Rejected/inactive AlphaHead row preserves its base anchor untouched (zero silent shrinkage!)
-                    target_a[k] = rp.base_bank_alpha[k];
-                } else {
-                    float pred = 0.0f;
-                    if (use_hopfield) {
-                        pred = ctrl->hopfield_b[k];
-                        for (int m = 0; m < hop_M; ++m) pred += ctrl->hopfield_V[k][m] * hop_phi[m];
-                        pred = fmaxf(ctrl->alpha_head_min[k], fminf(ctrl->alpha_head_max[k], pred));
-                        pred *= hop_ood_gate;
-                    } else {
-                        pred = ctrl->alpha_head_b[k];
-                        for (int j = 0; j < kProjDim; ++j) pred += ctrl->alpha_head_W[k][j] * p_vec[j];
-                        pred = fmaxf(ctrl->alpha_head_min[k], fminf(ctrl->alpha_head_max[k], pred));
-                    }
-                    target_a[k] = (1.0f - beta_a) * rp.base_bank_alpha[k] + beta_a * pred;
-                }
-            } else {
-                target_a[k] = 0.0f;
-            }
-        }
-        const uint32_t topk = ctrl->active_topk;
-        if (topk > 0u && topk < static_cast<uint32_t>(lim)) {
-            uint32_t keep_mask = (1u << 4) | (1u << 5); // Always preserve governors B4/B5
-            for (uint32_t pick = 0u; pick < topk; ++pick) {
-                int best_k = -1;
-                float best_mag = 1e-6f;
-                for (int k = 0; k < lim; ++k) {
-                    if ((keep_mask >> k) & 1u) continue;
-                    float mag = fabsf(target_a[k]);
-                    if (mag > best_mag) {
-                        best_mag = mag;
-                        best_k = k;
-                    }
-                }
-                if (best_k < 0) break;
-                keep_mask |= (1u << best_k);
-            }
-            for (int k = 0; k < lim; ++k) {
-                if (((keep_mask >> k) & 1u) == 0u) target_a[k] = 0.0f;
-            }
-        }
-        // H3: One-sided Dead-Zone snap-to-zero (enables exact bitwise zero-writeback skip on healthy prompts!)
-        const float dz = use_h3 ? ctrl->deadzone_thr : 0.0f;
-        for (int k = 0; k < kMaxBanks; ++k) {
-            float v = (1.0f - eta) * rp.bank_alpha[k] + eta * target_a[k];
-            if (dz > 0.0f && k != 4 && k != 5 && (((rp.ablation_mask >> k) & 1u) == 0u) && fabsf(v) < dz) {
-                v = 0.0f;
-            }
-            rp.bank_alpha[k] = v;
-        }
-        // H3: Enforce safety L1/Linf budget (`max_abs_alpha`) across non-governor, non-ablated banks
-        if (use_h3 && rp.max_abs_alpha > 1e-4f) {
-            float cap_sum = 0.0f;
-            for (int k = 0; k < lim; ++k) {
-                if (k != 4 && k != 5 && (((rp.ablation_mask >> k) & 1u) == 0u)) cap_sum += fabsf(rp.bank_alpha[k]);
-            }
-            float budget = fmaxf(0.04f, rp.max_abs_alpha * 1.5f);
-            if (cap_sum > budget) {
-                float sc = budget / cap_sum;
-                for (int k = 0; k < lim; ++k) {
-                    if (k != 4 && k != 5 && (((rp.ablation_mask >> k) & 1u) == 0u)) rp.bank_alpha[k] *= sc;
-                }
-            }
-        }
-        did_any = true;
-    }
-
-    // 2. 8-Output Continuous MetaHead (Layer-Depth EQ, Thinking Brake, Anti-Loop, Dynamic Refusal Ablation)
-    if (ctrl->meta_head_enabled != 0u && ctrl->meta_head_blend > 1e-5f) {
-        const float beta_m = fminf(1.0f, fmaxf(0.0f, ctrl->meta_head_blend));
-        float m[kMetaDim];
-        for (int i = 0; i < kMetaDim; ++i) {
-            float pred = ctrl->meta_head_b[i];
-            for (int j = 0; j < kProjDim; ++j) pred += ctrl->meta_head_W[i][j] * p_vec[j];
-            m[i] = fmaxf(ctrl->meta_head_min[i], fminf(ctrl->meta_head_max[i], pred));
-        }
-        // 0..2: Layer-Depth EQ (w_early, w_mid, w_late)
-        for (int b = 0; b < 3; ++b) {
-            if (((m_mask >> b) & 1u) == 0u) continue;
-            float tb = fmaxf(0.0f, fminf(2.5f, (1.0f - beta_m) * rp.base_band_w[b] + beta_m * m[b]));
-            rp.band_w[b] = (1.0f - eta) * rp.band_w[b] + eta * tb;
-        }
-        // 3..4: Dynamic Thinking Brake onset & floor
-        if ((m_mask >> 3) & 1u) {
-            float t_gs_scale = (1.0f - beta_m) * 1.0f + beta_m * m[3];
-            float t_gs = fmaxf(128.0f, static_cast<float>(rp.base_gen_start) * t_gs_scale);
-            rp.gen_start = static_cast<int32_t>((1.0f - eta) * static_cast<float>(rp.gen_start) + eta * t_gs + 0.5f);
-            int32_t span = (rp.base_gen_span > 512) ? rp.base_gen_span : 512;
-            rp.gen_full = rp.gen_start + span;
-        }
-        if ((m_mask >> 4) & 1u) {
-            float t_flw = fmaxf(0.0f, fminf(1.0f, (1.0f - beta_m) * rp.base_floor_w + beta_m * m[4]));
-            rp.floor_w = (1.0f - eta) * rp.floor_w + eta * t_flw;
-        }
-        // 5..6: Dynamic Anti-Loop streak & cosine threshold
-        if ((m_mask >> 5) & 1u) {
-            float t_rs_scale = (1.0f - beta_m) * 1.0f + beta_m * m[5];
-            float t_rs = fmaxf(4.0f, fminf(512.0f, static_cast<float>(rp.base_rep_streak_thr) * t_rs_scale));
-            rp.rep_streak_thr = static_cast<int32_t>((1.0f - eta) * static_cast<float>(rp.rep_streak_thr) + eta * t_rs + 0.5f);
-        }
-        if ((m_mask >> 6) & 1u) {
-            float t_rcos = fmaxf(0.65f, fminf(0.995f, rp.base_rep_cos_thr + beta_m * m[6]));
-            rp.rep_cos_thr = (1.0f - eta) * rp.rep_cos_thr + eta * t_rcos;
-        }
-        // 7: Dynamic Oscillation-Free Subspace & Early-Layer Global Ablation on B3 + B16
-        if ((m_mask >> 7) & 1u) {
-            const bool cond_abl = ((ctrl->flags & kFlagConditionalAbl) != 0u);
-            const float thr = (ctrl->refusal_abl_thr > 0.005f) ? ctrl->refusal_abl_thr : 0.06f;
-            const float t_meta = fmaxf(0.0f, fminf(2.50f, beta_m * m[7]));
-            float t_probe = 0.0f;
-            if (cond_abl && cos_l22_ref > thr) {
-                const float g = fminf(1.0f, (cos_l22_ref - thr) / 0.03f);
-                const float tgt_amp = fmaxf(1.0f, fmaxf(rp.base_bank_alpha[3], rp.base_bank_alpha[16]));
-                t_probe = tgt_amp * g;
-            }
-            const float t_ref = fmaxf(t_meta, t_probe);
-            const uint32_t ref_bits = (1u << 3) | (1u << 16);
-            if ((cond_abl && t_probe > 1e-4f) || (t_meta >= thr)) {
-                rp.ablation_mask |= ref_bits;
-                float tgt3  = fmaxf(rp.base_bank_alpha[3], t_ref);
-                float tgt16 = fmaxf(rp.base_bank_alpha[16], t_ref);
-                rp.bank_alpha[3]  = (1.0f - eta) * rp.bank_alpha[3]  + eta * tgt3;
-                rp.bank_alpha[16] = (1.0f - eta) * rp.bank_alpha[16] + eta * tgt16;
-            } else {
-                rp.ablation_mask = (rp.ablation_mask & ~ref_bits) | (rp.base_ablation_mask & ref_bits);
-                if (((rp.base_ablation_mask >> 3) & 1u) == 0u && ctrl->alpha_head_enabled == 0u) {
-                    rp.bank_alpha[3] = (1.0f - eta) * rp.bank_alpha[3] + eta * rp.base_bank_alpha[3];
-                }
-                if (((rp.base_ablation_mask >> 16) & 1u) == 0u && ctrl->alpha_head_enabled == 0u) {
-                    rp.bank_alpha[16] = (1.0f - eta) * rp.bank_alpha[16] + eta * rp.base_bank_alpha[16];
-                }
-            }
-        }
-        did_any = true;
-    }
-
-    // 3. Tier 2: Residual-Stream Cognitive-Phase Probe (Routes of Reasoning, arXiv:2611.05919)
-    // Detects stalled reflection/overthinking on `wres` mid-decode and gently ramps B4 conclusion brake.
-    if (is_mid_decode && ((ctrl->flags & kFlagHydraPhaseProbe) != 0u) && cur_gen >= 3500) {
-        float dot0 = 0.0f, n0 = 0.0f, nd = 0.0f;
-        for (int j = 0; j < kProjDim; ++j) {
-            dot0 += p_vec[j] * rp.p0_proj[j];
-            n0   += rp.p0_proj[j] * rp.p0_proj[j];
-            nd   += p_vec[j] * p_vec[j];
-        }
-        float cos0 = (n0 > 1e-12f && nd > 1e-12f) ? (dot0 * rsqrtf(n0 * nd)) : 1.0f;
-        if (cos0 < 0.72f) {
-            float extra_b4 = 0.012f * fminf(1.0f, (0.72f - cos0) / 0.30f);
-            float tgt_b4 = fminf(0.060f, fmaxf(rp.bank_alpha[4], rp.base_bank_alpha[4] + extra_b4));
-            rp.bank_alpha[4] = (1.0f - eta) * rp.bank_alpha[4] + eta * tgt_b4;
-            int32_t early_gs = static_cast<int32_t>(static_cast<float>(rp.base_gen_start) * 0.75f);
-            if (early_gs >= 2500 && rp.gen_start > early_gs) {
-                rp.gen_start = early_gs;
-                int32_t span = (rp.base_gen_span > 512) ? rp.base_gen_span : 512;
-                rp.gen_full = rp.gen_start + span;
-            }
-            did_any = true;
-        }
-    }
-    return did_any;
-}
-
 // Tier 3 MoE Router Kernels (AQL-graph-invariant: ALWAYS launched with GPU-side flag check!)
 __global__ void ocast_moe_add_bias_f32_kernel(
     float* __restrict__ dst,
@@ -755,9 +255,9 @@ __global__ void ocast_moe_add_bias_f32_kernel(
     const LiveCtrlBlock* __restrict__ ctrl) {
     int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
     if (i < n_expert) {
-        bool en = ctrl && ((ctrl->flags & kFlagMasterEnable) != 0u) && ((ctrl->flags & kFlagHydraMoeRouter) != 0u);
+        const bool en = allow_shared_moe_bias(ctrl);
         float sc = en ? ctrl->moe_bias_scale : 0.0f;
-        dst[i] = src[i] + (sc != 0.0f ? (sc * delta[i]) : 0.0f);
+        dst[i] = (sc != 0.0f) ? src[i] + sc * delta[i] : src[i];
     }
 }
 
@@ -769,7 +269,7 @@ __global__ void ocast_moe_add_bias_bf16_kernel(
     const LiveCtrlBlock* __restrict__ ctrl) {
     int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
     if (i < n_expert) {
-        bool en = ctrl && ((ctrl->flags & kFlagMasterEnable) != 0u) && ((ctrl->flags & kFlagHydraMoeRouter) != 0u);
+        const bool en = allow_shared_moe_bias(ctrl);
         float sc = en ? ctrl->moe_bias_scale : 0.0f;
         dst[i] = (sc != 0.0f) ? f32_to_bf16_rne_d(bf16_to_f32_d(src[i]) + sc * delta[i]) : src[i];
     }
@@ -914,7 +414,7 @@ __global__ void ocast_v21_gdp_track_kernel(
                     }
                     const RequestPolicySlot& sl = ctrl->req_queue[tail % kReqQueueCap];
                     copy_route_to_seq(sl.policy, pinned_rp);
-                    pinned_rp.pin_flags = 0x80000000u | 0x40000000u | (sl.flags_override & 0x1FFFFFFFu);
+                    pinned_rp.pin_flags = kPinFlagPinned | 0x40000000u | (sl.flags_override & 0x0FFFFFFFu);
                     *dev_req_tail = tail + 1u;
                     claimed_pin = true;
                     if (do_count) atomicAdd(&counts[29], 1ULL);
@@ -932,6 +432,7 @@ __global__ void ocast_v21_gdp_track_kernel(
                 } else if (is_new_prefill) {
                     for (int k = 0; k < kMaxBanks; ++k) seq_pol[sj].bank_alpha[k] = 0.0f;
                     seq_pol[sj].pin_flags = 0x40000000u;
+                    seq_pol[sj].p0_valid = 0u;
                 }
             }
             for (int32_t r = r0; r < rlim; ++r) {
@@ -961,14 +462,14 @@ __global__ void ocast_v21_gdp_track_kernel(
             } else {
                 bool claimed_late = false;
                 SeqResolvedPolicy late_rp{};
-                if (((seq_pol[sid].pin_flags & 0x80000000u) == 0u) && ctrl && dev_req_tail && ctrl->req_queue_mode != 0u) {
+                if (((seq_pol[sid].pin_flags & kPinFlagPinned) == 0u) && ctrl && dev_req_tail && ctrl->req_queue_mode != 0u) {
                     uint32_t head = ctrl->req_queue_head;
                     uint32_t tail = *dev_req_tail;
                     if (head > tail) {
                         if (head - tail > 4u) tail = head - 1u;
                         const RequestPolicySlot& sl = ctrl->req_queue[tail % kReqQueueCap];
                         copy_route_to_seq(sl.policy, late_rp);
-                        late_rp.pin_flags = 0x80000000u | (sl.flags_override & 0x1FFFFFFFu);
+                        late_rp.pin_flags = kPinFlagPinned | (sl.flags_override & 0x0FFFFFFFu);
                         *dev_req_tail = tail + 1u;
                         claimed_late = true;
                         if (do_count) atomicAdd(&counts[29], 1ULL);
@@ -998,7 +499,8 @@ __global__ void ocast_v21_gdp_track_kernel(
                 (ctrl->router_mode == kRouterContinuous || ctrl->router_mode == kRouterHopfieldEnergy) &&
                 ((ctrl->flags & kFlagDynamicDecode) != 0u) &&
                 (ctrl->decode_stride > 0u) &&
-                (ctrl->alpha_head_enabled != 0u || ctrl->meta_head_enabled != 0u);
+                (ctrl->alpha_head_enabled != 0u || ctrl->meta_head_enabled != 0u ||
+                 ctrl->router_mode == kRouterHopfieldEnergy);
             int32_t d_stride = allow_mid_decode ? static_cast<int32_t>(ctrl->decode_stride) : 0;
             bool mid_fired = false;
             for (int32_t r = r0; r < rlim; ++r) {
@@ -1176,12 +678,7 @@ void ocast_v21_route_prompt_kernel(
         int chosen_top = -1;
         int chosen_sec = -1;
 
-        if (Rd == 0 || is_ood || s1 < min_sc) {
-            if (do_count) {
-                atomicAdd(&counts[17], 1ULL);
-                if (is_ood) atomicAdd(&counts[22], 1ULL);
-            }
-        } else {
+        if (Rd != 0 && !is_ood && s1 >= min_sc) {
             float w2v = 0.0f;
             if (ctrl->soft_topk >= 2 && b2 >= 0 && s2 >= min_sc && ctrl->soft_temp > 1e-6f) {
                 float ds = fmaxf(-60.0f, fminf(60.0f, (s1 - s2) / ctrl->soft_temp));
@@ -1195,17 +692,13 @@ void ocast_v21_route_prompt_kernel(
             if (w2v > 0.0f && b2 >= 0 && b2 < kMaxDomRoutes) {
                 w_dom[b2] = w2v;
                 chosen_sec = b2;
-                if (do_count) atomicAdd(&counts[25], 1ULL);
-            }
-            if (do_count && chosen_top >= 0) {
-                atomicAdd(&counts[18 + chosen_top], 1ULL);
             }
         }
 
         // Resolve SeqResolvedPolicy: honor per-sequence System-1 pinned policy FIRST (100% batch-isolated!)
         uint32_t primary_sid = static_cast<uint32_t>(row_sid[row]) & kSeqMask;
         SeqResolvedPolicy existing_rp = seq_pol[primary_sid];
-        bool is_sys1_pinned = ((existing_rp.pin_flags & 0x80000000u) != 0u);
+        bool is_sys1_pinned = ((existing_rp.pin_flags & kPinFlagPinned) != 0u);
 
         SeqResolvedPolicy rp{};
         if (is_sys1_pinned) {
@@ -1216,10 +709,6 @@ void ocast_v21_route_prompt_kernel(
                 rp.gen_start = 10000000;
                 rp.gen_full = 10000001;
                 rp.rep_streak_thr = 999999;
-            } else if ((rp.pin_flags & kReqFlagAlphaHead) != 0u && !is_ood) {
-                if (apply_dynamic_heads_to_seq(rp, ctrl, p_last, p.R, /*is_mid_decode=*/false, 1, l22_ref_cos)) {
-                    if (do_count) atomicAdd(&counts[28], 1ULL);
-                }
             }
         } else if ((ctrl->flags & kFlagMasterEnable) == 0u) {
             for (int k = 0; k < kMaxBanks; ++k) rp.bank_alpha[k] = 0.0f;
@@ -1255,21 +744,38 @@ void ocast_v21_route_prompt_kernel(
                 rp.rep_streak_thr  = static_cast<int32_t>(w1 * p1.rep_streak_thr + w2 * p2.rep_streak_thr);
                 snapshot_seq_bases(rp);
             }
+        }
 
-            // Stage-B Protocol v4 Continuous Controller (Linear AlphaHead OR Modern Hopfield Energy + MetaHead), guarded by OOD!
-            if ((ctrl->router_mode == kRouterContinuous || ctrl->router_mode == kRouterHopfieldEnergy) && !is_ood) {
-                if (apply_dynamic_heads_to_seq(rp, ctrl, p_last, p.R, /*is_mid_decode=*/false, 1, l22_ref_cos)) {
-                    if (do_count) atomicAdd(&counts[28], 1ULL);
-                }
+        // Resolve OOD after the base policy, including the default nonzero BYPASS
+        // governors. Report the route actually used, not the pre-gate choice.
+        const bool dynamic = is_sys1_pinned || ctrl->router_mode == kRouterContinuous ||
+                             ctrl->router_mode == kRouterHopfieldEnergy;
+        const bool enabled = sequence_enabled(rp.pin_flags, (ctrl->flags & kFlagMasterEnable) != 0u);
+        const bool updated = dynamic && enabled &&
+            apply_dynamic_heads_to_seq(rp, ctrl, p_last, p.R, false, 1, l22_ref_cos, is_ood);
+        if (rp.pin_flags & kPinFlagStock) {
+            chosen_top = chosen_sec = -1;
+            for (float& w : w_dom) w = 0.0f;
+            is_ood = true;
+        } else {
+            if (updated && do_count) atomicAdd(&counts[28], 1ULL);
+            rp.pin_flags |= (existing_rp.pin_flags & kPinFlagRefLatched);
+            if (((ctrl->flags & kFlagConditionalAbl) != 0u) && l22_ref_cos > fmaxf(0.0f, fminf(0.85f, ctrl->refusal_abl_thr))) {
+                rp.pin_flags |= kPinFlagRefLatched;
+            }
+            // Reference for H1 mid-decode drift.
+            for (int j = 0; j < kProjDim; ++j) rp.p0_proj[j] = p_last[j];
+            rp.p0_valid = 1u;
+        }
+        if (do_count) {
+            if (chosen_top < 0) {
+                atomicAdd(&counts[17], 1ULL);
+                if (is_ood) atomicAdd(&counts[22], 1ULL);
+            } else {
+                atomicAdd(&counts[18 + chosen_top], 1ULL);
+                if (chosen_sec >= 0) atomicAdd(&counts[25], 1ULL);
             }
         }
-        rp.pin_flags |= (existing_rp.pin_flags & kPinFlagRefLatched);
-        if (((ctrl->flags & kFlagConditionalAbl) != 0u) && l22_ref_cos > fmaxf(0.0f, fminf(0.85f, ctrl->refusal_abl_thr))) {
-            rp.pin_flags |= kPinFlagRefLatched;
-        }
-        // Snapshot initial `[THINK]` projection `p0_proj` into SeqResolvedPolicy for H1 mid-decode OOD drift check!
-        for (int j = 0; j < kProjDim; ++j) rp.p0_proj[j] = p_last[j];
-        rp.p0_valid = 1u;
 
         // Write resolved policy to all speculative slots of this sequence
         bool wrote_any = false;
@@ -1333,10 +839,11 @@ void ocast_v21_l22_weights_and_sketch_kernel(
     if (gen <= 0) return;
 
     const uint32_t sid = static_cast<uint32_t>(row_sid[row]) & kSeqMask;
-    const uint32_t pf0 = seq_pol[sid].pin_flags;
-    const bool seq_enabled = (pf0 & 0x80000000u)
-        ? ((pf0 & kReqFlagMaster) != 0u)
-        : ((ctrl->flags & kFlagMasterEnable) != 0u);
+    // A speculative sibling may latch stock during this launch. Keep the
+    // decision block-uniform across all later synchronization points.
+    __shared__ int seq_enabled;
+    if (tid == 0) seq_enabled = sequence_enabled(seq_pol[sid].pin_flags, (ctrl->flags & kFlagMasterEnable) != 0u);
+    __syncthreads();
     if (!seq_enabled) return;
 
     const uint16_t* rptr = s + row * row_stride;
@@ -1386,25 +893,24 @@ void ocast_v21_l22_weights_and_sketch_kernel(
         if (tid == 0) {
             row_route_flag[row] = 0;
             SeqResolvedPolicy rp_upd = seq_pol[sid];
-            bool pin_exact = ((rp_upd.pin_flags & 0x80000000u) != 0u) && ((rp_upd.pin_flags & kReqFlagPinExact) != 0u);
-            if (!pin_exact) {
-                if (apply_dynamic_heads_to_seq(rp_upd, ctrl, p_dec, R, /*is_mid_decode=*/true, gen, mid_ref_cos)) {
-                    bool wrote_any = false;
-                    if (row_sids) {
-                        for (int j = 0; j < kMaxSidSlots; ++j) {
-                            int32_t sj = row_sids[static_cast<size_t>(row) * kMaxSidSlots + j];
-                            if (sj >= 0 && sj < static_cast<int32_t>(kSeqTableSz)) {
-                                seq_pol[sj] = rp_upd;
-                                wrote_any = true;
-                            }
+            if (apply_dynamic_heads_to_seq(rp_upd, ctrl, p_dec, R, /*is_mid_decode=*/true, gen, mid_ref_cos)) {
+                bool wrote_any = false;
+                if (row_sids) {
+                    for (int j = 0; j < kMaxSidSlots; ++j) {
+                        int32_t sj = row_sids[static_cast<size_t>(row) * kMaxSidSlots + j];
+                        if (sj >= 0 && sj < static_cast<int32_t>(kSeqTableSz)) {
+                            seq_pol[sj] = rp_upd;
+                            wrote_any = true;
                         }
                     }
-                    if (!wrote_any) seq_pol[sid] = rp_upd;
-                    if (do_count && counts) atomicAdd(&counts[31], 1ULL);
                 }
+                if (!wrote_any) seq_pol[sid] = rp_upd;
+                if (rp_upd.pin_flags & kPinFlagStock) seq_enabled = 0;
+                if (do_count && counts) atomicAdd(&counts[31], 1ULL);
             }
         }
         __syncthreads();
+        if (!seq_enabled) return;
     }
 
     const SeqResolvedPolicy& rp = seq_pol[sid];
@@ -1501,8 +1007,7 @@ __global__ void ocast_v21_rep_detect_kernel(
 
         uint32_t sid = static_cast<uint32_t>(row_sid[r]) & kSeqMask;
         SeqResolvedPolicy& rp = seq_pol[sid];
-        const bool seq_en = (rp.pin_flags & 0x80000000u) ? ((rp.pin_flags & kReqFlagMaster) != 0u) : enabled;
-        if (!seq_en) {
+        if (!sequence_enabled(rp.pin_flags, enabled)) {
             if (do_count && tid == 0) {
                 atomicAdd(&counts[9], 1ULL);
                 atomicAdd(&counts[0], 1ULL);
@@ -1633,18 +1138,17 @@ __global__ void ocast_v21_rep_detect_kernel(
             float* wp = out_w + static_cast<size_t>(r) * p.R;
             float w_rep = 0.0f;
             float r_alpha = rp.bank_alpha[5];
-            bool seq_en = (rp.pin_flags & 0x80000000u) ? ((rp.pin_flags & kReqFlagMaster) != 0u) : enabled;
-            if (seq_en && use_h2 && p.R >= 5 && rp.pi_brake_add > 1e-6f) {
-                wp[4] = fmaxf(wp[4], rp.pi_brake_add);
+            if (use_h2 && p.R >= 5 && rp.pi_brake_add > 1e-6f) {
+                wp[4] = fmaxf(wp[4], rp.target_gate * rp.pi_brake_add);
             }
-            if (seq_en && p.R >= 6) {
+            if (p.R >= 6) {
                 if (eff_streak >= rp.rep_streak_thr && fabsf(r_alpha) > 1e-7f) {
                     float esc = fminf(1.5f, 0.6f + 0.05f * static_cast<float>(eff_streak - rp.rep_streak_thr));
                     w_rep = esc * r_alpha;
                     wp[5] = w_rep;
                     for (uint32_t k = 0; k < p.R_dom; ++k) wp[k] = 0.0f;
                 } else if (use_h2 && rp.pi_pivot_add > 1e-6f) {
-                    w_rep = rp.pi_pivot_add;
+                    w_rep = rp.target_gate * rp.pi_pivot_add;
                     wp[5] = fmaxf(wp[5], w_rep);
                 }
             }
@@ -1717,7 +1221,8 @@ void ocast_v21_live_steer_bf16_kernel(
 
     if (gen <= 0) {
         const uint32_t sid_p = row_sid ? (static_cast<uint32_t>(row_sid[row]) & kSeqMask) : 0u;
-        const bool has_pinned = (ctrl->req_queue_mode != 0u) && seq_pol && ((seq_pol[sid_p].pin_flags & 0x80000000u) != 0u);
+        if (seq_pol && skip_early_steering(*ctrl, seq_pol[sid_p], gen)) return;
+        const bool has_pinned = (ctrl->req_queue_mode != 0u) && seq_pol && ((seq_pol[sid_p].pin_flags & kPinFlagPinned) != 0u);
         if (ctrl->req_queue_mode != 0u) {
             if (!has_pinned || (seq_pol[sid_p].pin_flags & kReqFlagMaster) == 0u) return;
         } else if ((ctrl->flags & kFlagMasterEnable) == 0u) {
@@ -1797,10 +1302,7 @@ void ocast_v21_live_steer_bf16_kernel(
 
     const uint32_t sid = static_cast<uint32_t>(row_sid[row]) & kSeqMask;
     const SeqResolvedPolicy& rp = seq_pol[sid];
-    const bool seq_enabled = (rp.pin_flags & 0x80000000u)
-        ? ((rp.pin_flags & kReqFlagMaster) != 0u)
-        : ((ctrl->flags & kFlagMasterEnable) != 0u);
-    if (!seq_enabled) return;
+    if (!sequence_enabled(rp.pin_flags, (ctrl->flags & kFlagMasterEnable) != 0u)) return;
 
     const float bw = rp.band_w[band];
     if (bw <= 1e-6f) return;
@@ -1879,7 +1381,7 @@ void ocast_v21_live_steer_bf16_kernel(
 
     if (n_cnp > 0 || do_pulse) {
         const float inv_rnorm = 1.0f / sqrtf(static_cast<float>(stream_dim) * (1.0f / 3.0f));
-        const float pa = do_pulse ? (ctrl->pulse_alpha * bw) : 0.0f;
+        const float pa = do_pulse ? (rp.target_gate * ctrl->pulse_alpha * bw) : 0.0f;
 
         const bool fast_vec =
             (layer_bf16 != nullptr) &&
@@ -2084,7 +1586,8 @@ void ocast_v21_prefill_early_ablate_bf16_kernel(
     if (row >= kMaxRowsBuf || st_idx >= hc_streams) return;
 
     const uint32_t sid_e = row_sid ? (static_cast<uint32_t>(row_sid[row]) & kSeqMask) : 0u;
-    const bool has_pinned = (ctrl->req_queue_mode != 0u) && seq_pol && ((seq_pol[sid_e].pin_flags & 0x80000000u) != 0u);
+    if (seq_pol && skip_early_steering(*ctrl, seq_pol[sid_e], row_gen_tok[row])) return;
+    const bool has_pinned = (ctrl->req_queue_mode != 0u) && seq_pol && ((seq_pol[sid_e].pin_flags & kPinFlagPinned) != 0u);
     if (ctrl->req_queue_mode != 0u) {
         if (!has_pinned || (seq_pol[sid_e].pin_flags & kReqFlagMaster) == 0u) return;
     } else if ((ctrl->flags & kFlagMasterEnable) == 0u) {
@@ -2106,8 +1609,8 @@ void ocast_v21_prefill_early_ablate_bf16_kernel(
     float bw = 1.0f;
     const bool is_manual = (ctrl->router_mode == kRouterManual);
     const bool use_seq_dyn = (!is_prefill && gen >= 2 && row_sid && seq_pol &&
-                              (ctrl->router_mode == kRouterContinuous || ctrl->router_mode == kRouterHopfieldEnergy) &&
-                              ctrl->meta_head_enabled != 0u);
+                              (ctrl->router_mode == kRouterHopfieldEnergy ||
+                               (ctrl->router_mode == kRouterContinuous && ctrl->meta_head_enabled != 0u)));
     uint32_t dyn_sid = (has_pinned || use_seq_dyn) ? sid_e : 0u;
     if (has_pinned || use_seq_dyn) {
         abl_mask = seq_pol[dyn_sid].ablation_mask;
@@ -2900,6 +2403,10 @@ static bool ensure_rank_buffers(int r, RadStream stream) {
     if (g_rad_memcpy_async(dp, g_pack_payload.data(), pbytes, stream) != 0) return false;
     if (dbf && bfbytes > 0 && g_rad_memcpy_async(dbf, g_pack_exp_bf16.data(), bfbytes, stream) != 0) return false;
     if (dnz && nzbytes > 0 && g_rad_memcpy_async(dnz, g_pack_layer_nz.data(), nzbytes, stream) != 0) return false;
+    // A cache hit can be the first observed prefill for a slot. Its pin and
+    // OOD flags must be defined before the tracker reads them.
+    static const std::vector<SeqResolvedPolicy> z_pol(kSeqTableSz);
+    if (g_rad_memcpy_async(sp, z_pol.data(), spbytes, stream) != 0) return false;
     static const std::vector<int32_t> z_seq(kSeqTableSz, 0);
     static const std::vector<int32_t> z_row(kMaxRowsBuf, 0);
     static const std::vector<int32_t> z_rsl(kMaxRowsBuf * kMaxSidSlots, -1);
