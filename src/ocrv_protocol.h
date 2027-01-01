@@ -31,14 +31,16 @@ constexpr int      kMaxMlpHid     = 128; /* Shared-memory u_hid[128] bound in op
 constexpr int      kNumCounts     = 32;
 constexpr int      kPromptRingCap = 64;
 constexpr int      kReqQueueCap   = 16;
+constexpr int      kHopfieldProtos = 32; /* Modern Hopfield prototype keys (M <= 32) */
 
 constexpr uint32_t kCtrlMagic     = 0x434C434Fu; /* "OCLC" */
 constexpr uint32_t kTelemMagic    = 0x544C434Fu; /* "OCLT" */
 constexpr uint32_t kProtoVer      = 4u;
 
-constexpr uint32_t kRouterManual     = 0u;
-constexpr uint32_t kRouterPerRoute   = 1u;
-constexpr uint32_t kRouterContinuous = 2u;
+constexpr uint32_t kRouterManual         = 0u;
+constexpr uint32_t kRouterPerRoute       = 1u;
+constexpr uint32_t kRouterContinuous     = 2u;
+constexpr uint32_t kRouterHopfieldEnergy = 3u;
 
 constexpr uint32_t kFlagMasterEnable    = 1u << 0;
 constexpr uint32_t kFlagPulseRandom     = 1u << 1;
@@ -145,8 +147,17 @@ struct LiveCtrlBlock {
     uint32_t min_mid_decode_gen;
     float    moe_bias_scale;
     RequestPolicySlot req_queue[kReqQueueCap];
+    /* Modern Hopfield Energy-Based Router (Offset 14992..27424, 12432 bytes, 16B aligned) */
+    float    hopfield_K[kHopfieldProtos][kProjDim];
+    float    hopfield_V[kMaxBanks][kHopfieldProtos];
+    float    hopfield_b[kMaxBanks];
+    float    hopfield_beta;
+    float    hopfield_energy_thr;
+    float    hopfield_energy_temp;
+    uint32_t hopfield_n_protos;
     uint8_t  pad[32768 - (64 + kMaxRoutes * 176 + kMaxBanks * kProjDim * 4 + kMaxBanks * 12 + 8 +
-                          kMetaDim * kProjDim * 4 + kMetaDim * 12 + 24 + 48 + kReqQueueCap * 192)];
+                          kMetaDim * kProjDim * 4 + kMetaDim * 12 + 24 + 48 + kReqQueueCap * 192 +
+                          kHopfieldProtos * kProjDim * 4 + kMaxBanks * kHopfieldProtos * 4 + kMaxBanks * 4 + 16)];
 };
 static_assert(sizeof(LiveCtrlBlock) == 32768, "LiveCtrlBlock size mismatch");
 

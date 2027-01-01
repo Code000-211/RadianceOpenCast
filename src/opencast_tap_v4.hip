@@ -81,9 +81,11 @@ constexpr uint32_t kCtrlMagic    = 0x434C434Fu; // "OCLC"
 constexpr uint32_t kTelemMagic   = 0x544C434Fu; // "OCLT"
 constexpr uint32_t kProtoVer     = 4u;
 
-constexpr uint32_t kRouterManual     = 0u;
-constexpr uint32_t kRouterPerRoute   = 1u;
-constexpr uint32_t kRouterContinuous = 2u;
+constexpr uint32_t kRouterManual         = 0u;
+constexpr uint32_t kRouterPerRoute       = 1u;
+constexpr uint32_t kRouterContinuous     = 2u;
+constexpr uint32_t kRouterHopfieldEnergy = 3u;
+constexpr int      kHopfieldProtos       = 32;
 
 constexpr uint32_t kFlagMasterEnable   = 1u << 0;
 constexpr uint32_t kFlagPulseRandom    = 1u << 1;
@@ -182,8 +184,17 @@ struct LiveCtrlBlock {
     uint32_t min_mid_decode_gen;
     float    moe_bias_scale;
     RequestPolicySlot req_queue[kReqQueueCap];
+    // Modern Hopfield Energy-Based Router (Offset 14992..27424, 12432 bytes, 16B aligned)
+    float    hopfield_K[kHopfieldProtos][kProjDim];
+    float    hopfield_V[kMaxBanks][kHopfieldProtos];
+    float    hopfield_b[kMaxBanks];
+    float    hopfield_beta;
+    float    hopfield_energy_thr;
+    float    hopfield_energy_temp;
+    uint32_t hopfield_n_protos;
     uint8_t  pad[32768 - (64 + kMaxRoutes * 176 + kMaxBanks * kProjDim * 4 + kMaxBanks * 12 + 8 +
-                          kMetaDim * kProjDim * 4 + kMetaDim * 12 + 24 + 48 + kReqQueueCap * 192)];
+                          kMetaDim * kProjDim * 4 + kMetaDim * 12 + 24 + 48 + kReqQueueCap * 192 +
+                          kHopfieldProtos * kProjDim * 4 + kMaxBanks * kHopfieldProtos * 4 + kMaxBanks * 4 + 16)];
 };
 static_assert(sizeof(LiveCtrlBlock) == 32768, "LiveCtrlBlock size mismatch");
 
@@ -522,9 +533,53 @@ __device__ __forceinline__ bool apply_dynamic_heads_to_seq(
     const uint32_t a_mask = (use_h1 && ctrl->alpha_active_mask != 0u) ? ctrl->alpha_active_mask : 0xFFFFFFFFu;
     const uint32_t m_mask = (use_h1 && ctrl->meta_active_mask != 0u) ? ctrl->meta_active_mask : 0xFFu;
 
-    // 1. 32-Bank Continuous AlphaHead + Top-K non-governor sparsity + H3 Dead-Zone
+    // 1. 32-Bank Continuous AlphaHead (Linear Ridge OR Modern Hopfield Energy Net) + Top-K + H3 Dead-Zone
     if (ctrl->alpha_head_enabled != 0u && ctrl->alpha_head_blend > 1e-5f) {
         const float beta_a = fminf(1.0f, fmaxf(0.0f, ctrl->alpha_head_blend));
+        const bool use_hopfield =
+            (ctrl->router_mode == kRouterHopfieldEnergy) && (ctrl->hopfield_n_protos > 0u);
+        float hop_phi[kHopfieldProtos];
+        float hop_ood_gate = 1.0f;
+        int hop_M = 0;
+        if (use_hopfield) {
+            hop_M = (ctrl->hopfield_n_protos <= static_cast<uint32_t>(kHopfieldProtos))
+                ? static_cast<int>(ctrl->hopfield_n_protos)
+                : kHopfieldProtos;
+            float p_sq = 0.0f;
+            for (int j = 0; j < kProjDim; ++j) p_sq += p_vec[j] * p_vec[j];
+            if (p_sq <= 1e-12f) {
+                for (int m = 0; m < hop_M; ++m) hop_phi[m] = 0.0f;
+                hop_ood_gate = 0.0f;
+            } else {
+                const float inv_p = rsqrtf(p_sq);
+                float p_hat[kProjDim];
+                for (int j = 0; j < kProjDim; ++j) p_hat[j] = p_vec[j] * inv_p;
+                const float h_beta = fmaxf(0.5f, fminf(64.0f, ctrl->hopfield_beta));
+                float logits[kHopfieldProtos];
+                float max_s = -1e30f;
+                for (int m = 0; m < hop_M; ++m) {
+                    float dot = 0.0f;
+                    for (int j = 0; j < kProjDim; ++j) dot += p_hat[j] * ctrl->hopfield_K[m][j];
+                    logits[m] = dot * h_beta;
+                    if (logits[m] > max_s) max_s = logits[m];
+                }
+                float sum_e = 0.0f;
+                for (int m = 0; m < hop_M; ++m) {
+                    hop_phi[m] = expf(logits[m] - max_s);
+                    sum_e += hop_phi[m];
+                }
+                const float inv_sum = (sum_e > 1e-12f) ? (1.0f / sum_e) : (1.0f / static_cast<float>(hop_M));
+                for (int m = 0; m < hop_M; ++m) hop_phi[m] *= inv_sum;
+
+                // Modern Hopfield Energy E(p) = -(max_s + log(sum_e / M)) / beta (lower = in-domain attractor)
+                const float hop_E = -(max_s + logf(fmaxf(1e-12f, sum_e / static_cast<float>(hop_M)))) / h_beta;
+                if (ctrl->hopfield_energy_thr < -1e-4f) {
+                    const float e_temp = fmaxf(0.01f, ctrl->hopfield_energy_temp);
+                    const float z = fmaxf(-20.0f, fminf(20.0f, (hop_E - ctrl->hopfield_energy_thr) / e_temp));
+                    hop_ood_gate = 1.0f / (1.0f + expf(z));
+                }
+            }
+        }
         float target_a[kMaxBanks];
         for (int k = 0; k < kMaxBanks; ++k) {
             if (k < lim) {
@@ -532,9 +587,17 @@ __device__ __forceinline__ bool apply_dynamic_heads_to_seq(
                     // H1: Rejected/inactive AlphaHead row preserves its base anchor untouched (zero silent shrinkage!)
                     target_a[k] = rp.base_bank_alpha[k];
                 } else {
-                    float pred = ctrl->alpha_head_b[k];
-                    for (int j = 0; j < kProjDim; ++j) pred += ctrl->alpha_head_W[k][j] * p_vec[j];
-                    pred = fmaxf(ctrl->alpha_head_min[k], fminf(ctrl->alpha_head_max[k], pred));
+                    float pred = 0.0f;
+                    if (use_hopfield) {
+                        pred = ctrl->hopfield_b[k];
+                        for (int m = 0; m < hop_M; ++m) pred += ctrl->hopfield_V[k][m] * hop_phi[m];
+                        pred = fmaxf(ctrl->alpha_head_min[k], fminf(ctrl->alpha_head_max[k], pred));
+                        pred *= hop_ood_gate;
+                    } else {
+                        pred = ctrl->alpha_head_b[k];
+                        for (int j = 0; j < kProjDim; ++j) pred += ctrl->alpha_head_W[k][j] * p_vec[j];
+                        pred = fmaxf(ctrl->alpha_head_min[k], fminf(ctrl->alpha_head_max[k], pred));
+                    }
                     target_a[k] = (1.0f - beta_a) * rp.base_bank_alpha[k] + beta_a * pred;
                 }
             } else {
@@ -932,7 +995,7 @@ __global__ void ocast_v21_gdp_track_kernel(
             }
             int32_t commit_n = adv < q_len ? adv : q_len;
             bool allow_mid_decode = (!need_route) && ctrl &&
-                (ctrl->router_mode == kRouterContinuous) &&
+                (ctrl->router_mode == kRouterContinuous || ctrl->router_mode == kRouterHopfieldEnergy) &&
                 ((ctrl->flags & kFlagDynamicDecode) != 0u) &&
                 (ctrl->decode_stride > 0u) &&
                 (ctrl->alpha_head_enabled != 0u || ctrl->meta_head_enabled != 0u);
@@ -1193,8 +1256,8 @@ void ocast_v21_route_prompt_kernel(
                 snapshot_seq_bases(rp);
             }
 
-            // Stage-B Protocol v4 Continuous Controller (32-bank AlphaHead + 8-output MetaHead), guarded by OOD!
-            if (ctrl->router_mode == kRouterContinuous && !is_ood) {
+            // Stage-B Protocol v4 Continuous Controller (Linear AlphaHead OR Modern Hopfield Energy + MetaHead), guarded by OOD!
+            if ((ctrl->router_mode == kRouterContinuous || ctrl->router_mode == kRouterHopfieldEnergy) && !is_ood) {
                 if (apply_dynamic_heads_to_seq(rp, ctrl, p_last, p.R, /*is_mid_decode=*/false, 1, l22_ref_cos)) {
                     if (do_count) atomicAdd(&counts[28], 1ULL);
                 }
@@ -2043,7 +2106,7 @@ void ocast_v21_prefill_early_ablate_bf16_kernel(
     float bw = 1.0f;
     const bool is_manual = (ctrl->router_mode == kRouterManual);
     const bool use_seq_dyn = (!is_prefill && gen >= 2 && row_sid && seq_pol &&
-                              ctrl->router_mode == kRouterContinuous &&
+                              (ctrl->router_mode == kRouterContinuous || ctrl->router_mode == kRouterHopfieldEnergy) &&
                               ctrl->meta_head_enabled != 0u);
     uint32_t dyn_sid = (has_pinned || use_seq_dyn) ? sid_e : 0u;
     if (has_pinned || use_seq_dyn) {
@@ -2557,6 +2620,13 @@ static void publish_live_ctrl_ordered(LiveCtrlBlock* dst, const LiveCtrlBlock& s
     // Publish req_queue[] slots and policies/heads BEFORE req_queue_head/ctrl_seq so concurrent
     // GPU readers never observe an incremented req_queue_head pointing to a half-written slot.
     std::memcpy(dst->req_queue, src.req_queue, sizeof(src.req_queue));
+    std::memcpy(dst->hopfield_K, src.hopfield_K, sizeof(src.hopfield_K));
+    std::memcpy(dst->hopfield_V, src.hopfield_V, sizeof(src.hopfield_V));
+    std::memcpy(dst->hopfield_b, src.hopfield_b, sizeof(src.hopfield_b));
+    dst->hopfield_beta        = src.hopfield_beta;
+    dst->hopfield_energy_thr  = src.hopfield_energy_thr;
+    dst->hopfield_energy_temp = src.hopfield_energy_temp;
+    dst->hopfield_n_protos    = src.hopfield_n_protos;
     std::memcpy(dst->policies, src.policies, sizeof(src.policies));
     std::memcpy(dst->alpha_head_W, src.alpha_head_W, sizeof(src.alpha_head_W));
     std::memcpy(dst->alpha_head_b, src.alpha_head_b, sizeof(src.alpha_head_b));
