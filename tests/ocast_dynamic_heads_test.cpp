@@ -339,9 +339,73 @@ static void check_proto_winner_gates() {
     for (int k = 0; k < 14; ++k) CHECK(rp_r3.bank_alpha[k] == rp_r_base.bank_alpha[k]);
 }
 
+static void check_mid_decode_outcome_reasons() {
+    auto c = make_controller();
+    c.flags &= ~kFlagHydraDeadzone; // allow immediate mid-decode at gen=16
+    c.mid_ood_cos_min = 0.15f;
+
+    // 1. Valid mid-decode EMA update -> kMidOutcomeValidUpdate, sequence stays enabled
+    {
+        auto rp = running(c);
+        rp.pin_flags |= kPinFlagInitActiveSeen;
+        uint32_t out = 99u;
+        CHECK(apply_dynamic_heads_to_seq(rp, &c, id, 14, true, 16, 0.0f, false, &out));
+        CHECK(out == kMidOutcomeValidUpdate);
+        CHECK(sequence_enabled(rp.pin_flags, true));
+    }
+
+    // 2. Hopfield membership rejection (!hop_ok) -> kMidOutcomeLatchHopfield + stock latch
+    //    (even when p0_proj matches ood, membership fails BEFORE cosine drift check!)
+    {
+        auto rp = running(c);
+        rp.pin_flags |= kPinFlagInitActiveSeen | kPinFlagFirstMidSeen;
+        rp.p0_proj[0] = 0.0f;
+        rp.p0_proj[1] = 1.0f;
+        uint32_t out = 99u;
+        CHECK(apply_dynamic_heads_to_seq(rp, &c, ood, 14, true, 16, 0.0f, false, &out));
+        CHECK(out == kMidOutcomeLatchHopfield);
+        CHECK((rp.pin_flags & kPinFlagInitActiveSeen) != 0u);
+        CHECK((rp.pin_flags & kPinFlagFirstMidSeen) != 0u);
+        check_stock(rp, c);
+    }
+
+    // 3. H1 cosine-drift rejection (valid Hopfield match on proto 0, but drifted from p0_proj) -> kMidOutcomeLatchDrift
+    {
+        auto c2 = make_controller();
+        c2.flags &= ~(kFlagHydraDeadzone | kFlagHydraVmfGate);
+        c2.hopfield_K[0][0] = 0.0f;
+        c2.hopfield_K[0][1] = 1.0f;
+        auto rp = running(c2);
+        rp.pin_flags |= kPinFlagInitActiveSeen;
+        rp.p0_proj[0] = 0.0f;
+        rp.p0_proj[1] = -1.0f; // cos(p0, ood) = -1.0 < mid_ood_cos_min (0.15)
+        uint32_t out = 99u;
+        CHECK(apply_dynamic_heads_to_seq(rp, &c2, ood, 14, true, 16, 0.0f, false, &out));
+        CHECK(out == kMidOutcomeLatchDrift);
+        CHECK((rp.pin_flags & kPinFlagInitActiveSeen) != 0u);
+        check_stock(rp, c2);
+    }
+
+    // 4. vMF cosine-drift rejection (valid Hopfield match, vmf_gate < 0.02) -> kMidOutcomeLatchDrift
+    {
+        auto c3 = make_controller();
+        c3.flags = (c3.flags & ~kFlagHydraDeadzone) | kFlagHydraVmfGate;
+        c3.hopfield_K[0][0] = 0.0f;
+        c3.hopfield_K[0][1] = 1.0f;
+        auto rp = running(c3);
+        rp.p0_proj[0] = 0.0f;
+        rp.p0_proj[1] = -1.0f;
+        uint32_t out = 99u;
+        CHECK(apply_dynamic_heads_to_seq(rp, &c3, ood, 14, true, 32, 0.0f, false, &out));
+        CHECK(out == kMidOutcomeLatchDrift);
+        check_stock(rp, c3);
+    }
+}
+
 int main() {
     check_p01_seq_tracker();
     check_proto_winner_gates();
+    check_mid_decode_outcome_reasons();
     check_soft_gate();
     auto c = make_controller();
     auto rp = running(c);

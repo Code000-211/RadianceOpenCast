@@ -21,6 +21,18 @@ constexpr uint32_t kPinFlagPinned = 0x80000000u;
 constexpr uint32_t kPinFlagPrefillFresh = 0x40000000u;
 constexpr uint32_t kPinFlagRefLatched = 0x20000000u;
 constexpr uint32_t kPinFlagStock = 0x10000000u;  // Private to a sequence. Cleared on fresh prefill.
+constexpr uint32_t kPinFlagInitActiveSeen = 0x08000000u; // Private diagnostic: initial L22 route was active.
+constexpr uint32_t kPinFlagActiveGe16Seen = 0x04000000u; // Private diagnostic: active sequence reached gen >= 16.
+constexpr uint32_t kPinFlagFirstMidSeen   = 0x02000000u; // Private diagnostic: sequence ran its first mid-decode check.
+constexpr uint32_t kPinFlagDiagMask = kPinFlagInitActiveSeen | kPinFlagActiveGe16Seen | kPinFlagFirstMidSeen;
+
+enum MidDecodeOutcome : uint32_t {
+    kMidOutcomeNone          = 0u,
+    kMidOutcomeValidUpdate   = 1u,
+    kMidOutcomeLatchHopfield = 2u,
+    kMidOutcomeLatchDrift    = 3u,
+    kMidOutcomeLatchOther    = 4u,
+};
 
 // Diagnostic bitfield logged in PromptLogEntry::route_diag (bits 8..15 store winner_proto, 0xFF=none).
 constexpr uint32_t kRouteDiagPackOod        = 1u << 0;
@@ -158,8 +170,9 @@ OCAST_HEAD_INLINE bool allow_shared_moe_bias(const LiveCtrlBlock* ctrl) {
 OCAST_HEAD_INLINE bool latch_stock(SeqResolvedPolicy& rp) {
     const uint32_t epoch = rp.req_epoch;
     const uint32_t diag = rp.route_diag_flags & ~kRouteDiagAlphaActive;
+    const uint32_t keep_diag_flags = rp.pin_flags & kPinFlagDiagMask;
     rp = SeqResolvedPolicy{};
-    rp.pin_flags = kPinFlagStock;
+    rp.pin_flags = kPinFlagStock | keep_diag_flags;
     rp.req_epoch = epoch;
     rp.route_diag_flags = diag;
     return true;
@@ -223,7 +236,9 @@ OCAST_HEAD_INLINE bool apply_dynamic_heads_to_seq(
     bool is_mid_decode,
     int32_t cur_gen = 0,
     float cos_l22_ref = 0.0f,
-    bool pack_ood = false) {
+    bool pack_ood = false,
+    uint32_t* out_mid_outcome = nullptr) {
+    if (out_mid_outcome) *out_mid_outcome = kMidOutcomeNone;
     if (rp.pin_flags & kPinFlagStock) return false;
     const bool pinned = (rp.pin_flags & kPinFlagPinned) != 0u;
     if (pinned && !(rp.pin_flags & kReqFlagMaster)) return false;
@@ -246,6 +261,9 @@ OCAST_HEAD_INLINE bool apply_dynamic_heads_to_seq(
             if (!hop_ok) rp.route_diag_flags |= kRouteDiagHopfieldRej;
         }
         if (pack_ood || !hop_ok) {
+            if (is_mid_decode && out_mid_outcome) {
+                *out_mid_outcome = (!hop_ok) ? kMidOutcomeLatchHopfield : kMidOutcomeLatchOther;
+            }
             return latch_stock(rp);
         }
         if (!is_mid_decode && hop_winner >= 0 && hop_winner < kHopfieldProtos) {
@@ -280,12 +298,24 @@ OCAST_HEAD_INLINE bool apply_dynamic_heads_to_seq(
         if ((ctrl->flags & kFlagHydraVmfGate) != 0u) {
             // Closed-form von Mises-Fisher (vMF) smooth probabilistic confidence gate (kappa = 8.0, center = 0.45)
             float vmf_gate = 1.0f / (1.0f + expf(-8.0f * (csim - 0.45f)));
-            if (vmf_gate < 0.02f) return use_hopfield && latch_stock(rp);
+            if (vmf_gate < 0.02f) {
+                if (use_hopfield) {
+                    if (out_mid_outcome) *out_mid_outcome = kMidOutcomeLatchDrift;
+                    return latch_stock(rp);
+                }
+                return false;
+            }
             eta *= vmf_gate;
         } else {
             float floor_c = ctrl->mid_ood_cos_min;
             float damp = fminf(1.0f, fmaxf(0.0f, (csim - floor_c) / fmaxf(0.15f, 0.70f - floor_c)));
-            if (damp < 1e-4f) return use_hopfield && latch_stock(rp);
+            if (damp < 1e-4f) {
+                if (use_hopfield) {
+                    if (out_mid_outcome) *out_mid_outcome = kMidOutcomeLatchDrift;
+                    return latch_stock(rp);
+                }
+                return false;
+            }
             eta *= damp;
         }
     }
@@ -511,6 +541,9 @@ OCAST_HEAD_INLINE bool apply_dynamic_heads_to_seq(
         }
         did_any = true;
         }
+    }
+    if (did_any && is_mid_decode && out_mid_outcome) {
+        *out_mid_outcome = kMidOutcomeValidUpdate;
     }
     return did_any;
 }

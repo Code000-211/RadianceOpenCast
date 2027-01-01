@@ -690,6 +690,7 @@ void ocast_v21_route_prompt_kernel(
         } else {
             if (updated) {
                 rp.route_diag_flags |= kRouteDiagAlphaActive;
+                rp.pin_flags |= kPinFlagInitActiveSeen;
                 if (do_count) atomicAdd(&counts[28], 1ULL);
             }
             rp.pin_flags |= (existing_rp.pin_flags & kPinFlagRefLatched);
@@ -820,20 +821,50 @@ void ocast_v21_l22_weights_and_sketch_kernel(
         if (tid == 0) {
             row_route_flag[row] = 0;
             SeqResolvedPolicy rp_upd = seq_pol[sid];
-            if (apply_dynamic_heads_to_seq(rp_upd, ctrl, p_dec, R, /*is_mid_decode=*/true, gen, mid_ref_cos)) {
+            const bool is_first_mid = (rp_upd.pin_flags & kPinFlagFirstMidSeen) == 0u;
+            rp_upd.pin_flags |= kPinFlagFirstMidSeen;
+            uint32_t mid_outcome = kMidOutcomeNone;
+            const bool did_upd = apply_dynamic_heads_to_seq(
+                rp_upd, ctrl, p_dec, R, /*is_mid_decode=*/true, gen, mid_ref_cos, false, &mid_outcome);
+            if (do_count && counts) {
+                atomicAdd(&counts[32], 1ULL); // mid_checks_total
+                if (is_first_mid) atomicAdd(&counts[33], 1ULL); // mid_first_checks
+                if (mid_outcome == kMidOutcomeValidUpdate) {
+                    atomicAdd(&counts[34], 1ULL); // mid_valid_updates
+                } else if (mid_outcome == kMidOutcomeLatchHopfield ||
+                           mid_outcome == kMidOutcomeLatchDrift ||
+                           mid_outcome == kMidOutcomeLatchOther) {
+                    if (mid_outcome == kMidOutcomeLatchHopfield)      atomicAdd(&counts[35], 1ULL);
+                    else if (mid_outcome == kMidOutcomeLatchDrift)    atomicAdd(&counts[36], 1ULL);
+                    else                                              atomicAdd(&counts[37], 1ULL);
+                    atomicAdd(&counts[38], static_cast<unsigned long long>(gen > 0 ? gen : 0));
+                    if (gen < 24)       atomicAdd(&counts[39], 1ULL);
+                    else if (gen < 32)  atomicAdd(&counts[40], 1ULL);
+                    else if (gen < 64)  atomicAdd(&counts[41], 1ULL);
+                    else if (gen < 128) atomicAdd(&counts[42], 1ULL);
+                    else                atomicAdd(&counts[43], 1ULL);
+                }
+            }
+            if (did_upd || is_first_mid) {
                 bool wrote_any = false;
                 if (row_sids) {
                     for (int j = 0; j < kMaxSidSlots; ++j) {
                         int32_t sj = row_sids[static_cast<size_t>(row) * kMaxSidSlots + j];
                         if (sj >= 0 && sj < static_cast<int32_t>(kSeqTableSz)) {
-                            seq_pol[sj] = rp_upd;
+                            if (did_upd) seq_pol[sj] = rp_upd;
+                            else         seq_pol[sj].pin_flags |= kPinFlagFirstMidSeen;
                             wrote_any = true;
                         }
                     }
                 }
-                if (!wrote_any) seq_pol[sid] = rp_upd;
-                if (rp_upd.pin_flags & kPinFlagStock) seq_enabled = 0;
-                if (do_count && counts) atomicAdd(&counts[31], 1ULL);
+                if (!wrote_any) {
+                    if (did_upd) seq_pol[sid] = rp_upd;
+                    else         seq_pol[sid].pin_flags |= kPinFlagFirstMidSeen;
+                }
+                if (did_upd) {
+                    if (rp_upd.pin_flags & kPinFlagStock) seq_enabled = 0;
+                    if (do_count && counts) atomicAdd(&counts[31], 1ULL);
+                }
             }
         }
         __syncthreads();
@@ -935,10 +966,31 @@ __global__ void ocast_v21_rep_detect_kernel(
 
         uint32_t sid = static_cast<uint32_t>(row_sid[r]) & kSeqMask;
         SeqResolvedPolicy& rp = seq_pol[sid];
+        int32_t commit = row_commit_flag[r];
+        if (do_count && tid == 0 && gen >= 16 &&
+            ((rp.pin_flags & kPinFlagInitActiveSeen) != 0u) &&
+            ((rp.pin_flags & kPinFlagActiveGe16Seen) == 0u)) {
+            bool mirrored = false;
+            if (row_sids) {
+                for (int j = 0; j < kMaxSidSlots; ++j) {
+                    int32_t sj = row_sids[static_cast<size_t>(r) * kMaxSidSlots + j];
+                    if (sj >= 0 && sj < static_cast<int32_t>(kSeqTableSz)) {
+                        seq_pol[sj].pin_flags |= kPinFlagActiveGe16Seen;
+                        mirrored = true;
+                    }
+                }
+            }
+            if (!mirrored) rp.pin_flags |= kPinFlagActiveGe16Seen;
+            atomicAdd(&counts[47], 1ULL); // init_active_ge16
+        }
         if (!sequence_enabled(rp.pin_flags, enabled)) {
             if (do_count && tid == 0) {
                 atomicAdd(&counts[9], 1ULL);
                 atomicAdd(&counts[0], 1ULL);
+                if (commit && gen > 16) {
+                    atomicAdd(&counts[44], 1ULL); // post16_commit_total
+                    atomicAdd(&counts[46], 1ULL); // post16_commit_bypass
+                }
             }
             __syncthreads();
             continue;
@@ -961,7 +1013,6 @@ __global__ void ocast_v21_rep_detect_kernel(
             if (s_dot[0] > best_cos) best_cos = s_dot[0];
         }
 
-        int32_t commit = row_commit_flag[r];
         int32_t eff_streak = streak;
         if (commit) {
             if (rlen >= 2) {
@@ -1106,6 +1157,14 @@ __global__ void ocast_v21_rep_detect_kernel(
                 else if (w_brk > 0.0f)   atomicAdd(&counts[2], 1ULL);
                 else if (w_cap > 0.0f)   atomicAdd(&counts[1], 1ULL);
                 else                     atomicAdd(&counts[0], 1ULL);
+                if (commit && gen > 16) {
+                    atomicAdd(&counts[44], 1ULL); // post16_commit_total
+                    if (fabsf(w_rep) > 0.0f || w_brk > 0.0f || w_cap > 0.0f) {
+                        atomicAdd(&counts[45], 1ULL); // post16_commit_effective
+                    } else {
+                        atomicAdd(&counts[46], 1ULL); // post16_commit_bypass
+                    }
+                }
             }
         }
         __syncthreads();
@@ -2145,6 +2204,7 @@ static void write_telem_snapshot(uint32_t telem_seq) {
     if (g_host_prompt_head[0]) tb.prompt_ring_head = *g_host_prompt_head[0];
     if (g_host_counts[0]) {
         for (int i = 0; i < kNumCounts; ++i) tb.counts[i] = static_cast<uint64_t>(g_host_counts[0][i]);
+        for (int i = 0; i < kNumMidDiag; ++i) tb.mid_diag[i] = static_cast<uint64_t>(g_host_counts[0][kNumCounts + i]);
     }
     if (g_host_prompt_ring[0]) {
         std::memcpy(tb.prompts, g_host_prompt_ring[0], sizeof(tb.prompts));
@@ -2185,7 +2245,7 @@ static void live_watcher_loop() {
                         last_ctrl_seq = blk.ctrl_seq;
                         if (blk.flags & kFlagResetTelem) {
                             for (int r = 0; r < kMaxRanks; ++r) {
-                                if (g_host_counts[r]) std::memset(g_host_counts[r], 0, kNumCounts * sizeof(unsigned long long));
+                                if (g_host_counts[r]) std::memset(g_host_counts[r], 0, kTotalCounts * sizeof(unsigned long long));
                                 if (g_host_prompt_head[r]) *g_host_prompt_head[r] = 0u;
                                 if (g_host_prompt_ring[r]) std::memset(g_host_prompt_ring[r], 0, kPromptRingCap * sizeof(PromptLogEntry));
                                 if (g_host_moe_hist[r]) std::memset(g_host_moe_hist[r], 0, static_cast<size_t>(kMaxMoeLayers) * kMaxMoeExperts * sizeof(unsigned long long));
@@ -2277,7 +2337,7 @@ static bool ensure_rank_buffers(int r, RadStream stream) {
     int64_t sbytes   = static_cast<int64_t>(kSeqTableSz) * sizeof(int32_t);
     int64_t rbytes   = static_cast<int64_t>(kMaxRowsBuf) * sizeof(int32_t);
     int64_t rsbytes  = static_cast<int64_t>(kMaxRowsBuf) * kMaxSidSlots * sizeof(int32_t);
-    int64_t cbytes   = kNumCounts * static_cast<int64_t>(sizeof(unsigned long long));
+    int64_t cbytes   = kTotalCounts * static_cast<int64_t>(sizeof(unsigned long long));
     int64_t prbytes  = kPromptRingCap * static_cast<int64_t>(sizeof(PromptLogEntry));
 
     float* dp      = static_cast<float*>(g_rad_dev_alloc(pbytes, kRadMemDevice));

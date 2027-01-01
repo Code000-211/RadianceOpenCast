@@ -29,6 +29,8 @@ constexpr int      kMetaDim       = 8;
 constexpr int      kProjDim       = 64;
 constexpr int      kMaxMlpHid     = 128; /* Shared-memory u_hid[128] bound in opencast_tap_v4.hip */
 constexpr int      kNumCounts     = 32;
+constexpr int      kNumMidDiag    = 16;
+constexpr int      kTotalCounts   = kNumCounts + kNumMidDiag;
 constexpr int      kPromptRingCap = 64;
 constexpr int      kReqQueueCap   = 16;
 constexpr int      kHopfieldProtos = 32; /* Modern Hopfield prototype keys (M <= 32) */
@@ -195,7 +197,8 @@ struct LiveTelemBlock {
     uint32_t reserved[4];
     uint64_t counts[kNumCounts];
     PromptLogEntry prompts[kPromptRingCap];
-    uint8_t  pad[32768 - (64 + 256 + kPromptRingCap * 448)];
+    uint64_t mid_diag[kNumMidDiag];
+    uint8_t  pad[32768 - (64 + 256 + kPromptRingCap * 448 + kNumMidDiag * 8)];
 };
 static_assert(sizeof(LiveTelemBlock) == 32768, "LiveTelemBlock size mismatch");
 
