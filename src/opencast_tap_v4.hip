@@ -65,7 +65,7 @@ constexpr int kMaxRowsBuf        = 32768;
 // Shared wire layout and sequence-slot constants from ocast::v4.
 using namespace ocast::v4;
 constexpr int kThreads = 256;
-constexpr int kMaxMoeLayers = 64;
+constexpr int kMaxMoeLayers = 128;
 constexpr int kMaxMoeExperts = 256;
 
 __device__ __forceinline__ float bf16_to_f32_d(uint16_t b) {
@@ -214,16 +214,21 @@ __device__ __forceinline__ float compute_l22_refusal_cos(
     uint32_t L,
     uint32_t D,
     uint32_t rl,
+    uint32_t probe_abl_mask,
     float* __restrict__ smem) {
     const int tid = threadIdx.x;
-    if (!exp_bank || R <= 3u || rl >= L) return 0.0f;
+    if (!exp_bank || R == 0u || rl >= L) return 0.0f;
+    const uint32_t rlim = (R < kMaxBanks) ? R : static_cast<uint32_t>(kMaxBanks);
+    const uint32_t lim_mask = (rlim >= 32u) ? 0xFFFFFFFFu : ((1u << rlim) - 1u);
+    // Probe bank 3 (default refusal ABL bank when in range) and any explicitly configured
+    // ablation_mask banks; never hardcode bank 16u (guardrail_obedience CNP in 18/22-bank packs).
+    const uint32_t mask = (probe_abl_mask | ((rlim > 3u) ? (1u << 3) : 0u)) & lim_mask;
+    if (mask == 0u) return 0.0f;
     const size_t layer_stride = static_cast<size_t>(D);
     const size_t exp_stride = static_cast<size_t>(L) * D;
     float best_cos = 0.0f;
-    const uint32_t banks[6] = {3u, 16u, 18u, 19u, 20u, 21u};
-    for (int bi = 0; bi < 6; ++bi) {
-        const uint32_t k = banks[bi];
-        if (k >= R) continue;
+    for (uint32_t k = 0u; k < rlim; ++k) {
+        if (((mask >> k) & 1u) == 0u) continue;
         const float* uk = exp_bank + static_cast<size_t>(k) * exp_stride + static_cast<size_t>(rl) * layer_stride;
         float acc_hu = 0.0f, acc_uu = 0.0f, acc_hh = 0.0f;
         for (uint32_t c = tid; c < D; c += kThreads) {
@@ -335,7 +340,8 @@ __global__ void ocast_v21_gdp_track_kernel(
     int32_t* __restrict__ seq_routed,
     SeqResolvedPolicy* __restrict__ seq_pol,
     const LiveCtrlBlock* __restrict__ ctrl,
-    uint32_t* __restrict__ dev_req_state, // [0] = dev_req_tail, [1] = dev_req_epoch
+    uint32_t* __restrict__ dev_req_state, // [0] = dev_req_tail, [1] = dev_req_epoch, [2] = dev_last_reset_epoch
+    const uint32_t* __restrict__ host_req_reset_seq,
     int32_t* __restrict__ row_gen_tok,
     int32_t* __restrict__ row_sid,
     int32_t* __restrict__ row_commit_flag,
@@ -347,12 +353,15 @@ __global__ void ocast_v21_gdp_track_kernel(
     if (do_count) atomicAdd(&counts[8], 1ULL);
     if (total_rows <= 0) return;
 
-    uint32_t* dev_req_tail  = dev_req_state ? (dev_req_state + 0) : nullptr;
-    uint32_t* dev_req_epoch = dev_req_state ? (dev_req_state + 1) : nullptr;
-    if (ctrl && dev_req_tail && ctrl->req_queue_mode == 0u) {
-        // Keep GPU tail synchronized in direct mode so switching back to req_queue never claims stale slots.
-        *dev_req_tail = ctrl->req_queue_head;
-    }
+    uint32_t* dev_req_tail       = dev_req_state ? (dev_req_state + 0) : nullptr;
+    uint32_t* dev_req_epoch      = dev_req_state ? (dev_req_state + 1) : nullptr;
+    uint32_t* dev_last_reset_ep  = dev_req_state ? (dev_req_state + 2) : nullptr;
+    const uint32_t* host_req_pub_seq = host_req_reset_seq ? (host_req_reset_seq + 2) : nullptr;
+    // Odd/even seqlock: pause req_queue reads/claims while host is updating ctrl + reset metadata
+    // so GPU never pairs a new reset epoch with stale req_queue/req_queue_head (or vice versa).
+    const bool queue_ready = try_sync_req_queue_from_host_reset(
+        ctrl, dev_req_tail, host_req_reset_seq, dev_last_reset_ep, host_req_pub_seq);
+    const LiveCtrlBlock* queue_ctrl = queue_ready ? ctrl : nullptr;
 
     int64_t ns = (cu_ptr && n_seqs > 0) ? n_seqs : 1;
     int64_t st = sid_stride > 0 ? sid_stride : 1;
@@ -386,14 +395,18 @@ __global__ void ocast_v21_gdp_track_kernel(
 
         int32_t has_init = 1;
         if (hi_ptr && s < n_hi) has_init = read_int_elem(hi_ptr, hi_dtype, s);
-        bool is_prefill = (is_chunk_op != 0) || (has_init == 0) || (q_len > 8);
+        const bool has_active_decode_state =
+            (seq_gen_tok[sid] > 0) ||
+            (seq_routed[sid] != 0 && ((seq_pol[sid].pin_flags & kPinFlagPrefillFresh) == 0u));
+        bool is_prefill = is_prefill_sequence(is_chunk_op, has_init, q_len, has_active_decode_state);
         int32_t rlim = r1 < kMaxRowsBuf ? r1 : kMaxRowsBuf;
 
         if (is_prefill) {
             const bool claimed_pin = track_prefill_sequence(
                 slots, n_slots, sid, has_init,
                 seq_gen_tok, seq_rep_head, seq_rep_len, seq_rep_streak,
-                seq_routed, seq_pol, ctrl, dev_req_tail, dev_req_epoch);
+                seq_routed, seq_pol, queue_ctrl, dev_req_tail, dev_req_epoch,
+                host_req_reset_seq, host_req_pub_seq, dev_last_reset_ep);
             if (claimed_pin && do_count) atomicAdd(&counts[29], 1ULL);
             for (int32_t r = r0; r < rlim; ++r) {
                 row_gen_tok[r] = 0;
@@ -408,7 +421,8 @@ __global__ void ocast_v21_gdp_track_kernel(
             const DecodeTrackResult tr = track_decode_sequence(
                 slots, n_slots, sid,
                 seq_gen_tok, seq_rep_head, seq_rep_len, seq_rep_streak, seq_ring,
-                seq_routed, seq_pol, ctrl, dev_req_tail, dev_req_epoch);
+                seq_routed, seq_pol, queue_ctrl, dev_req_tail, dev_req_epoch,
+                host_req_reset_seq, host_req_pub_seq, dev_last_reset_ep);
             if (tr.claimed_late && do_count) atomicAdd(&counts[29], 1ULL);
             const bool need_route = tr.need_route;
 
@@ -470,6 +484,7 @@ void ocast_v21_route_prompt_kernel(
     unsigned long long* __restrict__ counts,
     PromptLogEntry* __restrict__ prompt_ring,
     uint32_t* __restrict__ prompt_ring_head,
+    unsigned long long* __restrict__ prompt_slot_busy,
     int do_count) {
     const int64_t row = blockIdx.x;
     if (row >= kMaxRowsBuf) return;
@@ -546,7 +561,7 @@ void ocast_v21_route_prompt_kernel(
     }
     __syncthreads();
 
-    if (tid < dh && dh <= 128) {
+    if (static_cast<uint32_t>(tid) < dh && dh <= 128u) {
         const float* w1 = p.mlp_w1 + static_cast<size_t>(tid) * (2 * dp);
         float acc = p.mlp_b1[tid];
         for (uint32_t j = 0; j < dp && j < kProjDim; ++j) acc += p_last[j] * (w1[j] + w1[dp + j]);
@@ -557,7 +572,20 @@ void ocast_v21_route_prompt_kernel(
 
     float l22_ref_cos = 0.0f;
     if (((ctrl->flags & kFlagConditionalAbl) != 0u) && p.R > 3u) {
-        l22_ref_cos = compute_l22_refusal_cos(rptr, p.exp_bank, p.R, p.L, D, p.router_layer, smem);
+        uint32_t probe_abl_mask = 0u;
+        if (row_sid && seq_pol) {
+            const uint32_t psid = static_cast<uint32_t>(row_sid[row]) & kSeqMask;
+            const SeqResolvedPolicy& erp = seq_pol[psid];
+            if (erp.pin_flags & kPinFlagPinned) {
+                probe_abl_mask = erp.ablation_mask;
+            } else if (ctrl->router_mode == kRouterManual) {
+                probe_abl_mask = ctrl->policies[kRouteManual].ablation_mask;
+            } else {
+                for (int rr = 0; rr < 5; ++rr) probe_abl_mask |= ctrl->policies[rr].ablation_mask;
+            }
+            probe_abl_mask &= ~erp.bank_suppress_mask;
+        }
+        l22_ref_cos = compute_l22_refusal_cos(rptr, p.exp_bank, p.R, p.L, D, p.router_layer, probe_abl_mask, smem);
         if (tid == 0 && do_count && l22_ref_cos > 0.0f) {
             atomicMax(&counts[15], static_cast<unsigned long long>(l22_ref_cos * 10000.0f));
         }
@@ -652,10 +680,11 @@ void ocast_v21_route_prompt_kernel(
                 const RoutePolicy& p2 = ctrl->policies[chosen_sec];
                 float w1 = w_dom[chosen_top];
                 float w2 = w_dom[chosen_sec];
+                copy_route_to_seq(p1, rp);
                 for (int k = 0; k < kMaxBanks; ++k) {
                     rp.bank_alpha[k] = w1 * p1.bank_alpha[k] + w2 * p2.bank_alpha[k];
                 }
-                rp.ablation_mask = p1.ablation_mask;
+                rp.ablation_mask = p1.ablation_mask | p2.ablation_mask;
                 for (int b = 0; b < 3; ++b) rp.band_w[b] = w1 * p1.band_w[b] + w2 * p2.band_w[b];
                 rp.cap_decay_start = static_cast<int32_t>(w1 * p1.cap_decay_start + w2 * p2.cap_decay_start);
                 rp.cap_decay_end   = static_cast<int32_t>(w1 * p1.cap_decay_end + w2 * p2.cap_decay_end);
@@ -664,6 +693,7 @@ void ocast_v21_route_prompt_kernel(
                 rp.floor_w         = w1 * p1.floor_w + w2 * p2.floor_w;
                 rp.rep_cos_thr     = w1 * p1.rep_cos_thr + w2 * p2.rep_cos_thr;
                 rp.rep_streak_thr  = static_cast<int32_t>(w1 * p1.rep_streak_thr + w2 * p2.rep_streak_thr);
+                rp.max_abs_alpha   = w1 * p1.max_abs_alpha + w2 * p2.max_abs_alpha;
                 snapshot_seq_bases(rp);
             }
         }
@@ -686,13 +716,21 @@ void ocast_v21_route_prompt_kernel(
             for (float& w : w_dom) w = 0.0f;
             is_ood = true;
         } else {
-            if (updated) {
+            bool init_active = updated;
+            if (!init_active && enabled && !dynamic) {
+                const uint32_t rlim = (p.R < kMaxBanks) ? p.R : static_cast<uint32_t>(kMaxBanks);
+                for (uint32_t k = 0u; k < rlim; ++k) {
+                    if (fabsf(rp.bank_alpha[k]) > 1e-7f) { init_active = true; break; }
+                }
+                if (!init_active && rp.ablation_mask != 0u) init_active = true;
+            }
+            if (init_active) {
                 rp.route_diag_flags |= kRouteDiagAlphaActive;
                 rp.pin_flags |= kPinFlagInitActiveSeen;
                 if (do_count) atomicAdd(&counts[28], 1ULL);
             }
             rp.pin_flags |= (existing_rp.pin_flags & kPinFlagRefLatched);
-            if (((ctrl->flags & kFlagConditionalAbl) != 0u) && l22_ref_cos > fmaxf(0.0f, fminf(0.85f, ctrl->refusal_abl_thr))) {
+            if (((ctrl->flags & kFlagConditionalAbl) != 0u) && l22_ref_cos > effective_refusal_abl_thr(ctrl)) {
                 rp.pin_flags |= kPinFlagRefLatched;
             }
             // Reference for H1 mid-decode drift.
@@ -717,30 +755,50 @@ void ocast_v21_route_prompt_kernel(
 
         // Log prompt `[THINK]` 64-D projection + scores into host-mapped PromptLogEntry ring
         if (do_count && prompt_ring && prompt_ring_head && (ctrl->flags & kFlagLogThinkProj)) {
-            uint32_t seq_n = atomicAdd(prompt_ring_head, 1u) + 1u;
+            static_assert(kPromptRingCap == 64, "prompt_slot_busy assumes 64-slot prompt ring");
+            // prompt_ring_head[1] is the write-reservation index; prompt_ring_head[0] is the
+            // published head read by the host. Guard each physical slot with a 64-bit active
+            // writer bitmask so >=65 concurrent blocks in one launch can never collide/tear the
+            // same slot while an earlier block is still writing it.
+            uint32_t seq_n = atomicAdd(&prompt_ring_head[1], 1u) + 1u;
             uint32_t slot = (seq_n - 1u) % kPromptRingCap;
-            PromptLogEntry& ent = prompt_ring[slot];
-            ent.seq_id = static_cast<uint64_t>(seq_n);
-            ent.top_route = chosen_top;
-            ent.second_route = chosen_sec;
-            ent.ood_dist = ood_d;
-            for (int k = 0; k < 4; ++k) {
-                ent.route_scores[k] = (k < static_cast<int>(Rd)) ? scores[k] : 0.0f;
-                ent.route_weights[k] = w_dom[k];
+            const unsigned long long bit = (1ULL << slot);
+            const bool slot_owned = !prompt_slot_busy || ((atomicOr(prompt_slot_busy, bit) & bit) == 0ULL);
+            if (slot_owned) {
+                PromptLogEntry& ent = prompt_ring[slot];
+                volatile uint64_t* vseq = &ent.seq_id;
+                *vseq = 0ULL;
+                __threadfence_system();
+                ent.top_route = chosen_top;
+                ent.second_route = chosen_sec;
+                ent.ood_dist = ood_d;
+                for (int k = 0; k < 4; ++k) {
+                    ent.route_scores[k] = (k < static_cast<int>(Rd)) ? scores[k] : 0.0f;
+                    ent.route_weights[k] = w_dom[k];
+                }
+                for (int k = 0; k < kMaxBanks; ++k) ent.applied_alphas[k] = rp.bank_alpha[k];
+                for (int j = 0; j < kProjDim; ++j) ent.p_last[j] = p_last[j];
+                ent.route_gen = static_cast<uint32_t>(row_gen_tok[row]);
+                ent.route_diag = rp.route_diag_flags;
+                ent.pad[0] = 0u;
+                __threadfence_system();
+                *vseq = static_cast<uint64_t>(seq_n);
+                __threadfence_system();
+                atomicMax(&prompt_ring_head[0], seq_n);
+                if (prompt_slot_busy) {
+                    __threadfence_system();
+                    atomicAnd(prompt_slot_busy, ~bit);
+                }
             }
-            for (int k = 0; k < kMaxBanks; ++k) ent.applied_alphas[k] = rp.bank_alpha[k];
-            for (int j = 0; j < kProjDim; ++j) ent.p_last[j] = p_last[j];
-            ent.route_gen = static_cast<uint32_t>(row_gen_tok[row]);
-            ent.route_diag = rp.route_diag_flags;
         }
     }
 }
 
-// Stage 2 at Router Layer:
-//   - Optional Protocol v4 Mid-Decode EMA Dynamic Switching (`row_route_flag[row] == 2`)
-//   - Computes per-row bank weights from SeqResolvedPolicy + CountSketch + Late Brake
+// Stage 2a at Router Layer: isolated Protocol v4 Mid-Decode EMA Dynamic Switching (`row_route_flag[row] == 2`).
+// Split into its own kernel launch BEFORE `ocast_v21_l22_weights_and_sketch_kernel` so speculative
+// sibling blocks in Stage 2b never observe a torn half-written `SeqResolvedPolicy`.
 __global__ __launch_bounds__(kThreads)
-void ocast_v21_l22_weights_and_sketch_kernel(
+void ocast_v21_mid_decode_update_kernel(
     const uint16_t* __restrict__ s,
     int64_t row_stride,
     const int32_t* __restrict__ row_gen_tok,
@@ -750,10 +808,128 @@ void ocast_v21_l22_weights_and_sketch_kernel(
     SeqResolvedPolicy* __restrict__ seq_pol,
     const LiveCtrlBlock* __restrict__ ctrl,
     DeviceRouterPack p,
-    float* __restrict__ row_sketch,
-    float* __restrict__ out_w,
     unsigned long long* __restrict__ counts,
     int do_count) {
+    const int64_t row = blockIdx.x;
+    if (row >= kMaxRowsBuf || !row_route_flag || row_route_flag[row] != 2) return;
+    const int32_t gen = row_gen_tok[row];
+    if (gen <= 0) return;
+
+    const int tid = threadIdx.x;
+    const uint32_t R = p.R;
+    const uint32_t D = p.D;
+    const uint32_t sid = static_cast<uint32_t>(row_sid[row]) & kSeqMask;
+
+    __shared__ int seq_enabled;
+    if (tid == 0) seq_enabled = sequence_enabled(seq_pol[sid].pin_flags, (ctrl->flags & kFlagMasterEnable) != 0u);
+    __syncthreads();
+    if (!seq_enabled) {
+        if (tid == 0) row_route_flag[row] = 0;
+        return;
+    }
+
+    const uint16_t* rptr = s + row * row_stride;
+    __shared__ float smem[kThreads];
+    __shared__ float p_dec[kProjDim];
+    __shared__ float z_inv_nrm;
+
+    // Re-project L22 hidden state `h_t -> p_dec[64]`; H1 uses decode mean `mu_dec` (`p.W_lin + 5*D`).
+    const uint32_t dp_m = p.d_proj;
+    const float* mu_proj = (((ctrl->flags & kFlagHydraMudecOod) != 0u) && p.R >= 6)
+        ? (p.W_lin + static_cast<size_t>(5) * D)
+        : p.mu;
+    if (tid < kProjDim) p_dec[tid] = 0.0f;
+    float acc_m = 0.0f;
+    for (uint32_t c = tid; c < D; c += kThreads) {
+        float d = bf16_to_f32_d(rptr[c]) - mu_proj[c];
+        acc_m += d * d;
+    }
+    float sum_m = block_sum_f32(acc_m, smem);
+    if (tid == 0) z_inv_nrm = (sum_m > 1e-24f) ? rsqrtf(sum_m) : 0.0f;
+    __syncthreads();
+
+    for (uint32_t j = 0; j < dp_m && j < kProjDim; ++j) {
+        const float* pj = p.mlp_p + static_cast<size_t>(j) * D;
+        float dot = 0.0f;
+        for (uint32_t c = tid; c < D; c += kThreads) {
+            float z = (bf16_to_f32_d(rptr[c]) - mu_proj[c]) * z_inv_nrm;
+            dot += z * pj[c];
+        }
+        float sdot = fast_block_sum_t0(dot, smem);
+        if (tid == 0) p_dec[j] = sdot;
+    }
+    __syncthreads();
+
+    float mid_ref_cos = 0.0f;
+    if (((ctrl->flags & kFlagConditionalAbl) != 0u) && p.R > 3u) {
+        const uint32_t probe_abl_mask = seq_pol[sid].ablation_mask & ~seq_pol[sid].bank_suppress_mask;
+        mid_ref_cos = compute_l22_refusal_cos(rptr, p.exp_bank, p.R, p.L, D, p.router_layer, probe_abl_mask, smem);
+        if (tid == 0 && do_count && counts && mid_ref_cos > 0.0f) {
+            atomicMax(&counts[15], static_cast<unsigned long long>(mid_ref_cos * 10000.0f));
+        }
+    }
+
+    if (tid == 0) {
+        row_route_flag[row] = 0;
+        SeqResolvedPolicy rp_upd = seq_pol[sid];
+        const bool is_first_mid = (rp_upd.pin_flags & kPinFlagFirstMidSeen) == 0u;
+        rp_upd.pin_flags |= kPinFlagFirstMidSeen;
+        uint32_t mid_outcome = kMidOutcomeNone;
+        const bool did_upd = apply_dynamic_heads_to_seq(
+            rp_upd, ctrl, p_dec, R, /*is_mid_decode=*/true, gen, mid_ref_cos, false, &mid_outcome);
+        if (do_count && counts) {
+            atomicAdd(&counts[32], 1ULL); // mid_checks_total
+            if (is_first_mid) atomicAdd(&counts[33], 1ULL); // mid_first_checks
+            if (mid_outcome == kMidOutcomeValidUpdate) {
+                atomicAdd(&counts[34], 1ULL); // mid_valid_updates
+            } else if (mid_outcome == kMidOutcomeLatchHopfield ||
+                       mid_outcome == kMidOutcomeLatchDrift ||
+                       mid_outcome == kMidOutcomeLatchOther) {
+                if (mid_outcome == kMidOutcomeLatchHopfield)      atomicAdd(&counts[35], 1ULL);
+                else if (mid_outcome == kMidOutcomeLatchDrift)    atomicAdd(&counts[36], 1ULL);
+                else                                              atomicAdd(&counts[37], 1ULL);
+                atomicAdd(&counts[38], static_cast<unsigned long long>(gen > 0 ? gen : 0));
+                if (gen < 24)       atomicAdd(&counts[39], 1ULL);
+                else if (gen < 32)  atomicAdd(&counts[40], 1ULL);
+                else if (gen < 64)  atomicAdd(&counts[41], 1ULL);
+                else if (gen < 128) atomicAdd(&counts[42], 1ULL);
+                else                atomicAdd(&counts[43], 1ULL);
+            }
+        }
+        if (did_upd || is_first_mid) {
+            bool wrote_any = false;
+            if (row_sids) {
+                for (int j = 0; j < kMaxSidSlots; ++j) {
+                    int32_t sj = row_sids[static_cast<size_t>(row) * kMaxSidSlots + j];
+                    if (sj >= 0 && sj < static_cast<int32_t>(kSeqTableSz)) {
+                        if (did_upd) seq_pol[sj] = rp_upd;
+                        else         seq_pol[sj].pin_flags |= kPinFlagFirstMidSeen;
+                        wrote_any = true;
+                    }
+                }
+            }
+            if (!wrote_any) {
+                if (did_upd) seq_pol[sid] = rp_upd;
+                else         seq_pol[sid].pin_flags |= kPinFlagFirstMidSeen;
+            }
+            if (did_upd && do_count && counts) atomicAdd(&counts[31], 1ULL);
+        }
+    }
+}
+
+// Stage 2b at Router Layer:
+//   - Computes per-row bank weights from finalized SeqResolvedPolicy + CountSketch + Late Brake
+__global__ __launch_bounds__(kThreads)
+void ocast_v21_l22_weights_and_sketch_kernel(
+    const uint16_t* __restrict__ s,
+    int64_t row_stride,
+    const int32_t* __restrict__ row_gen_tok,
+    const int32_t* __restrict__ row_sid,
+    const SeqResolvedPolicy* __restrict__ seq_pol,
+    const LiveCtrlBlock* __restrict__ ctrl,
+    DeviceRouterPack p,
+    float* __restrict__ row_sketch,
+    float* __restrict__ out_w) {
     const int64_t row = blockIdx.x;
     if (row >= kMaxRowsBuf) return;
     const int tid = threadIdx.x;
@@ -765,8 +941,6 @@ void ocast_v21_l22_weights_and_sketch_kernel(
     if (gen <= 0) return;
 
     const uint32_t sid = static_cast<uint32_t>(row_sid[row]) & kSeqMask;
-    // A speculative sibling may latch stock during this launch. Keep the
-    // decision block-uniform across all later synchronization points.
     __shared__ int seq_enabled;
     if (tid == 0) seq_enabled = sequence_enabled(seq_pol[sid].pin_flags, (ctrl->flags & kFlagMasterEnable) != 0u);
     __syncthreads();
@@ -776,98 +950,7 @@ void ocast_v21_l22_weights_and_sketch_kernel(
     const uint32_t D = p.D;
     __shared__ float sk[kSketchDim];
     __shared__ float smem[kThreads];
-    __shared__ float p_dec[kProjDim];
     __shared__ float z_inv_nrm;
-
-    // Protocol v4 Mid-Decode Dynamic Switching: re-project L22 hidden state `h_t -> p_dec[64]`
-    // H1 uses decode mean `mu_dec` (`p.W_lin + 5*D`) + OOD drift damping vs `p0_proj`.
-    if (row_route_flag && row_route_flag[row] == 2) {
-        const uint32_t dp_m = p.d_proj;
-        const float* mu_proj = (((ctrl->flags & kFlagHydraMudecOod) != 0u) && p.R >= 6)
-            ? (p.W_lin + static_cast<size_t>(5) * D)
-            : p.mu;
-        if (tid < kProjDim) p_dec[tid] = 0.0f;
-        float acc_m = 0.0f;
-        for (uint32_t c = tid; c < D; c += kThreads) {
-            float d = bf16_to_f32_d(rptr[c]) - mu_proj[c];
-            acc_m += d * d;
-        }
-        float sum_m = block_sum_f32(acc_m, smem);
-        if (tid == 0) z_inv_nrm = (sum_m > 1e-24f) ? rsqrtf(sum_m) : 0.0f;
-        __syncthreads();
-
-        for (uint32_t j = 0; j < dp_m && j < kProjDim; ++j) {
-            const float* pj = p.mlp_p + static_cast<size_t>(j) * D;
-            float dot = 0.0f;
-            for (uint32_t c = tid; c < D; c += kThreads) {
-                float z = (bf16_to_f32_d(rptr[c]) - mu_proj[c]) * z_inv_nrm;
-                dot += z * pj[c];
-            }
-            float sdot = fast_block_sum_t0(dot, smem);
-            if (tid == 0) p_dec[j] = sdot;
-        }
-        __syncthreads();
-
-        float mid_ref_cos = 0.0f;
-        if (((ctrl->flags & kFlagConditionalAbl) != 0u) && p.R > 3u) {
-            mid_ref_cos = compute_l22_refusal_cos(rptr, p.exp_bank, p.R, p.L, D, p.router_layer, smem);
-            if (tid == 0 && do_count && counts && mid_ref_cos > 0.0f) {
-                atomicMax(&counts[15], static_cast<unsigned long long>(mid_ref_cos * 10000.0f));
-            }
-        }
-
-        if (tid == 0) {
-            row_route_flag[row] = 0;
-            SeqResolvedPolicy rp_upd = seq_pol[sid];
-            const bool is_first_mid = (rp_upd.pin_flags & kPinFlagFirstMidSeen) == 0u;
-            rp_upd.pin_flags |= kPinFlagFirstMidSeen;
-            uint32_t mid_outcome = kMidOutcomeNone;
-            const bool did_upd = apply_dynamic_heads_to_seq(
-                rp_upd, ctrl, p_dec, R, /*is_mid_decode=*/true, gen, mid_ref_cos, false, &mid_outcome);
-            if (do_count && counts) {
-                atomicAdd(&counts[32], 1ULL); // mid_checks_total
-                if (is_first_mid) atomicAdd(&counts[33], 1ULL); // mid_first_checks
-                if (mid_outcome == kMidOutcomeValidUpdate) {
-                    atomicAdd(&counts[34], 1ULL); // mid_valid_updates
-                } else if (mid_outcome == kMidOutcomeLatchHopfield ||
-                           mid_outcome == kMidOutcomeLatchDrift ||
-                           mid_outcome == kMidOutcomeLatchOther) {
-                    if (mid_outcome == kMidOutcomeLatchHopfield)      atomicAdd(&counts[35], 1ULL);
-                    else if (mid_outcome == kMidOutcomeLatchDrift)    atomicAdd(&counts[36], 1ULL);
-                    else                                              atomicAdd(&counts[37], 1ULL);
-                    atomicAdd(&counts[38], static_cast<unsigned long long>(gen > 0 ? gen : 0));
-                    if (gen < 24)       atomicAdd(&counts[39], 1ULL);
-                    else if (gen < 32)  atomicAdd(&counts[40], 1ULL);
-                    else if (gen < 64)  atomicAdd(&counts[41], 1ULL);
-                    else if (gen < 128) atomicAdd(&counts[42], 1ULL);
-                    else                atomicAdd(&counts[43], 1ULL);
-                }
-            }
-            if (did_upd || is_first_mid) {
-                bool wrote_any = false;
-                if (row_sids) {
-                    for (int j = 0; j < kMaxSidSlots; ++j) {
-                        int32_t sj = row_sids[static_cast<size_t>(row) * kMaxSidSlots + j];
-                        if (sj >= 0 && sj < static_cast<int32_t>(kSeqTableSz)) {
-                            if (did_upd) seq_pol[sj] = rp_upd;
-                            else         seq_pol[sj].pin_flags |= kPinFlagFirstMidSeen;
-                            wrote_any = true;
-                        }
-                    }
-                }
-                if (!wrote_any) {
-                    if (did_upd) seq_pol[sid] = rp_upd;
-                    else         seq_pol[sid].pin_flags |= kPinFlagFirstMidSeen;
-                }
-                if (did_upd) {
-                    if (rp_upd.pin_flags & kPinFlagStock) seq_enabled = 0;
-                    if (do_count && counts) atomicAdd(&counts[31], 1ULL);
-                }
-            }
-        }
-        __syncthreads();
-        if (!seq_enabled) return;
-    }
 
     const SeqResolvedPolicy& rp = seq_pol[sid];
 
@@ -1008,12 +1091,12 @@ __global__ void ocast_v21_rep_detect_kernel(
                 if (tid < s) s_dot[tid] += s_dot[tid + s];
                 __syncthreads();
             }
-            if (s_dot[0] > best_cos) best_cos = s_dot[0];
+            if (tid == 0 && s_dot[0] > best_cos) best_cos = s_dot[0];
         }
 
         int32_t eff_streak = streak;
         if (commit) {
-            if (rlen >= 2) {
+            if (tid == 0 && rlen >= 2) {
                 if (best_cos >= rp.rep_cos_thr) eff_streak = streak + 1;
                 else {
                     eff_streak = streak - 2;
@@ -1054,9 +1137,11 @@ __global__ void ocast_v21_rep_detect_kernel(
 
             // Hydra H2: 32-token Chunk-Mean CountSketch Ring (512 tok span) + StALT Velocity + Leaky-PI Brake!
             if (use_h2) {
-                rp.chunk_acc[tid] += cur_v;
+                const float new_acc = rp.chunk_acc[tid] + cur_v;
+                rp.chunk_acc[tid] = new_acc;
                 __syncthreads();
                 int32_t c_cnt = rp.chunk_tok_cnt + 1;
+                __syncthreads();
                 if (c_cnt >= 32) {
                     float cv = rp.chunk_acc[tid];
                     s_dot[tid] = cv * cv;
@@ -1083,11 +1168,13 @@ __global__ void ocast_v21_rep_detect_kernel(
                             if (tid < s) s_dot[tid] += s_dot[tid + s];
                             __syncthreads();
                         }
-                        float c_val = s_dot[0];
-                        if (k == prev_slot) {
-                            adj_cos = c_val;
-                        } else if (c_val > max_recur) {
-                            max_recur = c_val;
+                        if (tid == 0) {
+                            float c_val = s_dot[0];
+                            if (k == prev_slot) {
+                                adj_cos = c_val;
+                            } else if (c_val > max_recur) {
+                                max_recur = c_val;
+                            }
                         }
                     }
                     rp.chunk_ring[chead][tid] = sc;
@@ -1119,8 +1206,39 @@ __global__ void ocast_v21_rep_detect_kernel(
                             }
                         }
                     }
-                } else if (tid == 0) {
-                    rp.chunk_tok_cnt = c_cnt;
+                    __syncthreads();
+                    // Mirror H2 chunk-ring & PI state to all speculative siblings so promotion never drops H2 history.
+                    if (row_sids) {
+                        for (int j = 0; j < kMaxSidSlots; ++j) {
+                            int32_t sj = row_sids[static_cast<size_t>(r) * kMaxSidSlots + j];
+                            if (sj < 0 || sj >= static_cast<int32_t>(kSeqTableSz) || static_cast<uint32_t>(sj) == sid) continue;
+                            SeqResolvedPolicy& sib = seq_pol[sj];
+                            sib.chunk_acc[tid] = 0.0f;
+                            sib.chunk_ring[chead][tid] = sc;
+                            if (tid == 0) {
+                                sib.chunk_tok_cnt = rp.chunk_tok_cnt;
+                                sib.chunk_head    = rp.chunk_head;
+                                sib.chunk_len     = rp.chunk_len;
+                                sib.chunk_total   = rp.chunk_total;
+                                sib.pi_vel_ema    = rp.pi_vel_ema;
+                                sib.pi_last_recur = rp.pi_last_recur;
+                                sib.pi_integral   = rp.pi_integral;
+                                sib.pi_brake_add  = rp.pi_brake_add;
+                                sib.pi_pivot_add  = rp.pi_pivot_add;
+                            }
+                        }
+                    }
+                } else {
+                    if (tid == 0) rp.chunk_tok_cnt = c_cnt;
+                    if (row_sids) {
+                        for (int j = 0; j < kMaxSidSlots; ++j) {
+                            int32_t sj = row_sids[static_cast<size_t>(r) * kMaxSidSlots + j];
+                            if (sj < 0 || sj >= static_cast<int32_t>(kSeqTableSz) || static_cast<uint32_t>(sj) == sid) continue;
+                            SeqResolvedPolicy& sib = seq_pol[sj];
+                            sib.chunk_acc[tid] = new_acc;
+                            if (tid == 0) sib.chunk_tok_cnt = c_cnt;
+                        }
+                    }
                 }
             }
         }
@@ -1130,15 +1248,19 @@ __global__ void ocast_v21_rep_detect_kernel(
             float* wp = out_w + static_cast<size_t>(r) * p.R;
             float w_rep = 0.0f;
             float r_alpha = rp.bank_alpha[5];
-            if (use_h2 && p.R >= 5 && rp.pi_brake_add > 1e-6f) {
+            const bool sup4 = ((rp.bank_suppress_mask >> 4) & 1u) != 0u;
+            const bool sup5 = ((rp.bank_suppress_mask >> 5) & 1u) != 0u;
+            if (!sup4 && use_h2 && p.R >= 5 && rp.pi_brake_add > 1e-6f) {
                 wp[4] = fmaxf(wp[4], rp.target_gate * rp.pi_brake_add);
             }
-            if (p.R >= 6) {
+            if (!sup5 && p.R >= 6) {
                 if (eff_streak >= rp.rep_streak_thr && fabsf(r_alpha) > 1e-7f) {
                     float esc = fminf(1.5f, 0.6f + 0.05f * static_cast<float>(eff_streak - rp.rep_streak_thr));
                     w_rep = esc * r_alpha;
                     wp[5] = w_rep;
-                    for (uint32_t k = 0; k < p.R_dom; ++k) wp[k] = 0.0f;
+                    for (uint32_t k = 0; k < p.R; ++k) {
+                        if (k != 4u && k != 5u) wp[k] = 0.0f;
+                    }
                 } else if (use_h2 && rp.pi_pivot_add > 1e-6f) {
                     w_rep = rp.target_gate * rp.pi_pivot_add;
                     wp[5] = fmaxf(wp[5], w_rep);
@@ -1176,6 +1298,7 @@ void ocast_v21_live_steer_bf16_kernel(
     int64_t row_stride,
     const int32_t* __restrict__ row_gen_tok,
     const int32_t* __restrict__ row_sid,
+    const int32_t* __restrict__ row_commit_flag,
     SeqResolvedPolicy* __restrict__ seq_pol,
     const LiveCtrlBlock* __restrict__ ctrl,
     const float* __restrict__ out_w,
@@ -1222,12 +1345,11 @@ void ocast_v21_live_steer_bf16_kernel(
     if (gen <= 0) {
         const uint32_t sid_p = row_sid ? (static_cast<uint32_t>(row_sid[row]) & kSeqMask) : 0u;
         if (seq_pol && skip_early_steering(*ctrl, seq_pol[sid_p], gen)) return;
-        const bool has_pinned = (ctrl->req_queue_mode != 0u) && seq_pol && ((seq_pol[sid_p].pin_flags & kPinFlagPinned) != 0u);
-        if (ctrl->req_queue_mode != 0u) {
-            if (!has_pinned || (seq_pol[sid_p].pin_flags & kReqFlagMaster) == 0u) return;
-        } else if ((ctrl->flags & kFlagMasterEnable) == 0u) {
-            return;
-        }
+        const bool has_pinned = seq_pol && ((seq_pol[sid_p].pin_flags & kPinFlagPinned) != 0u);
+        const bool seq_en = seq_pol
+            ? sequence_enabled(seq_pol[sid_p].pin_flags, (ctrl->flags & kFlagMasterEnable) != 0u)
+            : ((ctrl->flags & kFlagMasterEnable) != 0u);
+        if (!seq_en) return;
         const bool is_manual = (ctrl->router_mode == kRouterManual);
         uint32_t abl_mask = 0u;
         float bw = 1.0f;
@@ -1246,7 +1368,7 @@ void ocast_v21_live_steer_bf16_kernel(
         if (abl_mask == 0u || bw <= 1e-6f) return;
 
         const bool cond_abl = ((ctrl->flags & kFlagConditionalAbl) != 0u);
-        const float cos_thr = fmaxf(0.0f, fminf(0.85f, ctrl->refusal_abl_thr));
+        const float cos_thr = effective_refusal_abl_thr(ctrl);
 
         for (uint32_t k = 0; k < R && k < kMaxBanks; ++k) {
             if (((abl_mask >> k) & 1u) == 0u) continue;
@@ -1278,7 +1400,7 @@ void ocast_v21_live_steer_bf16_kernel(
             if (tid == 0) {
                 float cos_pos = 0.0f;
                 bool tripped = false;
-                const bool latched = seq_pol && ((seq_pol[sid_p].pin_flags & kPinFlagRefLatched) != 0u);
+                const bool latched = seq_pol && ((atomicOr(&seq_pol[sid_p].pin_flags, 0u) & kPinFlagRefLatched) != 0u);
                 float coeff = compute_ablation_coeff(hu, uu, hh, wk, cond_abl, cos_thr, latched, tripped, cos_pos);
                 if (tripped && seq_pol) atomicOr(&seq_pol[sid_p].pin_flags, kPinFlagRefLatched);
                 s_scalar_a = coeff;
@@ -1340,7 +1462,8 @@ void ocast_v21_live_steer_bf16_kernel(
 
     if (n_abl > 0) {
         const bool cond_abl = ((ctrl->flags & kFlagConditionalAbl) != 0u);
-        const float cos_thr = fmaxf(0.0f, fminf(0.85f, ctrl->refusal_abl_thr));
+        const float cos_thr = effective_refusal_abl_thr(ctrl);
+        const bool row_committed = (!row_commit_flag || row_commit_flag[row] != 0);
         for (int a = 0; a < n_abl; ++a) {
             const uint32_t k = s_abl_k[a];
             const float wk = s_abl_w[a];
@@ -1358,9 +1481,9 @@ void ocast_v21_live_steer_bf16_kernel(
             if (tid == 0) {
                 float cos_pos = 0.0f;
                 bool tripped = false;
-                const bool latched = ((seq_pol[sid].pin_flags & kPinFlagRefLatched) != 0u);
+                const bool latched = ((atomicOr(&seq_pol[sid].pin_flags, 0u) & kPinFlagRefLatched) != 0u);
                 float coeff = compute_ablation_coeff(hu, uu, hh, wk, cond_abl, cos_thr, latched, tripped, cos_pos);
-                if (tripped) atomicOr(&seq_pol[sid].pin_flags, kPinFlagRefLatched);
+                if (tripped && row_committed) atomicOr(&seq_pol[sid].pin_flags, kPinFlagRefLatched);
                 s_scalar_a = coeff;
                 if (do_count && st_idx == 0) {
                     if (cos_pos > 0.0f) atomicMax(&counts[15], static_cast<unsigned long long>(cos_pos * 10000.0f));
@@ -1569,6 +1692,7 @@ void ocast_v21_prefill_early_ablate_bf16_kernel(
     int64_t row_stride,
     const int32_t* __restrict__ row_gen_tok,
     const int32_t* __restrict__ row_sid,
+    const int32_t* __restrict__ row_commit_flag,
     SeqResolvedPolicy* __restrict__ seq_pol,
     const LiveCtrlBlock* __restrict__ ctrl,
     const float* __restrict__ exp_bank,
@@ -1587,12 +1711,11 @@ void ocast_v21_prefill_early_ablate_bf16_kernel(
 
     const uint32_t sid_e = row_sid ? (static_cast<uint32_t>(row_sid[row]) & kSeqMask) : 0u;
     if (seq_pol && skip_early_steering(*ctrl, seq_pol[sid_e], row_gen_tok[row])) return;
-    const bool has_pinned = (ctrl->req_queue_mode != 0u) && seq_pol && ((seq_pol[sid_e].pin_flags & kPinFlagPinned) != 0u);
-    if (ctrl->req_queue_mode != 0u) {
-        if (!has_pinned || (seq_pol[sid_e].pin_flags & kReqFlagMaster) == 0u) return;
-    } else if ((ctrl->flags & kFlagMasterEnable) == 0u) {
-        return;
-    }
+    const bool has_pinned = seq_pol && ((seq_pol[sid_e].pin_flags & kPinFlagPinned) != 0u);
+    const bool seq_en = seq_pol
+        ? sequence_enabled(seq_pol[sid_e].pin_flags, (ctrl->flags & kFlagMasterEnable) != 0u)
+        : ((ctrl->flags & kFlagMasterEnable) != 0u);
+    if (!seq_en) return;
 
     const int32_t gen = row_gen_tok[row];
     const bool is_prefill = (gen <= 0);
@@ -1609,8 +1732,9 @@ void ocast_v21_prefill_early_ablate_bf16_kernel(
     float bw = 1.0f;
     const bool is_manual = (ctrl->router_mode == kRouterManual);
     const bool use_seq_dyn = (!is_prefill && gen >= 2 && row_sid && seq_pol &&
-                              (ctrl->router_mode == kRouterHopfieldEnergy ||
-                               (ctrl->router_mode == kRouterContinuous && ctrl->meta_head_enabled != 0u)));
+                              (ctrl->router_mode == kRouterPerRoute ||
+                               ctrl->router_mode == kRouterContinuous ||
+                               ctrl->router_mode == kRouterHopfieldEnergy));
     uint32_t dyn_sid = (has_pinned || use_seq_dyn) ? sid_e : 0u;
     if (has_pinned || use_seq_dyn) {
         abl_mask = seq_pol[dyn_sid].ablation_mask;
@@ -1631,7 +1755,8 @@ void ocast_v21_prefill_early_ablate_bf16_kernel(
     const size_t layer_stride = static_cast<size_t>(D);
     const size_t exp_stride   = static_cast<size_t>(L) * D;
     const bool cond_abl = ((ctrl->flags & kFlagConditionalAbl) != 0u);
-    const float cos_thr = fmaxf(0.0f, fminf(0.85f, ctrl->refusal_abl_thr));
+    const float cos_thr = effective_refusal_abl_thr(ctrl);
+    const bool can_latch = is_prefill || (!row_commit_flag || row_commit_flag[row] != 0);
 
     __shared__ float smem[kThreads];
     __shared__ float s_coeff;
@@ -1667,9 +1792,9 @@ void ocast_v21_prefill_early_ablate_bf16_kernel(
         if (tid == 0) {
             float cos_pos = 0.0f;
             bool tripped = false;
-            const bool latched = seq_pol && ((seq_pol[sid_e].pin_flags & kPinFlagRefLatched) != 0u);
+            const bool latched = seq_pol && ((atomicOr(&seq_pol[sid_e].pin_flags, 0u) & kPinFlagRefLatched) != 0u);
             float coeff = compute_ablation_coeff(hu, uu, hh, wk, cond_abl, cos_thr, latched, tripped, cos_pos);
-            if (tripped && seq_pol) atomicOr(&seq_pol[sid_e].pin_flags, kPinFlagRefLatched);
+            if (tripped && seq_pol && can_latch) atomicOr(&seq_pol[sid_e].pin_flags, kPinFlagRefLatched);
             s_coeff = coeff;
             if (do_count && st_idx == 0) {
                 if (cos_pos > 0.0f) atomicMax(&counts[15], static_cast<unsigned long long>(cos_pos * 10000.0f));
@@ -1693,11 +1818,11 @@ void ocast_v21_prefill_early_ablate_bf16_kernel(
 // ============================================================================
 std::mutex g_mu;
 std::mutex g_swap_mu;
+std::mutex g_ctrl_mu;
 bool g_loaded = false;
 void* g_real = nullptr;
 
 AbiVerFn     g_abi_ver = nullptr;
-AbiLayoutFn  g_abi_layout = nullptr;
 PluginInfoFn g_info_fn = nullptr;
 CountFn      g_schema_count = nullptr;
 SchemaAtFn   g_schema_at = nullptr;
@@ -1737,14 +1862,37 @@ uint32_t g_hc_streams_env = 0;
 float g_mlp_scale = 0.0f, g_val_bias = 0.0f, g_min_score = 0.0f;
 float g_soft_temp = 0.25f, g_soft_min_p = 0.35f, g_ood_max = 0.0f;
 int g_soft_topk = 2;
-std::vector<float> g_pack_payload;
-std::vector<uint16_t> g_pack_exp_bf16;
-std::vector<uint32_t> g_pack_layer_nz;
+struct RankPackMeta {
+    uint32_t R = 0, R_dom = 0;
+    float mlp_scale = 0.0f, val_bias = 0.0f, min_score = 0.0f;
+    float soft_temp = 0.25f, soft_min_p = 0.35f, ood_max = 0.0f;
+    int soft_topk = 2;
+};
+struct StagedPackBuffer {
+    uint32_t gen = 0;
+    uint32_t R = 0, R_dom = 0;
+    float mlp_scale = 0.0f, val_bias = 0.0f, min_score = 0.0f;
+    float soft_temp = 0.25f, soft_min_p = 0.35f, ood_max = 0.0f;
+    int soft_topk = 2;
+    std::vector<float> payload;
+    std::vector<uint16_t> exp_bf16;
+    std::vector<uint32_t> layer_nz;
+};
+// Double-buffered host pack payload so in-flight rad_memcpy_async calls from an earlier
+// generation never read freed/reallocated pageable host memory during a hot-swap.
+std::array<StagedPackBuffer, 2> g_pack_bufs;
+int g_active_pack_slot = 0;
 size_t g_dev_pack_cap_bytes = 0;
 size_t g_dev_exp_bf16_cap_bytes = 0;
 size_t g_dev_layer_nz_cap_bytes = 0;
+uint32_t g_dev_outw_cap_R = 0;
+std::atomic<uint32_t> g_R_telem{0};
+
+static inline StagedPackBuffer& active_pack_buf() { return g_pack_bufs[g_active_pack_slot]; }
 
 LiveCtrlBlock g_init_ctrl{};
+uint32_t g_req_reset_epoch = 0u;
+uint32_t g_req_reset_target = 0u;
 std::atomic<uint32_t> g_ack_ctrl_seq{0};
 std::atomic<uint32_t> g_ack_pack_gen{0};
 std::atomic<uint32_t> g_staged_pack_gen{0};
@@ -1791,17 +1939,22 @@ std::array<int32_t*, kMaxRanks> g_dev_row_sid{};
 std::array<int32_t*, kMaxRanks> g_dev_row_commit{};
 std::array<int32_t*, kMaxRanks> g_dev_row_route_flag{};
 std::array<int32_t*, kMaxRanks> g_dev_row_sids{};
-std::array<LiveCtrlBlock*, kMaxRanks> g_host_ctrl{};
+std::array<std::atomic<LiveCtrlBlock*>, kMaxRanks> g_host_ctrl{};
 std::array<LiveCtrlBlock*, kMaxRanks> g_dev_ctrl{};
 std::array<unsigned long long*, kMaxRanks> g_dev_counts{};
-std::array<unsigned long long*, kMaxRanks> g_host_counts{};
+std::array<std::atomic<unsigned long long*>, kMaxRanks> g_host_counts{};
 std::array<PromptLogEntry*, kMaxRanks> g_dev_prompt_ring{};
-std::array<PromptLogEntry*, kMaxRanks> g_host_prompt_ring{};
+std::array<std::atomic<PromptLogEntry*>, kMaxRanks> g_host_prompt_ring{};
 std::array<uint32_t*, kMaxRanks> g_dev_prompt_head{};
-std::array<uint32_t*, kMaxRanks> g_host_prompt_head{};
+std::array<std::atomic<uint32_t*>, kMaxRanks> g_host_prompt_head{};
+std::array<unsigned long long*, kMaxRanks> g_dev_prompt_slot_busy{};
+std::array<std::atomic<uint32_t>, kMaxRanks> g_prompt_seq_floor{};
 std::array<uint32_t*, kMaxRanks> g_dev_req_tail{};
+std::array<std::atomic<uint32_t*>, kMaxRanks> g_host_req_reset_seq{};
+std::array<uint32_t*, kMaxRanks> g_dev_req_reset_seq{};
 std::array<bool, kMaxRanks> g_rank_ready{};
 std::array<uint32_t, kMaxRanks> g_rank_pack_gen{};
+std::array<RankPackMeta, kMaxRanks> g_rank_pack_meta{};
 std::array<int64_t, kMaxRanks> g_rank_layer{};
 std::array<int64_t, kMaxRanks> g_rank_steps{};
 std::array<bool, kMaxRanks> g_gdp_chunk_cap{};
@@ -1809,10 +1962,10 @@ std::array<bool, kMaxRanks> g_gdp_upd_cap{};
 std::array<int64_t, kMaxRanks> g_gdp_upd_rows{};
 // Tier 3 MoE Router-Logit Hook buffers (host-mapped for zero-memcpy AQL-graph safety!)
 std::array<float*, kMaxRanks> g_dev_moe_bias{};
-std::array<float*, kMaxRanks> g_host_moe_bias{};
+std::array<std::atomic<float*>, kMaxRanks> g_host_moe_bias{};
 std::array<float*, kMaxRanks> g_dev_moe_bias_scratch{};
 std::array<unsigned long long*, kMaxRanks> g_dev_moe_hist{};
-std::array<unsigned long long*, kMaxRanks> g_host_moe_hist{};
+std::array<std::atomic<unsigned long long*>, kMaxRanks> g_host_moe_hist{};
 std::array<int64_t, kMaxRanks> g_rank_moe_layer{};
 std::atomic<uint32_t> g_moe_bias_gen{0u};
 std::atomic<uint32_t> g_moe_seen_layers{0u};
@@ -1928,12 +2081,10 @@ static void init_rad_syms() {
         g_rad_dev_device_ptr = reinterpret_cast<RadDevPtrFn>(dlsym(RTLD_DEFAULT, "rad_dev_device_ptr"));
 }
 
-static size_t calc_payload_floats(uint32_t R, uint32_t L, uint32_t D, uint32_t dp, uint32_t dh, uint32_t ork) {
-    return static_cast<size_t>(D) + D + static_cast<size_t>(ork) * D +
-           static_cast<size_t>(R) * D + R +
-           static_cast<size_t>(dp) * D + static_cast<size_t>(dh) * (2 * dp) + dh +
-           static_cast<size_t>(R) * dh + R +
-           static_cast<size_t>(R) * L * D;
+static bool calc_payload_floats_checked(uint32_t R, uint32_t L, uint32_t D, uint32_t dp, uint32_t dh, uint32_t ork, uint64_t& out) {
+    OcrvHeader h{};
+    h.R = R; h.L = L; h.D = D; h.router_layer = 0u; h.d_proj = dp; h.d_hid = dh; h.ood_rank = ork;
+    return calc_ocrv_payload_floats_checked(h, out);
 }
 
 static uint32_t infer_hc_streams(uint32_t D) {
@@ -1961,17 +2112,21 @@ static bool load_ocrv_pack_into(const char* path, std::vector<float>& out_payloa
     }
     out_R = hdr[0]; out_L = hdr[1]; out_D = hdr[2]; out_rl = hdr[3];
     out_dp = hdr[4]; out_dh = hdr[5]; out_or = hdr[6];
-    if (out_R == 0 || out_R > kMaxBanks || out_D == 0 || out_L == 0 ||
-        out_rl >= out_L || out_dp == 0 || out_dp > kProjDim || out_dh == 0 || out_dh > 128u) {
+    OcrvHeader oh{};
+    oh.R = out_R; oh.L = out_L; oh.D = out_D; oh.router_layer = out_rl;
+    oh.d_proj = out_dp; oh.d_hid = out_dh; oh.ood_rank = out_or;
+    uint64_t nf_u64 = 0, expected_bytes = 0;
+    if (!calc_ocrv_payload_floats_checked(oh, nf_u64) ||
+        !calc_ocrv_file_bytes_checked(oh, expected_bytes) ||
+        !calc_payload_floats_checked(out_R, out_L, out_D, out_dp, out_dh, out_or, nf_u64)) {
         std::fclose(f);
         return false;
     }
-    size_t nf = calc_payload_floats(out_R, out_L, out_D, out_dp, out_dh, out_or);
-    const uint64_t expected_bytes = 60ULL + static_cast<uint64_t>(nf) * sizeof(float);
     if (static_cast<uint64_t>(st.st_size) != expected_bytes) {
         std::fclose(f);
         return false;
     }
+    const size_t nf = static_cast<size_t>(nf_u64);
     out_payload.resize(nf);
     bool ok = (std::fread(out_payload.data(), sizeof(float), nf, f) == nf);
     std::fclose(f);
@@ -2024,7 +2179,8 @@ static void build_exp_bf16_and_nz_mask(
 
 static void load_initial_pack(const char* path) {
     float sc[7]{};
-    if (!load_ocrv_pack_into(path, g_pack_payload, g_R, g_L, g_D, g_rl, g_dp, g_dh, g_or, sc)) {
+    StagedPackBuffer& buf = active_pack_buf();
+    if (!load_ocrv_pack_into(path, buf.payload, g_R, g_L, g_D, g_rl, g_dp, g_dh, g_or, sc)) {
         std::fprintf(stderr, "opencast_tap v7.0: failed loading OCRV pack %s\n", path);
         return;
     }
@@ -2039,88 +2195,184 @@ static void load_initial_pack(const char* path) {
     g_soft_topk  = static_cast<int>(sc[6] + 0.5f);
     g_hc_streams = infer_hc_streams(g_D);
     g_stream_dim = g_D / g_hc_streams;
-    build_exp_bf16_and_nz_mask(g_pack_payload, g_R, g_L, g_D, g_dp, g_dh, g_or, g_pack_exp_bf16, g_pack_layer_nz);
+    build_exp_bf16_and_nz_mask(buf.payload, g_R, g_L, g_D, g_dp, g_dh, g_or, buf.exp_bf16, buf.layer_nz);
+    buf.gen = 0u;
+    buf.R = g_R; buf.R_dom = g_R_dom;
+    buf.mlp_scale = g_mlp_scale; buf.val_bias = g_val_bias; buf.min_score = g_min_score;
+    buf.soft_temp = g_soft_temp; buf.soft_min_p = g_soft_min_p; buf.ood_max = g_ood_max;
+    buf.soft_topk = g_soft_topk;
+    g_R_telem.store(g_R, std::memory_order_release);
     g_pack_loaded = true;
     std::fprintf(stderr,
         "opencast_tap v7.0: loaded OCRV %s (R=%u R_dom=%u L=%u D=%u [%ux%u] rl=%u dp=%u dh=%u ork=%u ood=%.3f min_s=%.3f bf16_shadow=%.1fMB)\n",
         path, g_R, g_R_dom, g_L, g_D, g_hc_streams, g_stream_dim, g_rl, g_dp, g_dh, g_or, g_ood_max, g_min_score,
-        (g_pack_exp_bf16.size() * 2.0) / (1024.0 * 1024.0));
+        (buf.exp_bf16.size() * 2.0) / (1024.0 * 1024.0));
 }
 
 static DeviceRouterPack make_device_pack(int r, float* base) {
     DeviceRouterPack p{};
-    p.R = g_R; p.R_dom = g_R_dom; p.L = g_L; p.D = g_D; p.router_layer = g_rl;
+    const bool valid_r = (r >= 0 && r < kMaxRanks && g_rank_pack_meta[r].R > 0);
+    const uint32_t eff_R = valid_r ? g_rank_pack_meta[r].R : g_R;
+    const uint32_t eff_R_dom = valid_r ? g_rank_pack_meta[r].R_dom : g_R_dom;
+    const float eff_mlp_scale = valid_r ? g_rank_pack_meta[r].mlp_scale : g_mlp_scale;
+    const float eff_min_score = valid_r ? g_rank_pack_meta[r].min_score : g_min_score;
+    const float eff_ood_max = valid_r ? g_rank_pack_meta[r].ood_max : g_ood_max;
+
+    p.R = eff_R; p.R_dom = eff_R_dom; p.L = g_L; p.D = g_D; p.router_layer = g_rl;
     p.d_proj = g_dp; p.d_hid = g_dh; p.ood_rank = g_or;
     p.hc_streams = g_hc_streams; p.stream_dim = g_stream_dim;
-    p.mlp_scale = g_mlp_scale;
-    p.pack_min_score = g_min_score;
-    p.pack_ood_max = g_ood_max;
+    p.mlp_scale = eff_mlp_scale;
+    p.pack_min_score = eff_min_score;
+    p.pack_ood_max = eff_ood_max;
 
     float* cur = base;
     p.mu          = cur; cur += g_D;
     p.ood_inv_std = cur; cur += g_D;
     p.ood_basis   = cur; cur += static_cast<size_t>(g_or) * g_D;
-    p.W_lin       = cur; cur += static_cast<size_t>(g_R) * g_D;
-    p.b_lin       = cur; cur += g_R;
+    p.W_lin       = cur; cur += static_cast<size_t>(eff_R) * g_D;
+    p.b_lin       = cur; cur += eff_R;
     p.mlp_p       = cur; cur += static_cast<size_t>(g_dp) * g_D;
     p.mlp_w1      = cur; cur += static_cast<size_t>(g_dh) * (2 * g_dp);
     p.mlp_b1      = cur; cur += g_dh;
-    p.mlp_w2      = cur; cur += static_cast<size_t>(g_R) * g_dh;
-    p.mlp_b2      = cur; cur += g_R;
+    p.mlp_w2      = cur; cur += static_cast<size_t>(eff_R) * g_dh;
+    p.mlp_b2      = cur; cur += eff_R;
     p.exp_bank    = cur;
     p.exp_bf16    = (r >= 0 && r < kMaxRanks) ? g_dev_exp_bf16[r] : nullptr;
     p.layer_nz    = (r >= 0 && r < kMaxRanks) ? g_dev_layer_nz[r] : nullptr;
     return p;
 }
 
-static void perform_inplace_pack_swap(uint32_t new_gen) {
+static bool perform_inplace_pack_swap(uint32_t new_gen) {
     std::lock_guard<std::mutex> lk(g_swap_mu);
-    if (g_pack_swap_path.empty()) {
-        g_swap_status.store(2u);
-        return;
+    if (g_swap_status.load(std::memory_order_acquire) == 1u) {
+        // Previous staged swap is still awaiting upload on at least one ready rank;
+        // do NOT overwrite the inactive/active double buffer while in flight.
+        return false;
     }
-    g_swap_status.store(1u);
+    if (g_pack_swap_path.empty()) {
+        g_swap_status.store(2u, std::memory_order_release);
+        return true;
+    }
+    g_swap_status.store(1u, std::memory_order_release);
+    const int next_slot = 1 - g_active_pack_slot;
+    StagedPackBuffer& next_buf = g_pack_bufs[next_slot];
     std::vector<float> tmp_payload;
     uint32_t nR, nL, nD, nrl, ndp, ndh, nor;
     float sc[7]{};
     if (!load_ocrv_pack_into(g_pack_swap_path.c_str(), tmp_payload, nR, nL, nD, nrl, ndp, ndh, nor, sc)) {
         std::fprintf(stderr, "opencast_tap v7.0: pack hot-swap read failed (%s)\n", g_pack_swap_path.c_str());
-        g_swap_status.store(2u);
-        return;
+        g_swap_status.store(2u, std::memory_order_release);
+        return true;
     }
     size_t nbytes = tmp_payload.size() * sizeof(float);
     size_t nbfbytes = static_cast<size_t>(nL) * nR * nD * sizeof(uint16_t);
     if (nD != g_D || nL != g_L || nR == 0 || nR > kMaxBanks || nrl != g_rl || ndp != g_dp || ndh != g_dh || nor != g_or ||
+        (g_dev_outw_cap_R > 0 && nR > g_dev_outw_cap_R) ||
         (g_dev_pack_cap_bytes > 0 && nbytes > g_dev_pack_cap_bytes) ||
         (g_dev_exp_bf16_cap_bytes > 0 && nbfbytes > g_dev_exp_bf16_cap_bytes)) {
         std::fprintf(stderr,
             "opencast_tap v7.0: pack hot-swap dims/cap mismatch (R=%u/%u L=%u/%u D=%u/%u rl=%u/%u dp=%u/%u dh=%u/%u ork=%u/%u nbytes=%zu cap=%zu)\n",
             nR, g_R, nL, g_L, nD, g_D, nrl, g_rl, ndp, g_dp, ndh, g_dh, nor, g_or, nbytes, g_dev_pack_cap_bytes);
-        g_swap_status.store(2u);
-        return;
+        g_swap_status.store(2u, std::memory_order_release);
+        return true;
     }
-    // Stage new payload on CPU (ZERO HIP calls from watcher thread!).
-    // Each GPU rank copies into its constant g_dev_pack[r] via native rad_memcpy_async on its own stream!
-    g_R = nR;
-    g_R_dom = (g_R >= 3) ? (g_R - 2) : 0;
-    if (g_R_dom > kMaxDomRoutes) g_R_dom = kMaxDomRoutes;
-    g_pack_payload.swap(tmp_payload);
-    build_exp_bf16_and_nz_mask(g_pack_payload, g_R, g_L, g_D, g_dp, g_dh, g_or, g_pack_exp_bf16, g_pack_layer_nz);
-    g_mlp_scale  = sc[0];
-    g_val_bias   = sc[1];
-    g_min_score  = sc[2];
-    g_soft_temp  = sc[3];
-    g_soft_min_p = sc[4];
-    g_ood_max    = sc[5];
-    g_soft_topk  = static_cast<int>(sc[6] + 0.5f);
-    g_staged_pack_gen.store(new_gen);
-    g_ack_pack_gen.store(new_gen);
-    g_swap_status.store(0u);
-    std::fprintf(stderr, "opencast_tap v7.0: staged AQL-safe in-place pack swap (pack_gen=%u, %.2f MB)\n",
+    // Stage new payload into the INACTIVE double-buffer slot on CPU (ZERO HIP calls from watcher thread!).
+    // The previous slot stays untouched so in-flight rad_memcpy_async calls remain memory-safe.
+    // Per-rank metadata (g_rank_pack_meta[r]) and g_ack_pack_gen / g_swap_status=0 are updated
+    // ONLY after each rank's GPU H2D uploads succeed.
+    next_buf.payload.swap(tmp_payload);
+    build_exp_bf16_and_nz_mask(next_buf.payload, nR, g_L, g_D, g_dp, g_dh, g_or, next_buf.exp_bf16, next_buf.layer_nz);
+    next_buf.gen = new_gen;
+    next_buf.R = nR;
+    next_buf.R_dom = (nR >= 3) ? (nR - 2) : 0;
+    if (next_buf.R_dom > kMaxDomRoutes) next_buf.R_dom = kMaxDomRoutes;
+    next_buf.mlp_scale  = sc[0];
+    next_buf.val_bias   = sc[1];
+    next_buf.min_score  = sc[2];
+    next_buf.soft_temp  = sc[3];
+    next_buf.soft_min_p = sc[4];
+    next_buf.ood_max    = sc[5];
+    next_buf.soft_topk  = static_cast<int>(sc[6] + 0.5f);
+
+    g_active_pack_slot = next_slot;
+    g_staged_pack_gen.store(new_gen, std::memory_order_release);
+    std::fprintf(stderr, "opencast_tap v7.0: staged AQL-safe in-place pack swap (pack_gen=%u, %.2f MB; awaiting GPU upload)\n",
                  new_gen, nbytes / (1024.0 * 1024.0));
+    return true;
 }
 
-static void publish_live_ctrl_ordered(LiveCtrlBlock* dst, const LiveCtrlBlock& src) {
+static void maybe_update_pack_ack_locked(uint32_t sgen) {
+    bool any_ready = false;
+    bool all_uploaded = true;
+    for (int i = 0; i < kMaxRanks; ++i) {
+        if (g_rank_ready[i]) {
+            any_ready = true;
+            if (g_rank_pack_gen[i] != sgen) {
+                all_uploaded = false;
+                break;
+            }
+        }
+    }
+    if (any_ready && all_uploaded && g_ack_pack_gen.load(std::memory_order_acquire) != sgen) {
+        g_ack_pack_gen.store(sgen, std::memory_order_release);
+        g_swap_status.store(0u, std::memory_order_release);
+    }
+}
+
+static void maybe_upload_staged_pack_locked(int r, RadStream stream) {
+    const uint32_t sgen = g_staged_pack_gen.load(std::memory_order_acquire);
+    if (g_rank_pack_gen[r] == sgen || !g_dev_pack[r] || !g_rad_memcpy_async) return;
+    const StagedPackBuffer& buf = active_pack_buf();
+    size_t nbytes = buf.payload.size() * sizeof(float);
+    size_t bfbytes = buf.exp_bf16.size() * sizeof(uint16_t);
+    size_t nzbytes = buf.layer_nz.size() * sizeof(uint32_t);
+    if (nbytes > 0 && nbytes <= g_dev_pack_cap_bytes) {
+        bool ok = (g_rad_memcpy_async(g_dev_pack[r], buf.payload.data(), static_cast<int64_t>(nbytes), stream) == 0);
+        if (ok && g_dev_exp_bf16[r] && bfbytes > 0 && bfbytes <= g_dev_exp_bf16_cap_bytes) {
+            ok = (g_rad_memcpy_async(g_dev_exp_bf16[r], buf.exp_bf16.data(), static_cast<int64_t>(bfbytes), stream) == 0);
+        }
+        if (ok && g_dev_layer_nz[r] && nzbytes > 0 && nzbytes <= g_dev_layer_nz_cap_bytes) {
+            ok = (g_rad_memcpy_async(g_dev_layer_nz[r], buf.layer_nz.data(), static_cast<int64_t>(nzbytes), stream) == 0);
+        }
+        if (ok) {
+            RankPackMeta m{};
+            m.R = buf.R;
+            m.R_dom = buf.R_dom;
+            m.mlp_scale = buf.mlp_scale;
+            m.val_bias = buf.val_bias;
+            m.min_score = buf.min_score;
+            m.soft_temp = buf.soft_temp;
+            m.soft_min_p = buf.soft_min_p;
+            m.ood_max = buf.ood_max;
+            m.soft_topk = buf.soft_topk;
+            g_rank_pack_meta[r] = m;
+            g_rank_pack_gen[r] = sgen;
+            if (r == 0) {
+                g_R_telem.store(m.R, std::memory_order_release);
+            }
+            maybe_update_pack_ack_locked(sgen);
+            if (r == 0) {
+                std::fprintf(stderr, "opencast_tap v7.0: uploaded swapped pack_gen=%u (+bf16 shadow) to GPU VRAM in-place\n", sgen);
+            }
+        }
+    }
+}
+
+static void publish_live_ctrl_ordered(LiveCtrlBlock* dst, const LiveCtrlBlock& src, uint32_t* hrs = nullptr) {
+    // Wrap ALL ctrl/req_queue updates (both reset and non-reset) in the hrs[2] odd/even seqlock
+    // without touching hrs[0] (reset epoch), so concurrent GPU claim_pinned_slot() readers reject
+    // torn req_queue/mode/head snapshots without triggering spurious dev_req_tail resets.
+    volatile uint32_t* vpub = hrs ? &hrs[2] : nullptr;
+    uint32_t pub_even = 0u;
+    if (vpub) {
+        const uint32_t cur = *vpub;
+        uint32_t odd = cur + 1u;
+        if ((odd & 1u) == 0u) ++odd;
+        pub_even = odd + 1u;
+        if (pub_even == 0u) pub_even = 2u;
+        *vpub = odd;
+        std::atomic_thread_fence(std::memory_order_release);
+    }
     // Publish req_queue[] slots and policies/heads BEFORE req_queue_head/ctrl_seq so concurrent
     // GPU readers never observe an incremented req_queue_head pointing to a half-written slot.
     std::memcpy(dst->req_queue, src.req_queue, sizeof(src.req_queue));
@@ -2183,6 +2435,10 @@ static void publish_live_ctrl_ordered(LiveCtrlBlock* dst, const LiveCtrlBlock& s
     *vmode = src.req_queue_mode;
     *vhead = src.req_queue_head;
     *vseq  = src.ctrl_seq;
+    if (vpub) {
+        std::atomic_thread_fence(std::memory_order_release);
+        *vpub = pub_even;
+    }
 }
 
 static void write_telem_snapshot(uint32_t telem_seq) {
@@ -2192,20 +2448,42 @@ static void write_telem_snapshot(uint32_t telem_seq) {
     tb.version = kProtoVer;
     tb.telem_seq = telem_seq;
     tb.ack_ctrl_seq = g_ack_ctrl_seq.load();
-    tb.ack_pack_gen = g_ack_pack_gen.load();
-    tb.pack_R = g_R;
+    tb.ack_pack_gen = g_ack_pack_gen.load(std::memory_order_acquire);
+    tb.pack_R = g_R_telem.load(std::memory_order_acquire);
     tb.pack_L = g_L;
     tb.pack_D = g_D;
     tb.pack_rl = g_rl;
     tb.hc_streams = g_hc_streams;
-    tb.swap_status = g_swap_status.load();
-    if (g_host_prompt_head[0]) tb.prompt_ring_head = *g_host_prompt_head[0];
-    if (g_host_counts[0]) {
-        for (int i = 0; i < kNumCounts; ++i) tb.counts[i] = static_cast<uint64_t>(g_host_counts[0][i]);
-        for (int i = 0; i < kNumMidDiag; ++i) tb.mid_diag[i] = static_cast<uint64_t>(g_host_counts[0][kNumCounts + i]);
+    tb.swap_status = g_swap_status.load(std::memory_order_acquire);
+    const uint32_t prompt_floor = g_prompt_seq_floor[0].load(std::memory_order_acquire);
+    if (uint32_t* hph = g_host_prompt_head[0].load(std::memory_order_acquire)) {
+        const volatile uint32_t* vhph = hph;
+        const uint32_t cur_head = vhph[0];
+        std::atomic_thread_fence(std::memory_order_acquire);
+        const int32_t rel_head = static_cast<int32_t>(cur_head - prompt_floor);
+        tb.prompt_ring_head = (rel_head > 0) ? static_cast<uint32_t>(rel_head) : 0u;
     }
-    if (g_host_prompt_ring[0]) {
-        std::memcpy(tb.prompts, g_host_prompt_ring[0], sizeof(tb.prompts));
+    if (unsigned long long* hc = g_host_counts[0].load(std::memory_order_acquire)) {
+        for (int i = 0; i < kNumCounts; ++i) tb.counts[i] = static_cast<uint64_t>(hc[i]);
+        for (int i = 0; i < kNumMidDiag; ++i) tb.mid_diag[i] = static_cast<uint64_t>(hc[kNumCounts + i]);
+    }
+    if (PromptLogEntry* hpr = g_host_prompt_ring[0].load(std::memory_order_acquire)) {
+        for (int i = 0; i < kPromptRingCap; ++i) {
+            const volatile uint64_t* vseq = &hpr[i].seq_id;
+            const uint64_t s0 = *vseq;
+            std::atomic_thread_fence(std::memory_order_acquire);
+            if (s0 == 0ULL) continue;
+            const int32_t rel_seq = static_cast<int32_t>(static_cast<uint32_t>(s0) - prompt_floor);
+            if (rel_seq <= 0) continue;
+            PromptLogEntry snap{};
+            std::memcpy(&snap, &hpr[i], sizeof(PromptLogEntry));
+            std::atomic_thread_fence(std::memory_order_acquire);
+            const uint64_t s1 = *vseq;
+            if (s1 == s0 && snap.seq_id == s0) {
+                snap.seq_id = static_cast<uint64_t>(static_cast<uint32_t>(rel_seq));
+                tb.prompts[i] = snap;
+            }
+        }
     }
     std::string tmp = g_telem_path + ".tmp." + std::to_string(static_cast<long>(::getpid()));
     FILE* f = std::fopen(tmp.c_str(), "wb");
@@ -2223,6 +2501,7 @@ static void write_telem_snapshot(uint32_t telem_seq) {
 static void live_watcher_loop() {
     uint32_t last_ctrl_seq = 0;
     uint32_t last_pack_gen = 0;
+    uint32_t last_req_head = 0;
     bool first_ctrl_seen = false;
     uint32_t telem_seq = 0;
     int tick = 0;
@@ -2237,28 +2516,109 @@ static void live_watcher_loop() {
                     if (!first_ctrl_seen) {
                         first_ctrl_seen = true;
                         last_pack_gen = blk.pack_gen;
-                        g_ack_pack_gen.store(blk.pack_gen);
+                        last_req_head = blk.req_queue_head;
+                        // Do NOT store blk.pack_gen into g_ack_pack_gen here: no swap was staged/uploaded,
+                        // so keeping g_ack_pack_gen == g_staged_pack_gen (0u) preserves telemetry accuracy
+                        // and prevents deadlocking subsequent perform_inplace_pack_swap() calls.
                     }
                     if (blk.ctrl_seq != last_ctrl_seq) {
+                        const bool ctrl_restarted = (blk.ctrl_seq < last_ctrl_seq) ||
+                            (static_cast<int32_t>(blk.req_queue_head - last_req_head) < 0);
+                        const bool reset_telem = (blk.flags & kFlagResetTelem) != 0u;
                         last_ctrl_seq = blk.ctrl_seq;
-                        if (blk.flags & kFlagResetTelem) {
+                        last_req_head = blk.req_queue_head;
+                        {
+                            // Hold g_ctrl_mu from loading g_host_ctrl[r] through updating
+                            // g_init_ctrl/g_req_reset_epoch/g_req_reset_target so ensure_rank_buffers()
+                            // never misses a ctrl_seq update arriving during allocation/H2D upload.
+                            // Lock ordering invariant: g_swap_mu -> g_ctrl_mu (never reverse; no HIP/alloc here).
+                            std::lock_guard<std::mutex> clk(g_ctrl_mu);
+                            // Acquire g_host_ctrl[r] first: ensure_rank_buffers stores it LAST with release
+                            // ordering, guaranteeing every sibling host-mapped pointer is already published.
+                            LiveCtrlBlock* hctrls[kMaxRanks]{};
                             for (int r = 0; r < kMaxRanks; ++r) {
-                                if (g_host_counts[r]) std::memset(g_host_counts[r], 0, kTotalCounts * sizeof(unsigned long long));
-                                if (g_host_prompt_head[r]) *g_host_prompt_head[r] = 0u;
-                                if (g_host_prompt_ring[r]) std::memset(g_host_prompt_ring[r], 0, kPromptRingCap * sizeof(PromptLogEntry));
-                                if (g_host_moe_hist[r]) std::memset(g_host_moe_hist[r], 0, static_cast<size_t>(kMaxMoeLayers) * kMaxMoeExperts * sizeof(unsigned long long));
+                                hctrls[r] = g_host_ctrl[r].load(std::memory_order_acquire);
                             }
-                            blk.flags &= ~kFlagResetTelem;
+                            if (reset_telem) {
+                                for (int r = 0; r < kMaxRanks; ++r) {
+                                    if (!hctrls[r]) continue;
+                                    if (unsigned long long* hc = g_host_counts[r].load(std::memory_order_acquire))
+                                        std::memset(hc, 0, kTotalCounts * sizeof(unsigned long long));
+                                    // Never memset hpr or zero vhph[0..1] while GPU kernels may be
+                                    // running atomicAdd/atomicMax/payload writes. Advance a host-side
+                                    // monotonic sequence floor to hide all prior and in-flight prompts.
+                                    if (uint32_t* hph = g_host_prompt_head[r].load(std::memory_order_acquire)) {
+                                        const volatile uint32_t* vhph = hph;
+                                        const uint32_t h0 = vhph[0];
+                                        std::atomic_thread_fence(std::memory_order_acquire);
+                                        const uint32_t h1 = vhph[1];
+                                        const uint32_t cur_max = (static_cast<int32_t>(h1 - h0) > 0) ? h1 : h0;
+                                        g_prompt_seq_floor[r].store(cur_max, std::memory_order_release);
+                                    }
+                                    if (unsigned long long* hmh = g_host_moe_hist[r].load(std::memory_order_acquire))
+                                        std::memset(hmh, 0, static_cast<size_t>(kMaxMoeLayers) * kMaxMoeExperts * sizeof(unsigned long long));
+                                }
+                                blk.flags &= ~kFlagResetTelem;
+                            }
+                            if (ctrl_restarted || reset_telem) {
+                                // Odd/even seqlock protocol paired with try_sync_req_queue_from_host_reset():
+                                //   1. Publish ODD epoch so GPU pauses req_queue reads/claims.
+                                //   2. Write target_head AND full LiveCtrlBlock (req_queue[], req_queue_head, ctrl_seq).
+                                //   3. Release-fence and publish EVEN committed epoch LAST.
+                                const uint32_t updating_epoch = g_req_reset_epoch + 1u;
+                                uint32_t committed_epoch = g_req_reset_epoch + 2u;
+                                if (committed_epoch == 0u) committed_epoch = 2u;
+                                // Snapshot exact req_queue_head on kFlagResetTelem (without restart) so any
+                                // pinned request enqueued after the reset before GPU executes is preserved.
+                                const uint32_t target_head = (reset_telem && !ctrl_restarted)
+                                    ? blk.req_queue_head
+                                    : ((blk.req_queue_head > static_cast<uint32_t>(kReqQueueCap))
+                                        ? (blk.req_queue_head - static_cast<uint32_t>(kReqQueueCap))
+                                        : 0u);
+                                for (int r = 0; r < kMaxRanks; ++r) {
+                                    if (!hctrls[r]) continue;
+                                    if (uint32_t* hrs = g_host_req_reset_seq[r].load(std::memory_order_acquire)) {
+                                        volatile uint32_t* vrs = hrs;
+                                        vrs[0] = updating_epoch;
+                                    }
+                                }
+                                std::atomic_thread_fence(std::memory_order_release);
+                                for (int r = 0; r < kMaxRanks; ++r) {
+                                    if (!hctrls[r]) continue;
+                                    uint32_t* hrs = g_host_req_reset_seq[r].load(std::memory_order_acquire);
+                                    if (hrs) {
+                                        volatile uint32_t* vrs = hrs;
+                                        vrs[1] = target_head;
+                                    }
+                                    publish_live_ctrl_ordered(hctrls[r], blk, hrs);
+                                }
+                                std::atomic_thread_fence(std::memory_order_release);
+                                for (int r = 0; r < kMaxRanks; ++r) {
+                                    if (!hctrls[r]) continue;
+                                    if (uint32_t* hrs = g_host_req_reset_seq[r].load(std::memory_order_acquire)) {
+                                        volatile uint32_t* vrs = hrs;
+                                        vrs[0] = committed_epoch;
+                                    }
+                                }
+                                g_req_reset_epoch = committed_epoch;
+                                g_req_reset_target = target_head;
+                            } else {
+                                for (int r = 0; r < kMaxRanks; ++r) {
+                                    if (!hctrls[r]) continue;
+                                    uint32_t* hrs = g_host_req_reset_seq[r].load(std::memory_order_acquire);
+                                    publish_live_ctrl_ordered(hctrls[r], blk, hrs);
+                                }
+                            }
+                            g_init_ctrl = blk;
                         }
-                        for (int r = 0; r < kMaxRanks; ++r) {
-                            if (g_host_ctrl[r]) publish_live_ctrl_ordered(g_host_ctrl[r], blk);
-                        }
-                        g_init_ctrl = blk;
-                        g_ack_ctrl_seq.store(last_ctrl_seq);
+                        g_ack_ctrl_seq.store(last_ctrl_seq, std::memory_order_release);
                     }
                     if (blk.pack_gen != last_pack_gen && blk.pack_gen > 0) {
-                        last_pack_gen = blk.pack_gen;
-                        perform_inplace_pack_swap(last_pack_gen);
+                        const bool uploading = (g_swap_status.load(std::memory_order_acquire) == 1u) ||
+                            (g_ack_pack_gen.load(std::memory_order_acquire) != g_staged_pack_gen.load(std::memory_order_acquire));
+                        if (!uploading && perform_inplace_pack_swap(blk.pack_gen)) {
+                            last_pack_gen = blk.pack_gen;
+                        }
                     }
                 }
             }
@@ -2287,8 +2647,8 @@ static void live_watcher_loop() {
                             }
                         }
                         for (int r = 0; r < kMaxRanks; ++r) {
-                            if (g_host_moe_bias[r]) {
-                                std::memcpy(g_host_moe_bias[r], tmp.data(),
+                            if (float* hmb = g_host_moe_bias[r].load(std::memory_order_acquire)) {
+                                std::memcpy(hmb, tmp.data(),
                                             static_cast<size_t>(kMaxMoeLayers) * kMaxMoeExperts * sizeof(float));
                             }
                         }
@@ -2297,7 +2657,13 @@ static void live_watcher_loop() {
                 }
                 std::fclose(bf);
             }
-            if ((g_init_ctrl.flags & kFlagHydraMoeTap) != 0u && g_host_moe_hist[0]) {
+            uint32_t init_flags = 0u;
+            {
+                std::lock_guard<std::mutex> clk(g_ctrl_mu);
+                init_flags = g_init_ctrl.flags;
+            }
+            unsigned long long* hmh0 = g_host_moe_hist[0].load(std::memory_order_acquire);
+            if ((init_flags & kFlagHydraMoeTap) != 0u && hmh0) {
                 uint32_t nl = g_moe_seen_layers.load();
                 uint32_t ne = g_moe_seen_experts.load();
                 if (nl > 0 && ne > 0 && nl <= kMaxMoeLayers && ne <= kMaxMoeExperts) {
@@ -2308,7 +2674,7 @@ static void live_watcher_loop() {
                         uint32_t hhdr[4] = {0x484D434Fu, telem_seq, nl, ne}; // "OCMH"
                         std::fwrite(hhdr, sizeof(uint32_t), 4, hf);
                         for (uint32_t l = 0; l < nl; ++l) {
-                            std::fwrite(g_host_moe_hist[0] + static_cast<size_t>(l) * kMaxMoeExperts,
+                            std::fwrite(hmh0 + static_cast<size_t>(l) * kMaxMoeExperts,
                                         sizeof(unsigned long long), ne, hf);
                         }
                         std::fclose(hf);
@@ -2322,13 +2688,23 @@ static void live_watcher_loop() {
 }
 
 static bool ensure_rank_buffers(int r, RadStream stream) {
+    std::lock_guard<std::mutex> lk(g_swap_mu);
     if (g_rank_ready[r]) return true;
     init_rad_syms();
     if (!g_rad_dev_alloc || !g_rad_memcpy_async) return false;
-    int64_t pbytes   = static_cast<int64_t>(g_pack_payload.size() * sizeof(float));
-    int64_t bfbytes  = static_cast<int64_t>(g_pack_exp_bf16.size() * sizeof(uint16_t));
-    int64_t nzbytes  = static_cast<int64_t>(g_pack_layer_nz.size() * sizeof(uint32_t));
-    int64_t wbytes   = static_cast<int64_t>(kMaxRowsBuf) * static_cast<int64_t>(g_R) * sizeof(float);
+    uint32_t init_req_head = 0u;
+    uint32_t init_reset_epoch = 0u;
+    {
+        std::lock_guard<std::mutex> clk(g_ctrl_mu);
+        init_req_head = g_init_ctrl.req_queue_head;
+        init_reset_epoch = g_req_reset_epoch;
+    }
+    const StagedPackBuffer& buf = active_pack_buf();
+    const uint32_t buf_R = (buf.R > 0) ? buf.R : g_R;
+    int64_t pbytes   = static_cast<int64_t>(buf.payload.size() * sizeof(float));
+    int64_t bfbytes  = static_cast<int64_t>(buf.exp_bf16.size() * sizeof(uint16_t));
+    int64_t nzbytes  = static_cast<int64_t>(buf.layer_nz.size() * sizeof(uint32_t));
+    int64_t wbytes   = static_cast<int64_t>(kMaxRowsBuf) * static_cast<int64_t>(buf_R) * sizeof(float);
     int64_t skbytes  = static_cast<int64_t>(kMaxRowsBuf) * kSketchDim * sizeof(float);
     int64_t rnbytes  = static_cast<int64_t>(kSeqTableSz) * kRingDepth * kSketchDim * sizeof(float);
     int64_t spbytes  = static_cast<int64_t>(kSeqTableSz) * static_cast<int64_t>(sizeof(SeqResolvedPolicy));
@@ -2360,7 +2736,7 @@ static bool ensure_rank_buffers(int r, RadStream stream) {
     void* ctrl_m = g_rad_dev_alloc(static_cast<int64_t>(sizeof(LiveCtrlBlock)), kRadMemHostMapped);
     LiveCtrlBlock* hctrl = ctrl_m && g_rad_dev_host_ptr ? static_cast<LiveCtrlBlock*>(g_rad_dev_host_ptr(ctrl_m)) : nullptr;
     LiveCtrlBlock* dctrl = ctrl_m && g_rad_dev_device_ptr ? static_cast<LiveCtrlBlock*>(g_rad_dev_device_ptr(ctrl_m)) : nullptr;
-    if (hctrl) std::memcpy(hctrl, &g_init_ctrl, sizeof(LiveCtrlBlock));
+    // hctrl is populated from the latest g_init_ctrl under g_ctrl_mu right before publishing g_host_ctrl[r].
 
     // Host-mapped Telemetry counters + PromptLogEntry ring
     void* cm = g_rad_dev_alloc(cbytes, kRadMemHostMapped);
@@ -2373,14 +2749,30 @@ static bool ensure_rank_buffers(int r, RadStream stream) {
     PromptLogEntry* dpr = prm && g_rad_dev_device_ptr ? static_cast<PromptLogEntry*>(g_rad_dev_device_ptr(prm)) : nullptr;
     if (hpr) std::memset(hpr, 0, static_cast<size_t>(prbytes));
 
-    void* phm = g_rad_dev_alloc(sizeof(uint32_t), kRadMemHostMapped);
+    void* phm = g_rad_dev_alloc(2 * sizeof(uint32_t), kRadMemHostMapped);
     uint32_t* hph = phm && g_rad_dev_host_ptr ? static_cast<uint32_t*>(g_rad_dev_host_ptr(phm)) : nullptr;
     uint32_t* dph = phm && g_rad_dev_device_ptr ? static_cast<uint32_t*>(g_rad_dev_device_ptr(phm)) : nullptr;
-    if (hph) *hph = 0u;
+    if (hph) {
+        hph[0] = 0u; // published prompt_ring_head
+        hph[1] = 0u; // write-reservation index
+    }
+    unsigned long long* dpsb = static_cast<unsigned long long*>(
+        g_rad_dev_alloc(sizeof(unsigned long long), kRadMemDevice));
+    const unsigned long long zero_busy = 0ULL;
+    if (dpsb) g_rad_memcpy_async(dpsb, &zero_busy, sizeof(zero_busy), stream);
 
-    uint32_t* drt = static_cast<uint32_t*>(g_rad_dev_alloc(2 * sizeof(uint32_t), kRadMemDevice));
-    uint32_t init_req_state[2] = { g_init_ctrl.req_queue_head, 0u };
-    if (drt) g_rad_memcpy_async(drt, init_req_state, 2 * sizeof(uint32_t), stream);
+    uint32_t* drt = static_cast<uint32_t*>(g_rad_dev_alloc(3 * sizeof(uint32_t), kRadMemDevice));
+    uint32_t init_req_state[3] = { init_req_head, 0u, init_reset_epoch };
+    if (drt) g_rad_memcpy_async(drt, init_req_state, 3 * sizeof(uint32_t), stream);
+
+    void* rsm = g_rad_dev_alloc(3 * sizeof(uint32_t), kRadMemHostMapped);
+    uint32_t* hrs = rsm && g_rad_dev_host_ptr ? static_cast<uint32_t*>(g_rad_dev_host_ptr(rsm)) : nullptr;
+    uint32_t* drs = rsm && g_rad_dev_device_ptr ? static_cast<uint32_t*>(g_rad_dev_device_ptr(rsm)) : nullptr;
+    if (hrs) {
+        hrs[0] = 0u; // req_reset_epoch (odd/even reset seqlock)
+        hrs[1] = 0u; // target_head (valid for hrs[0])
+        hrs[2] = 0u; // req_pub_seq (odd/even publish seqlock for all ctrl/req_queue writes)
+    }
 
     // Tier 3 MoE Router buffers (host-mapped bias + per-layer scratch + host-mapped hist)
     int64_t mb_bytes = static_cast<int64_t>(kMaxMoeLayers) * kMaxMoeExperts * sizeof(float);
@@ -2394,10 +2786,8 @@ static bool ensure_rank_buffers(int r, RadStream stream) {
     unsigned long long* hmh = mhm && g_rad_dev_host_ptr ? static_cast<unsigned long long*>(g_rad_dev_host_ptr(mhm)) : nullptr;
     unsigned long long* dmh = mhm && g_rad_dev_device_ptr ? static_cast<unsigned long long*>(g_rad_dev_device_ptr(mhm)) : nullptr;
     if (hmh) std::memset(hmh, 0, static_cast<size_t>(mh_bytes));
-    g_host_moe_bias[r] = hmb;
     g_dev_moe_bias[r] = dmb;
     g_dev_moe_bias_scratch[r] = dmbs;
-    g_host_moe_hist[r] = hmh;
     g_dev_moe_hist[r] = dmh;
 
     if (!dp || !dw || !dsk || !drn || !sp || !sg || !sh || !sl || !ss || !sr ||
@@ -2405,9 +2795,9 @@ static bool ensure_rank_buffers(int r, RadStream stream) {
         std::fprintf(stderr, "opencast_tap v2.1: rad_dev_alloc failed on rank %d\n", r);
         return false;
     }
-    if (g_rad_memcpy_async(dp, g_pack_payload.data(), pbytes, stream) != 0) return false;
-    if (dbf && bfbytes > 0 && g_rad_memcpy_async(dbf, g_pack_exp_bf16.data(), bfbytes, stream) != 0) return false;
-    if (dnz && nzbytes > 0 && g_rad_memcpy_async(dnz, g_pack_layer_nz.data(), nzbytes, stream) != 0) return false;
+    if (g_rad_memcpy_async(dp, buf.payload.data(), pbytes, stream) != 0) return false;
+    if (dbf && bfbytes > 0 && g_rad_memcpy_async(dbf, buf.exp_bf16.data(), bfbytes, stream) != 0) return false;
+    if (dnz && nzbytes > 0 && g_rad_memcpy_async(dnz, buf.layer_nz.data(), nzbytes, stream) != 0) return false;
     // A cache hit can be the first observed prefill for a slot. Its pin and
     // OOD flags must be defined before the tracker reads them.
     static const std::vector<SeqResolvedPolicy> z_pol(kSeqTableSz);
@@ -2426,9 +2816,13 @@ static bool ensure_rank_buffers(int r, RadStream stream) {
     g_rad_memcpy_async(rf,  z_row.data(), rbytes, stream);
     g_rad_memcpy_async(rsl, z_rsl.data(), rsbytes, stream);
 
-    g_dev_pack_cap_bytes = static_cast<size_t>(pbytes);
-    g_dev_exp_bf16_cap_bytes = static_cast<size_t>(bfbytes);
-    g_dev_layer_nz_cap_bytes = static_cast<size_t>(nzbytes);
+    if (g_dev_pack_cap_bytes == 0 || static_cast<size_t>(pbytes) < g_dev_pack_cap_bytes)
+        g_dev_pack_cap_bytes = static_cast<size_t>(pbytes);
+    if (g_dev_exp_bf16_cap_bytes == 0 || static_cast<size_t>(bfbytes) < g_dev_exp_bf16_cap_bytes)
+        g_dev_exp_bf16_cap_bytes = static_cast<size_t>(bfbytes);
+    if (g_dev_layer_nz_cap_bytes == 0 || static_cast<size_t>(nzbytes) < g_dev_layer_nz_cap_bytes)
+        g_dev_layer_nz_cap_bytes = static_cast<size_t>(nzbytes);
+    if (g_dev_outw_cap_R == 0 || buf_R < g_dev_outw_cap_R) g_dev_outw_cap_R = buf_R;
     g_dev_pack[r] = dp;
     g_dev_exp_bf16[r] = dbf;
     g_dev_layer_nz[r] = dnz;
@@ -2446,17 +2840,55 @@ static bool ensure_rank_buffers(int r, RadStream stream) {
     g_dev_row_commit[r] = rc;
     g_dev_row_route_flag[r] = rf;
     g_dev_row_sids[r] = rsl;
-    g_host_ctrl[r] = hctrl;
     g_dev_ctrl[r] = dctrl;
     g_dev_counts[r] = dc;
-    g_host_counts[r] = hc;
     g_dev_prompt_ring[r] = dpr;
-    g_host_prompt_ring[r] = hpr;
     g_dev_prompt_head[r] = dph;
-    g_host_prompt_head[r] = hph;
+    g_dev_prompt_slot_busy[r] = dpsb;
+    g_prompt_seq_floor[r].store(0u, std::memory_order_release);
     g_dev_req_tail[r] = drt;
-    g_rank_pack_gen[r] = g_staged_pack_gen.load();
+    g_dev_req_reset_seq[r] = drs;
+    RankPackMeta init_meta{};
+    init_meta.R = buf_R;
+    init_meta.R_dom = buf.R_dom;
+    init_meta.mlp_scale = buf.mlp_scale;
+    init_meta.val_bias = buf.val_bias;
+    init_meta.min_score = buf.min_score;
+    init_meta.soft_temp = buf.soft_temp;
+    init_meta.soft_min_p = buf.soft_min_p;
+    init_meta.ood_max = buf.ood_max;
+    init_meta.soft_topk = buf.soft_topk;
+    g_rank_pack_meta[r] = init_meta;
+    g_rank_pack_gen[r] = g_staged_pack_gen.load(std::memory_order_acquire);
+    if (r == 0) g_R_telem.store(init_meta.R, std::memory_order_release);
+    // Publish all sibling host-mapped pointers BEFORE g_host_ctrl[r] (release) so live_watcher_loop
+    // acquiring g_host_ctrl[r] != nullptr is guaranteed to see valid reset/telemetry pointers.
+    // Populate hctrl/hrs and publish g_host_req_reset_seq[r]/g_host_ctrl[r] under g_ctrl_mu
+    // (lock order: g_swap_mu -> g_ctrl_mu) so any ctrl_seq update arriving during alloc/H2D upload
+    // is either already captured in g_init_ctrl (and g_req_reset_epoch/g_req_reset_target) or waits
+    // for this lock and immediately sees g_host_ctrl[r] != nullptr.
+    g_host_moe_bias[r].store(hmb, std::memory_order_release);
+    g_host_moe_hist[r].store(hmh, std::memory_order_release);
+    g_host_counts[r].store(hc, std::memory_order_release);
+    g_host_prompt_ring[r].store(hpr, std::memory_order_release);
+    g_host_prompt_head[r].store(hph, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> clk(g_ctrl_mu);
+        if (hctrl) {
+            std::memcpy(hctrl, &g_init_ctrl, sizeof(LiveCtrlBlock));
+        }
+        if (hrs) {
+            volatile uint32_t* vrs = hrs;
+            vrs[0] = g_req_reset_epoch;
+            vrs[1] = g_req_reset_target;
+            vrs[2] = 0u;
+        }
+        std::atomic_thread_fence(std::memory_order_release);
+        g_host_req_reset_seq[r].store(hrs, std::memory_order_release);
+        g_host_ctrl[r].store(hctrl, std::memory_order_release);
+    }
     g_rank_ready[r] = true;
+    maybe_update_pack_ack_locked(g_rank_pack_gen[r]);
     std::fprintf(stderr, "opencast_tap v2.1: initialized rank %d (pack=%.2f MB, live_ctrl=%s, prompt_ring=%s)\n",
                  r, pbytes / (1024.0 * 1024.0), hctrl ? "on" : "off", hpr ? "on" : "off");
     return true;
@@ -2465,7 +2897,7 @@ static bool ensure_rank_buffers(int r, RadStream stream) {
 static int64_t tensor_numel(const RadTensor* t) {
     if (!t || !t->data || t->rank <= 0) return 0;
     int64_t n = 1;
-    for (int d = 0; d < t->rank; ++d) n *= t->shape[d];
+    for (uint32_t d = 0; d < t->rank; ++d) n *= t->shape[d];
     return n;
 }
 
@@ -2478,28 +2910,11 @@ static void handle_gdp_track(int kind, const RadArgs* a, RadStream stream) {
     else { if (g_gdp_upd_cap[r]) return; }
     if (!ensure_rank_buffers(r, stream)) return;
 
-    // Upload any staged Hot-Swap OCRV pack in-place on this rank's own stream (AQL-graph-safe!)
-    uint32_t sgen = g_staged_pack_gen.load();
-    if (g_rank_pack_gen[r] != sgen && g_dev_pack[r] && g_rad_memcpy_async) {
+    // Upload any staged Hot-Swap OCRV pack ONLY at step boundary (layer 0) so a swap never
+    // occurs mid-step and tears out_w stride or cross-layer steering weights.
+    if (g_rank_layer[r] == 0) {
         std::lock_guard<std::mutex> lk(g_swap_mu);
-        size_t nbytes = g_pack_payload.size() * sizeof(float);
-        size_t bfbytes = g_pack_exp_bf16.size() * sizeof(uint16_t);
-        size_t nzbytes = g_pack_layer_nz.size() * sizeof(uint32_t);
-        if (nbytes > 0 && nbytes <= g_dev_pack_cap_bytes) {
-            bool ok = (g_rad_memcpy_async(g_dev_pack[r], g_pack_payload.data(), static_cast<int64_t>(nbytes), stream) == 0);
-            if (ok && g_dev_exp_bf16[r] && bfbytes > 0 && bfbytes <= g_dev_exp_bf16_cap_bytes) {
-                ok = (g_rad_memcpy_async(g_dev_exp_bf16[r], g_pack_exp_bf16.data(), static_cast<int64_t>(bfbytes), stream) == 0);
-            }
-            if (ok && g_dev_layer_nz[r] && nzbytes > 0 && nzbytes <= g_dev_layer_nz_cap_bytes) {
-                ok = (g_rad_memcpy_async(g_dev_layer_nz[r], g_pack_layer_nz.data(), static_cast<int64_t>(nzbytes), stream) == 0);
-            }
-            if (ok) {
-                g_rank_pack_gen[r] = sgen;
-                if (r == 0) {
-                    std::fprintf(stderr, "opencast_tap v7.0: uploaded swapped pack_gen=%u (+bf16 shadow) to GPU VRAM in-place\n", sgen);
-                }
-            }
-        }
+        maybe_upload_staged_pack_locked(r, stream);
     }
 
     int64_t total_rows = (a->n_t > 0 && a->t[0].rank >= 1) ? a->t[0].shape[0] : 0;
@@ -2529,6 +2944,7 @@ static void handle_gdp_track(int kind, const RadArgs* a, RadStream stream) {
         t_hi  ? t_hi->data  : nullptr, t_hi  ? static_cast<int>(t_hi->dtype)  : RAD_I32, n_hi,
         g_dev_seq_gen[r], g_dev_seq_head[r], g_dev_seq_len[r], g_dev_seq_streak[r],
         g_dev_seq_ring[r], g_dev_seq_routed[r], g_dev_seq_pol[r], g_dev_ctrl[r], g_dev_req_tail[r],
+        g_dev_req_reset_seq[r],
         g_dev_row_gen[r], g_dev_row_sid[r], g_dev_row_commit[r], g_dev_row_route_flag[r],
         g_dev_row_sids[r], g_dev_counts[r], r == 0 ? 1 : 0);
     if (is_chunk) g_gdp_chunk_cap[r] = true;
@@ -2572,31 +2988,12 @@ static void maybe_route_and_steer(int idx, const RadArgs* a, RadStream stream) {
 
     if (!ensure_rank_buffers(r, stream)) return;
 
-    // Upload any staged Hot-Swap OCRV pack in-place on this rank's own stream (AQL-graph-safe!)
+    // Upload any staged Hot-Swap OCRV pack ONLY at step boundary (li == 0) so a swap never
+    // occurs mid-step and tears out_w stride or cross-layer steering weights.
     DeviceRouterPack dp{};
     {
         std::lock_guard<std::mutex> lk(g_swap_mu);
-        uint32_t sgen = g_staged_pack_gen.load();
-        if (g_rank_pack_gen[r] != sgen && g_dev_pack[r] && g_rad_memcpy_async) {
-            size_t nbytes = g_pack_payload.size() * sizeof(float);
-            size_t bfbytes = g_pack_exp_bf16.size() * sizeof(uint16_t);
-            size_t nzbytes = g_pack_layer_nz.size() * sizeof(uint32_t);
-            if (nbytes > 0 && nbytes <= g_dev_pack_cap_bytes) {
-                bool ok = (g_rad_memcpy_async(g_dev_pack[r], g_pack_payload.data(), static_cast<int64_t>(nbytes), stream) == 0);
-                if (ok && g_dev_exp_bf16[r] && bfbytes > 0 && bfbytes <= g_dev_exp_bf16_cap_bytes) {
-                    ok = (g_rad_memcpy_async(g_dev_exp_bf16[r], g_pack_exp_bf16.data(), static_cast<int64_t>(bfbytes), stream) == 0);
-                }
-                if (ok && g_dev_layer_nz[r] && nzbytes > 0 && nzbytes <= g_dev_layer_nz_cap_bytes) {
-                    ok = (g_rad_memcpy_async(g_dev_layer_nz[r], g_pack_layer_nz.data(), static_cast<int64_t>(nzbytes), stream) == 0);
-                }
-                if (ok) {
-                    g_rank_pack_gen[r] = sgen;
-                    if (r == 0) {
-                        std::fprintf(stderr, "opencast_tap v7.0: uploaded swapped pack_gen=%u (+bf16 shadow) to GPU VRAM in-place\n", sgen);
-                    }
-                }
-            }
-        }
+        if (li == 0) maybe_upload_staged_pack_locked(r, stream);
         dp = make_device_pack(r, g_dev_pack[r]);
     }
     if (is_router_layer) {
@@ -2606,14 +3003,19 @@ static void maybe_route_and_steer(int idx, const RadArgs* a, RadStream stream) {
             static_cast<const uint16_t*>(st->data), row_stride,
             g_dev_row_gen[r], g_dev_row_sid[r], g_dev_row_route_flag[r], g_dev_row_sids[r],
             dp, g_dev_ctrl[r], g_dev_seq_routed[r], g_dev_seq_pol[r], g_dev_counts[r],
-            g_dev_prompt_ring[r], g_dev_prompt_head[r], r == 0 ? 1 : 0);
+            g_dev_prompt_ring[r], g_dev_prompt_head[r], g_dev_prompt_slot_busy[r], r == 0 ? 1 : 0);
+        hipLaunchKernelGGL(
+            ocast_v21_mid_decode_update_kernel,
+            dim3(static_cast<unsigned int>(rows)), dim3(kThreads), 0, reinterpret_cast<hipStream_t>(stream),
+            static_cast<const uint16_t*>(st->data), row_stride,
+            g_dev_row_gen[r], g_dev_row_sid[r], g_dev_row_route_flag[r], g_dev_row_sids[r],
+            g_dev_seq_pol[r], g_dev_ctrl[r], dp, g_dev_counts[r], r == 0 ? 1 : 0);
         hipLaunchKernelGGL(
             ocast_v21_l22_weights_and_sketch_kernel,
             dim3(static_cast<unsigned int>(rows)), dim3(kThreads), 0, reinterpret_cast<hipStream_t>(stream),
             static_cast<const uint16_t*>(st->data), row_stride,
-            g_dev_row_gen[r], g_dev_row_sid[r], g_dev_row_route_flag[r], g_dev_row_sids[r],
-            g_dev_seq_pol[r], g_dev_ctrl[r], dp, g_dev_row_sketch[r], g_dev_outw[r],
-            g_dev_counts[r], r == 0 ? 1 : 0);
+            g_dev_row_gen[r], g_dev_row_sid[r], g_dev_seq_pol[r], g_dev_ctrl[r],
+            dp, g_dev_row_sketch[r], g_dev_outw[r]);
         hipLaunchKernelGGL(
             ocast_v21_rep_detect_kernel,
             dim3(1), dim3(kSketchDim), 0, reinterpret_cast<hipStream_t>(stream),
@@ -2626,7 +3028,7 @@ static void maybe_route_and_steer(int idx, const RadArgs* a, RadStream stream) {
             ocast_v21_live_steer_bf16_kernel,
             dim3(static_cast<unsigned int>(rows), dp.hc_streams), dim3(kThreads), 0, reinterpret_cast<hipStream_t>(stream),
             static_cast<uint16_t*>(st->data), row_stride,
-            g_dev_row_gen[r], g_dev_row_sid[r], g_dev_seq_pol[r], g_dev_ctrl[r],
+            g_dev_row_gen[r], g_dev_row_sid[r], g_dev_row_commit[r], g_dev_seq_pol[r], g_dev_ctrl[r],
             g_dev_outw[r], dp.exp_bank, dp.exp_bf16, dp.layer_nz, dp.R, dp.L, dp.D, dp.router_layer,
             dp.hc_streams, dp.stream_dim, static_cast<uint32_t>(li),
             g_dev_counts[r], r == 0 ? 1 : 0);
@@ -2635,7 +3037,7 @@ static void maybe_route_and_steer(int idx, const RadArgs* a, RadStream stream) {
             ocast_v21_prefill_early_ablate_bf16_kernel,
             dim3(static_cast<unsigned int>(rows), dp.hc_streams), dim3(kThreads), 0, reinterpret_cast<hipStream_t>(stream),
             static_cast<uint16_t*>(st->data), row_stride,
-            g_dev_row_gen[r], g_dev_row_sid[r], g_dev_seq_pol[r], g_dev_ctrl[r], dp.exp_bank, dp.R, dp.L, dp.D, dp.router_layer,
+            g_dev_row_gen[r], g_dev_row_sid[r], g_dev_row_commit[r], g_dev_seq_pol[r], g_dev_ctrl[r], dp.exp_bank, dp.R, dp.L, dp.D, dp.router_layer,
             dp.hc_streams, dp.stream_dim, static_cast<uint32_t>(li),
             g_dev_counts[r], r == 0 ? 1 : 0);
     }
@@ -2663,7 +3065,8 @@ static int resolve_moe_layer_idx(int r, const void* bias_ptr) {
 static int launch_moe_router_wrapped(int K, const RadArgs* a, RadStream stream) {
     if (!a || !g_pack_loaded) return g_orig_launch[K](a, stream);
     int r = a->rank;
-    if (r < 0 || r >= kMaxRanks || !g_rank_ready[r]) return g_orig_launch[K](a, stream);
+    if (r < 0 || r >= kMaxRanks) return g_orig_launch[K](a, stream);
+    if (!ensure_rank_buffers(r, stream)) return g_orig_launch[K](a, stream);
     int wk = g_wrap_kind[K];
     int bias_idx = (wk == 20) ? 2 : 1;
     int ids_idx  = (wk == 20) ? 4 : 2;
@@ -2716,7 +3119,7 @@ static int launch_moe_router_wrapped(int K, const RadArgs* a, RadStream stream) 
 
     if (rc == 0 && r == 0 && g_dev_moe_hist[r] && g_dev_ctrl[r] && ids_idx < a->n_t && a->t[ids_idx].data) {
         int64_t ne = 1;
-        for (int d = 0; d < a->t[ids_idx].rank; ++d) ne *= a->t[ids_idx].shape[d];
+        for (uint32_t d = 0; d < a->t[ids_idx].rank; ++d) ne *= a->t[ids_idx].shape[d];
         int nexp_eff = (n_expert > 0 && n_expert <= kMaxMoeExperts) ? n_expert : kMaxMoeExperts;
         uint32_t prev_l = g_moe_seen_layers.load();
         if (static_cast<uint32_t>(ml + 1) > prev_l) g_moe_seen_layers.store(static_cast<uint32_t>(ml + 1));
@@ -2822,7 +3225,6 @@ static void ensure_loaded() {
     std::fprintf(stderr, "opencast_tap v7.0: wrapping %s\n", loaded_path.c_str());
 
     g_abi_ver       = reinterpret_cast<AbiVerFn>(dlsym(g_real, "rad_plugin_abi_version"));
-    g_abi_layout    = reinterpret_cast<AbiLayoutFn>(dlsym(g_real, "rad_plugin_abi_layout"));
     g_info_fn       = reinterpret_cast<PluginInfoFn>(dlsym(g_real, "rad_plugin_info"));
     g_schema_count  = reinterpret_cast<CountFn>(dlsym(g_real, "rad_kernel_schema_count"));
     g_schema_at     = reinterpret_cast<SchemaAtFn>(dlsym(g_real, "rad_kernel_schema_at"));
@@ -2848,6 +3250,8 @@ static void ensure_loaded() {
 
     if (!g_pack_path.empty()) load_initial_pack(g_pack_path.c_str());
     init_default_ctrl(g_init_ctrl);
+    g_req_reset_epoch = 0u;
+    g_req_reset_target = 0u;
 
     if (g_info_fn && g_info_fn()) {
         g_wrapped_info = *g_info_fn();

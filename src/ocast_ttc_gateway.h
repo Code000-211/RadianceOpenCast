@@ -23,11 +23,16 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace ocast {
 
 /* Pure C++ TTC helpers (DeepConf W=2048, fenced code extraction, canonicalization, Python syntax). */
 double      ttc_deepconf_lowest_group(const double* token_conf, size_t n, size_t window = 2048);
+void        ttc_extract_token_conf_from_sse(const std::string& sse_json, std::vector<double>* out_conf);
+bool        ttc_text_closed_think(const std::string& text);
+bool        ttc_text_truncated_in_think(const std::string& text);
+std::string ttc_extract_final_answer_text(const std::string& text);
 std::string ttc_extract_last_fenced_code(const std::string& s);
 std::string ttc_canonicalize_answer(const std::string& ans, const std::string& route_name);
 bool        ttc_python_code_syntax_sane(const std::string& code);
@@ -44,6 +49,7 @@ struct TtcGatewayConfig {
     std::string backend_host         = "127.0.0.1";
     int         backend_port         = 8080;
     bool        in_process_telemetry = true;        /* true inside opencast.so, false in sidecar */
+    int         upstream_timeout_sec = 1800;        /* idle timeout for backend HTTP/SSE streams (0 = unlimited) */
 };
 
 struct TtcGatewayStats {

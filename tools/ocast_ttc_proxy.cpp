@@ -38,6 +38,8 @@ void print_usage(const char* prog) {
                  "      --v7-proxy-only         Enable v7 DEER+EAT / s1 mode without live_ctrl.bin IPC\n"
                  "  -m, --model     <name>      Default model name for /v1/models (v7 mode)\n"
                  "      --no-deer               Disable Cost-Aware DEER+EAT early exit (v7 mode)\n"
+                 "      --deer-probe-max-tokens <n>  Max tokens for DEER probe pass (default: 1024)\n"
+                 "      --deer-min-think <n>    Min thinking tokens before DEER triggers (default: 6000)\n"
                  "      --no-s1                 Disable s1 Budget Forcing on capped requests (v7 mode)\n"
                  "      --no-deepconf           Disable DeepConf 1x rewind on reasoning collapse (v7 mode)\n"
                  "      --deepconf-thr <f>      DeepConf window mean logprob threshold (default: -1.15)\n"
@@ -58,9 +60,13 @@ int main(int argc, char** argv) {
 #endif
     std::string bundle_path;
     std::string live_ctrl_path;
+    bool explicit_bundle = false;
+    bool explicit_live_ctrl = false;
     bool v7_proxy_only = false;
     bool deer_on = true, s1_on = true, creative_bypass_on = true;
     bool deepconf_on = true, struct_guard_on = true;
+    int deer_probe_max_tokens = 1024;
+    int deer_min_think = 6000;
     double deepconf_thr = -1.15;
     std::string model_name = "nemochonk-nano-95b-v1-next";
     if (const char* env_b = std::getenv("OPENCAST_BUNDLE"); env_b && *env_b) {
@@ -86,6 +92,7 @@ int main(int argc, char** argv) {
         }
         if ((std::strcmp(a, "-c") == 0 || std::strcmp(a, "--live-ctrl") == 0) && i + 1 < argc) {
             live_ctrl_path = argv[++i];
+            explicit_live_ctrl = true;
             continue;
         }
         if (std::strcmp(a, "--v7-proxy-only") == 0) {
@@ -97,6 +104,30 @@ int main(int argc, char** argv) {
             continue;
         }
         if (std::strcmp(a, "--no-deer") == 0) { deer_on = false; continue; }
+        if (std::strcmp(a, "--deer-probe-max-tokens") == 0 && i + 1 < argc) {
+            const char* vs = argv[++i];
+            char* endp = nullptr;
+            errno = 0;
+            long v = std::strtol(vs, &endp, 10);
+            if (errno != 0 || !endp || endp == vs || *endp != '\0' || v <= 0 || v > 65536) {
+                std::fprintf(stderr, "ocast-ttc-proxy: invalid --deer-probe-max-tokens value '%s' (expected 1..65536)\n", vs);
+                return 2;
+            }
+            deer_probe_max_tokens = static_cast<int>(v);
+            continue;
+        }
+        if (std::strcmp(a, "--deer-min-think") == 0 && i + 1 < argc) {
+            const char* vs = argv[++i];
+            char* endp = nullptr;
+            errno = 0;
+            long v = std::strtol(vs, &endp, 10);
+            if (errno != 0 || !endp || endp == vs || *endp != '\0' || v < 0 || v > 1000000) {
+                std::fprintf(stderr, "ocast-ttc-proxy: invalid --deer-min-think value '%s' (expected >= 0)\n", vs);
+                return 2;
+            }
+            deer_min_think = static_cast<int>(v);
+            continue;
+        }
         if (std::strcmp(a, "--no-s1") == 0) { s1_on = false; continue; }
         if (std::strcmp(a, "--no-deepconf") == 0) { deepconf_on = false; continue; }
         if (std::strcmp(a, "--deepconf-thr") == 0 && i + 1 < argc) {
@@ -115,6 +146,7 @@ int main(int argc, char** argv) {
         if (std::strcmp(a, "--no-creative-bypass") == 0) { creative_bypass_on = false; continue; }
         if ((std::strcmp(a, "-b") == 0 || std::strcmp(a, "--bundle") == 0) && i + 1 < argc) {
             bundle_path = argv[++i];
+            explicit_bundle = true;
             continue;
         }
         if ((std::strcmp(a, "-l") == 0 || std::strcmp(a, "--listen") == 0) && i + 1 < argc) {
@@ -130,6 +162,18 @@ int main(int argc, char** argv) {
         return 2;
     }
 
+    if (explicit_bundle && (explicit_live_ctrl || v7_proxy_only)) {
+        std::fprintf(stderr, "ocast-ttc-proxy: --bundle cannot be combined with --live-ctrl or --v7-proxy-only\n");
+        return 2;
+    }
+    if (v7_proxy_only) {
+        /* Explicit --v7-proxy-only must NEVER touch OPENCAST_LIVE_CTRL from the environment. */
+        live_ctrl_path.clear();
+    } else if (explicit_bundle) {
+        /* Explicit --bundle takes precedence over env OPENCAST_LIVE_CTRL. */
+        live_ctrl_path.clear();
+    }
+
     if (!live_ctrl_path.empty() || v7_proxy_only) {
         if (listen_spec.empty())  listen_spec  = "127.0.0.1:8200";
         if (backend_spec.empty()) backend_spec = "127.0.0.1:8098";
@@ -138,6 +182,8 @@ int main(int argc, char** argv) {
         cfg.default_model         = model_name;
         cfg.deer_early_exit       = deer_on;
         cfg.cost_aware_deer_eat   = deer_on;
+        cfg.deer_probe_max_tokens = deer_probe_max_tokens;
+        cfg.deer_min_think_tok    = deer_min_think;
         cfg.s1_budget_forcing     = s1_on;
         cfg.deepconf_backtrack    = deepconf_on;
         cfg.deepconf_conf_thr     = deepconf_thr;
@@ -161,11 +207,12 @@ int main(int argc, char** argv) {
         std::signal(SIGTERM, on_signal);
         std::fprintf(stderr,
                      "ocast-ttc-proxy v7.0: listening on http://%s:%d/v1 -> backend http://%s:%d "
-                     "(live_ctrl=%s, deer_eat=%d, s1=%d, deepconf=%d[thr=%.2f], struct_guard=%d, creative_bypass=%d)\n",
+                     "(live_ctrl=%s, deer_eat=%d[min=%d,probe_mt=%d], s1=%d, deepconf=%d[thr=%.2f], struct_guard=%d, creative_bypass=%d)\n",
                      cfg.listen_host.c_str(), gw.bound_port(),
                      cfg.backend_host.c_str(), cfg.backend_port,
                      live_ctrl_path.empty() ? "<proxy-only>" : live_ctrl_path.c_str(),
-                     (int)cfg.deer_early_exit, (int)cfg.s1_budget_forcing,
+                     (int)cfg.deer_early_exit, cfg.deer_min_think_tok, cfg.deer_probe_max_tokens,
+                     (int)cfg.s1_budget_forcing,
                      (int)cfg.deepconf_backtrack, cfg.deepconf_conf_thr,
                      (int)cfg.struct_guard, (int)cfg.creative_stock_bypass);
         while (!g_quit.load(std::memory_order_acquire)) {

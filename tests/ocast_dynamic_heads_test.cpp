@@ -2,6 +2,7 @@
 #include "ocast_seq_tracker.h"
 
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
@@ -465,7 +466,533 @@ static void check_mid_decode_stride_monotonic() {
     CHECK(rep_commits == 3 && post16_commits == 1);
 }
 
+static void check_fixloop_r1_regressions() {
+    // ABI invariants (#78.8)
+    CHECK(sizeof(LiveCtrlBlock) == 32768);
+    CHECK(sizeof(LiveTelemBlock) == 32768);
+    CHECK(offsetof(LiveCtrlBlock, hopfield_K) == 14992);
+    CHECK(offsetof(LiveCtrlBlock, pad) == 27436);
+
+    // #19: Never hardcode bank 16u (guardrail_obedience CNP in 18/22-bank packs; OOB in 14-bank packs).
+    {
+        auto c = make_controller();
+        c.router_mode = kRouterContinuous;
+        c.flags = kFlagMasterEnable | kFlagConditionalAbl;
+        c.alpha_head_enabled = 0;
+        c.alpha_head_blend = 0.0f;
+        c.meta_head_enabled = 1;
+        c.meta_head_blend = 1.0f;
+        c.meta_active_mask = 0xFFu;
+        c.meta_head_b[7] = c.meta_head_max[7] = 1.25f;
+        c.refusal_abl_thr = 0.10f;
+        c.decode_ema = 0.5f;
+        auto& bp = c.policies[kRouteBypass];
+        bp.bank_alpha[3] = 0.0f;
+        bp.bank_alpha[16] = 0.015f; // CNP guardrail_obedience vector
+        bp.ablation_mask = (1u << 3); // bit 16 intentionally NOT set
+        auto rp = running(c);
+        CHECK(apply_dynamic_heads_to_seq(rp, &c, id, 18, false, 1, 0.25f));
+        CHECK((rp.ablation_mask & (1u << 3)) != 0u);
+        CHECK((rp.ablation_mask & (1u << 16)) == 0u);
+        CHECK(std::fabs(rp.bank_alpha[16] - 0.015f) < 1e-6f);
+        CHECK(rp.bank_alpha[3] >= 1.24f);
+
+        // R=14: out-of-bounds bank 16 and bank 18 must never be touched even if set in base_ablation_mask.
+        bp.ablation_mask = (1u << 3) | (1u << 16) | (1u << 18);
+        rp = running(c);
+        CHECK(apply_dynamic_heads_to_seq(rp, &c, id, 14, false, 1, 0.25f));
+        CHECK((rp.ablation_mask & (1u << 3)) != 0u);
+        CHECK((rp.ablation_mask & (1u << 16)) == 0u);
+        CHECK((rp.ablation_mask & (1u << 18)) == 0u);
+    }
+
+    // #76.1: claim_pinned_slot supports full kReqQueueCap=16 FIFO and wrap-around without dropping at >4.
+    {
+        LiveCtrlBlock ctrl{};
+        ctrl.req_queue_mode = 1u;
+        ctrl.req_queue_head = 12u;
+        for (int i = 0; i < 12; ++i) {
+            ctrl.req_queue[i].flags_override = kReqFlagMaster | kReqFlagPinExact;
+            ctrl.req_queue[i].policy.bank_alpha[0] = 0.001f * static_cast<float>(i + 1);
+        }
+        uint32_t tail = 0u;
+        for (int i = 0; i < 12; ++i) {
+            SeqResolvedPolicy out{};
+            CHECK(claim_pinned_slot(&ctrl, &tail, kPinFlagPrefillFresh, static_cast<uint32_t>(i + 1), out));
+            CHECK(std::fabs(out.bank_alpha[0] - 0.001f * static_cast<float>(i + 1)) < 1e-6f);
+        }
+        CHECK(tail == 12u);
+        SeqResolvedPolicy empty_out{};
+        CHECK(!claim_pinned_slot(&ctrl, &tail, kPinFlagPrefillFresh, 99u, empty_out));
+
+        // Overflow (>16): keeps newest kReqQueueCap=16 items (4..19).
+        ctrl.req_queue_head = 20u;
+        for (int i = 0; i < 20; ++i) {
+            ctrl.req_queue[i % kReqQueueCap].flags_override = kReqFlagMaster;
+            ctrl.req_queue[i % kReqQueueCap].policy.bank_alpha[0] = 0.01f * static_cast<float>(i);
+        }
+        tail = 0u;
+        SeqResolvedPolicy first_live{};
+        CHECK(claim_pinned_slot(&ctrl, &tail, 0u, 1u, first_live));
+        CHECK(tail == 5u);
+        CHECK(std::fabs(first_live.bank_alpha[0] - 0.04f) < 1e-6f);
+
+        // uint32_t wrap-around: tail=0xFFFFFFFE, head=2 -> 4 pending items.
+        ctrl.req_queue_head = 2u;
+        tail = 0xFFFFFFFEu;
+        int got = 0;
+        while (claim_pinned_slot(&ctrl, &tail, 0u, 1u, empty_out)) ++got;
+        CHECK(got == 4 && tail == 2u);
+    }
+
+    // #76.2: sync_req_queue_tail recovers from controller restart (head < tail), reset_to_head, and mode==0.
+    {
+        LiveCtrlBlock ctrl{};
+        ctrl.req_queue_mode = 1u;
+        ctrl.req_queue_head = 1u;
+        uint32_t tail = 50u;
+        uint32_t last_ep = 0u;
+        sync_req_queue_tail(&ctrl, &tail, 0u, 0u, &last_ep);
+        CHECK(tail == 0u);
+        SeqResolvedPolicy out{};
+        ctrl.req_queue[0].flags_override = kReqFlagMaster;
+        ctrl.req_queue[0].policy.bank_alpha[2] = 0.042f;
+        CHECK(claim_pinned_slot(&ctrl, &tail, 0u, 1u, out));
+        CHECK(std::fabs(out.bank_alpha[2] - 0.042f) < 1e-6f && tail == 1u);
+
+        // Explicit kFlagResetTelem at exact target_head=10 drops stale unconsumed slots <=10.
+        ctrl.req_queue_head = 10u;
+        tail = 7u;
+        sync_req_queue_tail(&ctrl, &tail, 1u, 10u, &last_ep);
+        CHECK(tail == 10u && last_ep == 1u);
+
+        // Direct mode (mode==0) keeps tail pinned to head.
+        ctrl.req_queue_mode = 0u;
+        ctrl.req_queue_head = 77u;
+        sync_req_queue_tail(&ctrl, &tail, 1u, 10u, &last_ep);
+        CHECK(tail == 77u);
+    }
+
+    // #77.1: Lexicographic sibling pick prefers higher gen_tok, breaking ties by rep_len.
+    {
+        std::vector<int32_t> seq_gen(kSeqTableSz, 0);
+        std::vector<int32_t> seq_head(kSeqTableSz, 0);
+        std::vector<int32_t> seq_len(kSeqTableSz, 0);
+        std::vector<int32_t> seq_streak(kSeqTableSz, 0);
+        std::vector<int32_t> seq_routed(kSeqTableSz, 0);
+        std::vector<SeqResolvedPolicy> seq_pol(kSeqTableSz);
+        std::vector<float> seq_ring(static_cast<size_t>(kSeqTableSz) * kRingDepth * kSketchDim, 0.0f);
+
+        auto init_slot = [&](uint32_t s, int32_t g, int32_t rl, float marker) {
+            seq_routed[s] = 1;
+            seq_gen[s] = g;
+            seq_len[s] = rl;
+            seq_head[s] = rl % kRingDepth;
+            seq_pol[s].req_epoch = 7u;
+            seq_pol[s].pi_integral = marker;
+        };
+        init_slot(1u, 10, 16, 1.0f); // Lower gen, higher rep_len -> MUST NOT beat slot 2!
+        init_slot(2u, 12, 2,  2.0f); // Higher gen, lower rep_len
+        init_slot(3u, 12, 5,  3.0f); // Same gen as 2, higher rep_len -> WINNER!
+
+        int32_t slots[kMaxSidSlots] = {1, 2, 3, -1, -1, -1};
+        LiveCtrlBlock ctrl{};
+        uint32_t tail = 0u, ep = 7u;
+        auto tr = track_decode_sequence(slots, 3, 1u, seq_gen.data(), seq_head.data(), seq_len.data(),
+                                        seq_streak.data(), seq_ring.data(), seq_routed.data(),
+                                        seq_pol.data(), &ctrl, &tail, &ep);
+        CHECK(!tr.need_route && tr.prev_base == 12);
+        CHECK(seq_gen[1] == 12 && seq_len[1] == 5 && std::fabs(seq_pol[1].pi_integral - 3.0f) < 1e-6f);
+    }
+
+    // #77.4: Unified refusal_abl_thr fallback & clamp.
+    {
+        LiveCtrlBlock ctrl{};
+        ctrl.refusal_abl_thr = 0.0f;
+        CHECK(std::fabs(effective_refusal_abl_thr(&ctrl) - 0.06f) < 1e-6f);
+        ctrl.refusal_abl_thr = -0.2f;
+        CHECK(std::fabs(effective_refusal_abl_thr(&ctrl) - 0.06f) < 1e-6f);
+        ctrl.refusal_abl_thr = std::numeric_limits<float>::quiet_NaN();
+        CHECK(std::fabs(effective_refusal_abl_thr(&ctrl) - 0.06f) < 1e-6f);
+        ctrl.refusal_abl_thr = 0.95f;
+        CHECK(std::fabs(effective_refusal_abl_thr(&ctrl) - 0.85f) < 1e-6f);
+        ctrl.refusal_abl_thr = 0.15f;
+        CHECK(std::fabs(effective_refusal_abl_thr(&ctrl) - 0.15f) < 1e-6f);
+    }
+
+    // #77.5: Continuous mode must NOT double-EMA bank 3 when alpha_head_enabled=1 and meta_head[7]>=thr.
+    {
+        auto c = make_controller();
+        c.router_mode = kRouterContinuous;
+        c.flags = kFlagMasterEnable | kFlagConditionalAbl;
+        c.alpha_head_enabled = 1;
+        c.alpha_head_blend = 1.0f;
+        c.alpha_active_mask = 0xFFFFFFFFu;
+        c.active_topk = 0;
+        c.alpha_head_b[3] = 0.0f;
+        c.meta_head_enabled = 1;
+        c.meta_head_blend = 1.0f;
+        c.meta_active_mask = (1u << 7);
+        c.meta_head_b[7] = c.meta_head_max[7] = 1.0f;
+        c.refusal_abl_thr = 0.10f;
+        c.decode_ema = 0.25f;
+        c.policies[kRouteBypass].bank_alpha[3] = 0.0f;
+        auto rp = running(c);
+        rp.bank_alpha[3] = 0.20f;
+        CHECK(apply_dynamic_heads_to_seq(rp, &c, id, 18, true, 256, 0.0f));
+        // Single EMA: (1 - 0.25) * 0.20 + 0.25 * 1.0 = 0.40 (double-EMA would have produced 0.3625).
+        CHECK(std::fabs(rp.bank_alpha[3] - 0.40f) < 1e-6f);
+    }
+
+    // #78.3: Float EMA shadow prevents rounding stall on rep_streak_thr and gen_start.
+    {
+        auto c = make_controller();
+        c.router_mode = kRouterContinuous;
+        c.flags = kFlagMasterEnable;
+        c.alpha_head_enabled = 0;
+        c.meta_head_enabled = 1;
+        c.meta_head_blend = 1.0f;
+        c.meta_active_mask = (1u << 3) | (1u << 5);
+        c.meta_head_b[3] = c.meta_head_max[3] = 0.98f; // target gen_start = 1000 * 0.98 = 980
+        c.meta_head_b[5] = c.meta_head_max[5] = 40.0f / 56.0f; // target rep_streak_thr = 40
+        c.decode_ema = 0.02f;
+        c.policies[kRouteBypass].gen_start = 1000;
+        c.policies[kRouteBypass].gen_full = 2024;
+        c.policies[kRouteBypass].rep_streak_thr = 56;
+        auto rp = running(c);
+        for (int i = 0; i < 4; ++i) {
+            CHECK(apply_dynamic_heads_to_seq(rp, &c, id, 18, true, 256 + i * 16, 0.0f));
+        }
+        CHECK(rp.rep_streak_thr < 56);
+        CHECK(rp.gen_start < 1000);
+    }
+
+    // #78.4: Tree-speculative decode batches with q_len > 8 are not misclassified as prefills,
+    // while R2 #86 tightens the fallback threshold to 32 so medium prefix-cache hits (33..64) prefill.
+    {
+        CHECK(!is_prefill_sequence(0, 1, 16, true));
+        CHECK(!is_prefill_sequence(0, 1, 32, true));
+        CHECK(is_prefill_sequence(0, 1, 33, true));
+        CHECK(is_prefill_sequence(0, 1, 64, true));
+        CHECK(is_prefill_sequence(0, 1, 16, false));
+        CHECK(is_prefill_sequence(0, 1, 128, true));
+        CHECK(is_prefill_sequence(1, 1, 2, true));
+        CHECK(is_prefill_sequence(0, 0, 1, true));
+    }
+}
+
+static void check_fixloop_r2_regressions() {
+    // #82: kFlagResetTelem snapshots exact target_head=H; a pinned request enqueued at H+1
+    // before GPU runs sync_req_queue_tail must NEVER be dropped.
+    {
+        LiveCtrlBlock ctrl{};
+        ctrl.req_queue_mode = 1u;
+        ctrl.req_queue_head = 11u; // Reset arrived at H=10, then new request enqueued at slot 10 (head=11)
+        ctrl.req_queue[10].flags_override = kReqFlagMaster | kReqFlagPinExact;
+        ctrl.req_queue[10].policy.bank_alpha[0] = 0.037f;
+        uint32_t tail = 7u;
+        uint32_t last_ep = 0u;
+        sync_req_queue_tail(&ctrl, &tail, 1u, 10u, &last_ep);
+        CHECK(tail == 10u && last_ep == 1u);
+        SeqResolvedPolicy out{};
+        CHECK(claim_pinned_slot(&ctrl, &tail, kPinFlagPrefillFresh, 1u, out));
+        CHECK(std::fabs(out.bank_alpha[0] - 0.037f) < 1e-6f && tail == 11u);
+        CHECK(!claim_pinned_slot(&ctrl, &tail, kPinFlagPrefillFresh, 2u, out));
+
+        // Wrap-around target_head: reset at 0xFFFFFFFE, 3 new requests arrive (head=1) -> keeps all 3.
+        ctrl.req_queue_head = 1u;
+        tail = 0xFFFFFFF0u;
+        sync_req_queue_tail(&ctrl, &tail, 2u, 0xFFFFFFFEu, &last_ep);
+        CHECK(tail == 0xFFFFFFFEu && last_ep == 2u);
+
+        // Out-of-window target_head (>kReqQueueCap behind head) falls back to live ring window.
+        ctrl.req_queue_head = 30u;
+        tail = 0u;
+        sync_req_queue_tail(&ctrl, &tail, 3u, 10u, &last_ep);
+        CHECK(tail == (30u - static_cast<uint32_t>(kReqQueueCap)));
+
+        // Controller restart after reset (head < target_head) falls back to live ring window.
+        ctrl.req_queue_head = 2u;
+        tail = 20u;
+        sync_req_queue_tail(&ctrl, &tail, 4u, 10u, &last_ep);
+        CHECK(tail == 0u);
+    }
+
+    // #84: Unrouted-primary sibling fallback must pick highest (gen_tok, rep_len), not first match.
+    {
+        std::vector<int32_t> seq_gen(kSeqTableSz, 0);
+        std::vector<int32_t> seq_head(kSeqTableSz, 0);
+        std::vector<int32_t> seq_len(kSeqTableSz, 0);
+        std::vector<int32_t> seq_streak(kSeqTableSz, 0);
+        std::vector<int32_t> seq_routed(kSeqTableSz, 0);
+        std::vector<SeqResolvedPolicy> seq_pol(kSeqTableSz);
+        std::vector<float> seq_ring(static_cast<size_t>(kSeqTableSz) * kRingDepth * kSketchDim, 0.0f);
+
+        // Primary slot 1 is unrouted (same epoch 9, not fresh).
+        seq_routed[1] = 0;
+        seq_pol[1].req_epoch = 9u;
+        seq_pol[1].pin_flags = 0u;
+
+        // Sibling 2 is lower-index and stale; sibling 3 has higher gen; sibling 4 ties gen with higher rep_len.
+        auto set_sib = [&](uint32_t s, int32_t g, int32_t rl, int32_t st, float marker) {
+            seq_routed[s] = 1;
+            seq_gen[s] = g;
+            seq_len[s] = rl;
+            seq_head[s] = rl % kRingDepth;
+            seq_streak[s] = st;
+            seq_pol[s].req_epoch = 9u;
+            seq_pol[s].pi_integral = marker;
+        };
+        set_sib(2u, 10, 16, 1, 1.0f);
+        set_sib(3u, 14, 3,  2, 2.0f);
+        set_sib(4u, 14, 6,  5, 3.0f);
+
+        int32_t slots[kMaxSidSlots] = {1, 2, 3, 4, -1, -1};
+        LiveCtrlBlock ctrl{};
+        uint32_t tail = 0u, ep = 9u;
+        auto tr = track_decode_sequence(slots, 4, 1u, seq_gen.data(), seq_head.data(), seq_len.data(),
+                                        seq_streak.data(), seq_ring.data(), seq_routed.data(),
+                                        seq_pol.data(), &ctrl, &tail, &ep);
+        CHECK(!tr.need_route && tr.prev_base == 14);
+        CHECK(seq_routed[1] == 1 && seq_gen[1] == 14 && seq_len[1] == 6 && seq_streak[1] == 5);
+        CHECK(std::fabs(seq_pol[1].pi_integral - 3.0f) < 1e-6f);
+        CHECK(std::fabs(seq_pol[2].pi_integral - 3.0f) < 1e-6f);
+    }
+
+    // #85: Stale sibling dropped for exactly kRingDepth (16) tokens has matching rep_len==16 & rep_head,
+    // yet different seq_gen_tok / streak / ring content. need_rep_sync must sync ring & streak!
+    {
+        std::vector<int32_t> seq_gen(kSeqTableSz, 0);
+        std::vector<int32_t> seq_head(kSeqTableSz, 0);
+        std::vector<int32_t> seq_len(kSeqTableSz, 0);
+        std::vector<int32_t> seq_streak(kSeqTableSz, 0);
+        std::vector<int32_t> seq_routed(kSeqTableSz, 0);
+        std::vector<SeqResolvedPolicy> seq_pol(kSeqTableSz);
+        std::vector<float> seq_ring(static_cast<size_t>(kSeqTableSz) * kRingDepth * kSketchDim, 0.0f);
+
+        const size_t stride = static_cast<size_t>(kRingDepth) * kSketchDim;
+        // Source slot 5 at gen=40, len=16, head=4, streak=7, ring[0]=0.88.
+        seq_routed[5] = 1;
+        seq_gen[5] = 40;
+        seq_len[5] = kRingDepth;
+        seq_head[5] = 4;
+        seq_streak[5] = 7;
+        seq_pol[5].req_epoch = 11u;
+        seq_ring[5 * stride + 0] = 0.88f;
+
+        // Sibling slot 6 wrapped by exact multiple of kRingDepth: gen=24, SAME len=16 & head=4 & streak=7!
+        seq_routed[6] = 1;
+        seq_gen[6] = 24;
+        seq_len[6] = kRingDepth;
+        seq_head[6] = 4;
+        seq_streak[6] = 7;
+        seq_pol[6].req_epoch = 11u;
+        seq_ring[6 * stride + 0] = -0.25f;
+
+        int32_t slots[kMaxSidSlots] = {5, 6, -1, -1, -1, -1};
+        LiveCtrlBlock ctrl{};
+        uint32_t tail = 0u, ep = 11u;
+        auto tr = track_decode_sequence(slots, 2, 5u, seq_gen.data(), seq_head.data(), seq_len.data(),
+                                        seq_streak.data(), seq_ring.data(), seq_routed.data(),
+                                        seq_pol.data(), &ctrl, &tail, &ep);
+        CHECK(!tr.need_route && tr.prev_base == 40);
+        CHECK(seq_gen[6] == 40);
+        CHECK(std::fabs(seq_ring[6 * stride + 0] - 0.88f) < 1e-6f);
+
+        // Also verify streak mismatch alone (same gen, len, head) triggers sync.
+        seq_streak[5] = 9;
+        seq_streak[6] = 1;
+        seq_ring[5 * stride + 1] = 0.55f;
+        seq_ring[6 * stride + 1] = 0.0f;
+        (void)track_decode_sequence(slots, 2, 5u, seq_gen.data(), seq_head.data(), seq_len.data(),
+                                    seq_streak.data(), seq_ring.data(), seq_routed.data(),
+                                    seq_pol.data(), &ctrl, &tail, &ep);
+        CHECK(seq_streak[6] == 9);
+        CHECK(std::fabs(seq_ring[6 * stride + 1] - 0.55f) < 1e-6f);
+    }
+
+    // #87: meta_head[7] must decay non-base ablation bank back toward base when
+    // alpha_head_enabled=1 and alpha_head_blend=0.0f (where Block 1 does NOT run).
+    {
+        auto c = make_controller();
+        c.router_mode = kRouterContinuous;
+        c.flags = kFlagMasterEnable | kFlagConditionalAbl;
+        c.alpha_head_enabled = 1;
+        c.alpha_head_blend = 0.0f; // Block 1 skipped!
+        c.meta_head_enabled = 1;
+        c.meta_head_blend = 1.0f;
+        c.meta_active_mask = (1u << 7);
+        c.meta_head_b[7] = c.meta_head_max[7] = 0.0f;
+        c.refusal_abl_thr = 0.10f;
+        c.decode_ema = 0.5f;
+        c.policies[kRouteBypass].ablation_mask = 0u; // bank 3 is NOT a base ablation bank
+        c.policies[kRouteBypass].bank_alpha[3] = 0.0f;
+        auto rp = running(c);
+        rp.ablation_mask = (1u << 3);
+        rp.bank_alpha[3] = 0.80f; // spiked previously
+        CHECK(apply_dynamic_heads_to_seq(rp, &c, id, 18, true, 256, 0.0f));
+        CHECK((rp.ablation_mask & (1u << 3)) == 0u);
+        CHECK(std::fabs(rp.bank_alpha[3] - 0.40f) < 1e-6f);
+        CHECK(apply_dynamic_heads_to_seq(rp, &c, id, 18, true, 272, 0.0f));
+        CHECK(std::fabs(rp.bank_alpha[3] - 0.20f) < 1e-6f);
+    }
+}
+
+static void check_fixloop_r4_regressions() {
+    // #63: Odd/even seqlock protocol in try_sync_req_queue_from_host_reset prevents GPU from
+    // observing a new reset epoch paired with stale req_queue/req_queue_head (or vice versa),
+    // and sync_req_queue_tail re-anchors when diff > kReqQueueCap.
+    {
+        LiveCtrlBlock ctrl{};
+        ctrl.req_queue_mode = 1u;
+        ctrl.req_queue_head = 10u;
+        uint32_t tail = 8u;
+        uint32_t last_ep = 0u;
+        uint32_t hrs[2] = {1u, 0u}; // ODD = host update in progress
+        CHECK(!try_sync_req_queue_from_host_reset(&ctrl, &tail, hrs, &last_ep));
+        CHECK(tail == 8u && last_ep == 0u); // Unchanged while host holds seqlock!
+
+        // Host finishes ctrl_restarted: new req_queue_head=1 (lower than old tail=8), target_head=0,
+        // publishes EVEN committed_epoch=2 last.
+        ctrl.req_queue_head = 1u;
+        hrs[1] = 0u;
+        hrs[0] = 2u;
+        CHECK(try_sync_req_queue_from_host_reset(&ctrl, &tail, hrs, &last_ep));
+        CHECK(tail == 0u && last_ep == 2u);
+
+        // Host restarts AND enqueues 10 fresh requests before GPU polls (new head=10 > old tail=5):
+        // committed_epoch=4 publishes target_head=0 together with head=10 so GPU reads [0..9].
+        tail = 5u;
+        ctrl.req_queue_head = 10u;
+        hrs[1] = 0u;
+        hrs[0] = 4u;
+        CHECK(try_sync_req_queue_from_host_reset(&ctrl, &tail, hrs, &last_ep));
+        CHECK(tail == 0u && last_ep == 4u);
+
+        // kFlagResetTelem with new request enqueued after reset (target_head=10, head=12):
+        // committed_epoch=6 preserves slots 10..11 without replaying 0..9.
+        tail = 3u;
+        ctrl.req_queue_head = 12u;
+        hrs[1] = 10u;
+        hrs[0] = 6u;
+        CHECK(try_sync_req_queue_from_host_reset(&ctrl, &tail, hrs, &last_ep));
+        CHECK(tail == 10u && last_ep == 6u);
+
+        // Overflow (non-reset): diff = head - tail = 50 - 5 = 45 > kReqQueueCap -> re-anchor to 50 - 16 = 34.
+        ctrl.req_queue_head = 50u;
+        tail = 5u;
+        CHECK(try_sync_req_queue_from_host_reset(&ctrl, &tail, hrs, &last_ep));
+        CHECK(tail == (50u - static_cast<uint32_t>(kReqQueueCap)));
+    }
+
+    // R5 P2 (#41.1): Non-reset publish seqlock (hrs[2]) pauses/rejects torn claim_pinned_slot()
+    // and try_sync_req_queue_from_host_reset() reads WITHOUT triggering a spurious tail reset.
+    {
+        LiveCtrlBlock ctrl{};
+        ctrl.req_queue_mode = 1u;
+        ctrl.req_queue_head = 2u;
+        ctrl.req_queue[0].flags_override = kReqFlagMaster | kReqFlagPinExact;
+        ctrl.req_queue[0].policy.bank_alpha[0] = 0.011f;
+        ctrl.req_queue[1].flags_override = kReqFlagMaster | kReqFlagPinExact;
+        ctrl.req_queue[1].policy.bank_alpha[1] = 0.022f;
+
+        uint32_t hrs[3] = {2u, 0u, 0u}; // reset_epoch=2 (even), target_head=0, pub_seq=0 (even)
+        uint32_t tail = 1u;
+        uint32_t last_ep = 2u;
+        SeqResolvedPolicy out{};
+
+        // While non-reset publish holds pub_seq ODD, both sync and claim must fail closed without
+        // advancing tail or modifying last_ep.
+        hrs[2] = 1u;
+        CHECK(!try_sync_req_queue_from_host_reset(&ctrl, &tail, hrs, &last_ep, &hrs[2]));
+        CHECK(!claim_pinned_slot(&ctrl, &tail, kPinFlagPrefillFresh, 7u, out, hrs, &hrs[2], &last_ep));
+        CHECK(tail == 1u && last_ep == 2u);
+
+        // Once non-reset publish commits pub_seq EVEN (2), reset_epoch (2) is unchanged so tail stays
+        // at 1 (NO spurious reset to target_head=0!) and claim reads slot 1 cleanly.
+        hrs[2] = 2u;
+        CHECK(try_sync_req_queue_from_host_reset(&ctrl, &tail, hrs, &last_ep, &hrs[2]));
+        CHECK(tail == 1u && last_ep == 2u);
+        CHECK(claim_pinned_slot(&ctrl, &tail, kPinFlagPrefillFresh, 7u, out, hrs, &hrs[2], &last_ep));
+        CHECK(tail == 2u && last_ep == 2u && out.req_epoch == 7u);
+        CHECK(std::fabs(out.bank_alpha[1] - 0.022f) < 1e-6f && out.bank_alpha[0] == 0.0f);
+
+        // Reset epoch bumped mid-loop (after initial sync): claim_pinned_slot re-checks hrs[0] and
+        // applies target_head=0 atomically before reading slot 0!
+        ctrl.req_queue[0].policy.bank_alpha[2] = 0.033f;
+        ctrl.req_queue_head = 1u;
+        hrs[1] = 0u;
+        hrs[0] = 3u; // ODD reset in progress
+        CHECK(!claim_pinned_slot(&ctrl, &tail, kPinFlagPrefillFresh, 8u, out, hrs, &hrs[2], &last_ep));
+        CHECK(tail == 2u && last_ep == 2u);
+        hrs[0] = 4u; // EVEN reset committed
+        CHECK(claim_pinned_slot(&ctrl, &tail, kPinFlagPrefillFresh, 8u, out, hrs, &hrs[2], &last_ep));
+        CHECK(tail == 1u && last_ep == 4u && out.req_epoch == 8u);
+        CHECK(std::fabs(out.bank_alpha[2] - 0.033f) < 1e-6f);
+
+        // Empty queue after reset still commits reset epoch + tail without claiming.
+        hrs[1] = 5u;
+        hrs[0] = 6u;
+        ctrl.req_queue_head = 5u;
+        CHECK(!claim_pinned_slot(&ctrl, &tail, kPinFlagPrefillFresh, 9u, out, hrs, &hrs[2], &last_ep));
+        CHECK(tail == 5u && last_ep == 6u);
+    }
+
+    // #65: Malformed/overflowing OCRV headers must be rejected by calc_ocrv_*_checked and inspect_ocrv_header.
+    {
+        // Valid minimal header with ood_rank == 0 and ood_rank == 16 must pass.
+        OcrvHeader ok{};
+        std::memcpy(ok.magic, "OCRV", 4);
+        ok.R = 2u; ok.L = 4u; ok.D = 16u; ok.router_layer = 1u;
+        ok.d_proj = 4u; ok.d_hid = 8u; ok.ood_rank = 0u;
+        uint64_t nf = 0, fb = 0;
+        CHECK(calc_ocrv_payload_floats_checked(ok, nf) && nf > 0u);
+        CHECK(calc_ocrv_file_bytes_checked(ok, fb) && fb == sizeof(OcrvHeader) + nf * sizeof(float));
+        ok.ood_rank = 16u;
+        CHECK(calc_ocrv_payload_floats_checked(ok, nf) && calc_ocrv_file_bytes_checked(ok, fb));
+
+        // ood_rank overflow (e.g. 0xFFFFFFFF) must fail closed even though uint64 wrap could match a tiny file!
+        OcrvHeader bad_ood = ok;
+        bad_ood.ood_rank = 0xFFFFFFFFu;
+        CHECK(!calc_ocrv_payload_floats_checked(bad_ood, nf));
+        CHECK(!calc_ocrv_file_bytes_checked(bad_ood, fb));
+        CHECK(calc_ocrv_payload_floats(bad_ood) == 0u);
+        CHECK(calc_ocrv_file_bytes(bad_ood) == 0u);
+
+        // ood_rank > kMaxOodRank must fail closed.
+        bad_ood.ood_rank = kMaxOodRank + 1u;
+        CHECK(!calc_ocrv_payload_floats_checked(bad_ood, nf));
+        CHECK(!calc_ocrv_file_bytes_checked(bad_ood, fb));
+
+        // Excessive L and D (and overflowing R*L*D) must fail closed.
+        OcrvHeader bad_l = ok;
+        bad_l.L = kMaxLayers + 1u;
+        CHECK(!calc_ocrv_file_bytes_checked(bad_l, fb));
+        OcrvHeader bad_d = ok;
+        bad_d.D = 0xFFFFFFFFu;
+        CHECK(!calc_ocrv_file_bytes_checked(bad_d, fb));
+
+        // Write overflowing header to a temp file and verify inspect_ocrv_header rejects it
+        // both with verify_file_size=false and verify_file_size=true.
+        const std::string tmp_path = "/tmp/test_r4_bad_ocrv.bin";
+        FILE* f = std::fopen(tmp_path.c_str(), "wb");
+        CHECK(f != nullptr);
+        OcrvHeader file_bad = ok;
+        file_bad.ood_rank = 0xFFFFFFFFu;
+        CHECK(std::fwrite(&file_bad, 1, sizeof(file_bad), f) == sizeof(file_bad));
+        std::fclose(f);
+        OcrvHeader parsed{};
+        std::string err;
+        CHECK(!inspect_ocrv_header(tmp_path, &parsed, &err, false));
+        CHECK(!inspect_ocrv_header(tmp_path, &parsed, &err, true));
+        std::remove(tmp_path.c_str());
+    }
+}
+
 int main() {
+    check_fixloop_r1_regressions();
+    check_fixloop_r2_regressions();
+    check_fixloop_r4_regressions();
     check_p01_seq_tracker();
     check_proto_winner_gates();
     check_mid_decode_outcome_reasons();

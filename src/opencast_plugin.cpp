@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <string>
@@ -371,13 +372,15 @@ std::string str_to_lower(std::string s) {
 }
 
 #ifdef OCAST_WITH_HIP
-bool build_route_te_table(const ocast::BundlePolicy& pol, std::vector<float>* out) {
+bool build_route_te_table(const ocast::BundlePolicy& pol,
+                          const ocast::ThinkExitPolicy& base_te,
+                          std::vector<float>* out) {
     out->assign((size_t)OPENCAST_MAX_ROUTES * 4u, 0.0f);
     for (int32_t r = 0; r < OPENCAST_MAX_ROUTES; ++r) {
-        int32_t rt_min  = pol.think_exit.min_think_tokens;
-        int32_t rt_max  = pol.think_exit.max_think_tokens;
-        float   rt_th   = pol.think_exit.pid_threshold;
-        float   rt_full = pol.think_exit.pid_full;
+        int32_t rt_min  = base_te.min_think_tokens;
+        int32_t rt_max  = base_te.max_think_tokens;
+        float   rt_th   = base_te.pid_threshold;
+        float   rt_full = base_te.pid_full;
         if (r < (int32_t)pol.route_names.size()) {
             if (const auto* tr = pol.resolve_think_exit_route(pol.route_names[(size_t)r])) {
                 rt_min  = tr->min_think_tokens;
@@ -391,7 +394,7 @@ bool build_route_te_table(const ocast::BundlePolicy& pol, std::vector<float>* ou
         (*out)[(size_t)r * 4u + 2u] = rt_th;
         (*out)[(size_t)r * 4u + 3u] = rt_full;
     }
-    return pol.think_exit.enabled && !pol.think_exit_by_route.empty();
+    return base_te.enabled && !pol.think_exit_by_route.empty();
 }
 #endif
 
@@ -411,12 +414,17 @@ void ensure_bundle_loaded_locked(const char* opt_bundle, const char* opt_profile
             return;
         }
         g_rt_bundle.loaded = true;
+        const char* eff_env = std::getenv("OPENCAST_EFFORT");
+        g_rt_bundle.active_effort = (eff_env && *eff_env) ? str_to_lower(eff_env) : std::string();
+        g_rt_bundle.think_exit = ocast::resolve_runtime_think_exit(g_rt_bundle.file.policy,
+                                                                   g_rt_bundle.active_effort);
         const char* prof_env = std::getenv("OPENCAST_PROFILE");
         std::string req_prof = (prof_env && *prof_env) ? std::string(prof_env) : std::string();
         if (req_prof.empty() && opt_profile && *opt_profile && str_to_lower(opt_profile) != "auto") {
             req_prof = opt_profile;
         }
-        const ocast::ProfilePolicy* pp = g_rt_bundle.file.policy.resolve_profile(req_prof, false, "");
+        const ocast::ProfilePolicy* pp =
+            g_rt_bundle.file.policy.resolve_profile(req_prof, false, g_rt_bundle.active_effort);
         if (pp) {
             g_rt_bundle.profile        = *pp;
             g_rt_bundle.active_profile = pp->name;
@@ -425,16 +433,17 @@ void ensure_bundle_loaded_locked(const char* opt_bundle, const char* opt_profile
         }
         std::fprintf(stderr,
                      "opencast: loaded bundle %s (%zu tensors, low_rank_rank=%d, k_protos=%d, "
-                     "route_te=%d, ttc=%d, profile=%s)\n",
+                     "route_te=%d, ttc=%d, profile=%s, effort=%s)\n",
                      g_rt_bundle.path.c_str(), g_rt_bundle.file.tensors.size(),
                      g_rt_bundle.file.policy.low_rank_rank, g_rt_bundle.file.policy.k_protos,
                      (int)(!g_rt_bundle.file.policy.think_exit_by_route.empty()),
                      (int)g_rt_bundle.file.policy.multi_stream_ttc.enabled,
-                     g_rt_bundle.active_profile.c_str());
+                     g_rt_bundle.active_profile.c_str(),
+                     g_rt_bundle.active_effort.empty() ? "default" : g_rt_bundle.active_effort.c_str());
     } else if (opt_profile && *opt_profile && str_to_lower(opt_profile) != "auto") {
         const char* prof_env = std::getenv("OPENCAST_PROFILE");
         if (!prof_env || !*prof_env) {
-            if (const auto* pp = g_rt_bundle.file.policy.resolve_profile(opt_profile, false, "")) {
+            if (const auto* pp = g_rt_bundle.file.policy.resolve_profile(opt_profile, false, g_rt_bundle.active_effort)) {
                 g_rt_bundle.profile        = *pp;
                 g_rt_bundle.active_profile = pp->name;
             }
@@ -673,16 +682,45 @@ void free_device_bundle(DeviceBundle* db) {
     delete db;
 }
 
-int parse_inject_mode_code(const std::string& s) {
-    if (s == "subspace_project" || s == "subspace_project_norm" ||
-        s == "ortho_project" || s == "rank2_ortho_project")
-        return 5;
-    if (s == "lowrank_geodesic")        return 4;
-    if (s == "geodesic_cosine_clamp")   return 3;
-    if (s == "clamped_norm_preserving") return 2;
-    if (s == "cosine_clamp")            return 2;
-    if (s == "norm_preserving")         return 1;
-    return 0;
+using ocast::parse_inject_mode_code;
+
+inline bool mul_u64_ok(uint64_t a, uint64_t b, uint64_t* out) {
+    if (a != 0 && b > std::numeric_limits<uint64_t>::max() / a) return false;
+    *out = a * b;
+    return true;
+}
+
+inline bool add_u64_ok(uint64_t a, uint64_t b, uint64_t* out) {
+    if (a > std::numeric_limits<uint64_t>::max() - b) return false;
+    *out = a + b;
+    return true;
+}
+
+inline bool checked_tensor_numel(const ocast::TensorEntry& t, uint64_t* out) {
+    if (t.ndim < 1 || t.ndim > 4) return false;
+    uint64_t total = 1;
+    for (uint8_t i = 0; i < t.ndim; ++i) {
+        if (t.dims[i] == 0) return false;
+        if (!mul_u64_ok(total, (uint64_t)t.dims[i], &total)) return false;
+    }
+    *out = total;
+    return true;
+}
+
+inline bool read_tensor_exact_f32(const ocast::BundleFile& bf,
+                                  const ocast::TensorEntry& t,
+                                  uint64_t expected_elems,
+                                  std::vector<float>* out,
+                                  std::string* err) {
+    uint64_t actual = 0;
+    if (expected_elems == 0 ||
+        !checked_tensor_numel(t, &actual) ||
+        actual != expected_elems ||
+        expected_elems > (uint64_t)std::numeric_limits<size_t>::max() / sizeof(float)) {
+        return false;
+    }
+    if (ocast::read_tensor_f32(bf, t, out, err) != 0) return false;
+    return out->size() == (size_t)expected_elems;
 }
 
 DeviceBundle* get_or_upload_device_bundle(int dev) {
@@ -699,7 +737,14 @@ DeviceBundle* get_or_upload_device_bundle(int dev) {
     if (!ref_t || ref_t->ndim < 1) return nullptr;
     const int64_t hc = pol.hc > 0 ? pol.hc : 1;
     const int64_t n  = (int64_t)ref_t->dims[ref_t->ndim - 1];
-    const int64_t hn = hc * n;
+    uint64_t hn_u64 = 0;
+    if (hc <= 0 || n <= 0 ||
+        !mul_u64_ok((uint64_t)hc, (uint64_t)n, &hn_u64) ||
+        hn_u64 > (uint64_t)std::numeric_limits<int64_t>::max() ||
+        hn_u64 > (uint64_t)std::numeric_limits<size_t>::max() / sizeof(float)) {
+        return nullptr;
+    }
+    const int64_t hn = (int64_t)hn_u64;
 
     auto* db = new DeviceBundle();
     db->device_id  = dev;
@@ -718,31 +763,45 @@ DeviceBundle* get_or_upload_device_bundle(int dev) {
     std::string err;
     /* 1. Upload router table: [mu (hn), w (n_routes * hn), bias (n_routes)] */
     if (const auto* r_w_t = bf.find("router.w"); r_mu_t && r_w_t && db->n_routes > 0) {
+        uint64_t w_elems = 0, rtbl_elems = 0;
+        const bool dims_ok =
+            mul_u64_ok((uint64_t)db->n_routes, hn_u64, &w_elems) &&
+            add_u64_ok(hn_u64, w_elems, &rtbl_elems) &&
+            add_u64_ok(rtbl_elems, (uint64_t)db->n_routes, &rtbl_elems) &&
+            rtbl_elems <= (uint64_t)std::numeric_limits<size_t>::max() / sizeof(float);
         std::vector<float> mu_v, w_v;
-        if (ocast::read_tensor_f32(bf, *r_mu_t, &mu_v, &err) == 0 &&
-            ocast::read_tensor_f32(bf, *r_w_t, &w_v, &err) == 0) {
+        if (dims_ok &&
+            read_tensor_exact_f32(bf, *r_mu_t, hn_u64, &mu_v, &err) &&
+            read_tensor_exact_f32(bf, *r_w_t, w_elems, &w_v, &err)) {
             std::vector<float> rtbl;
-            rtbl.reserve((size_t)((1 + db->n_routes) * hn + db->n_routes));
+            rtbl.reserve((size_t)rtbl_elems);
             rtbl.insert(rtbl.end(), mu_v.begin(), mu_v.end());
             rtbl.insert(rtbl.end(), w_v.begin(), w_v.end());
             for (int32_t r = 0; r < db->n_routes; ++r) {
                 rtbl.push_back(r < (int32_t)pol.router_bias.size() ? pol.router_bias[r] : 0.0f);
             }
             db->d_rtbl = hip_upload_f32(rtbl);
+        } else {
+            std::fprintf(stderr, "opencast: rejecting malformed router.mu/router.w (expected %llu and %llu floats)\n",
+                         (unsigned long long)hn_u64, (unsigned long long)w_elems);
         }
     }
     /* v6.4 optional factorized thinking-phase router table: [think_mu (hn), think_w (n_routes*hn), think_bias (n_routes)] */
     if (const auto* r_tw_t = bf.find("router.think_w"); r_tw_t && db->n_routes > 0) {
         const auto* r_tmu_t = bf.find("router.think_mu");
         if (!r_tmu_t) r_tmu_t = r_mu_t;
+        uint64_t tw_elems = 0, trtbl_elems = 0;
+        const bool dims_ok =
+            mul_u64_ok((uint64_t)db->n_routes, hn_u64, &tw_elems) &&
+            add_u64_ok(hn_u64, tw_elems, &trtbl_elems) &&
+            add_u64_ok(trtbl_elems, (uint64_t)db->n_routes, &trtbl_elems) &&
+            trtbl_elems <= (uint64_t)std::numeric_limits<size_t>::max() / sizeof(float);
         std::vector<float> tmu_v, tw_v;
-        if (r_tmu_t &&
-            ocast::read_tensor_f32(bf, *r_tmu_t, &tmu_v, &err) == 0 &&
-            ocast::read_tensor_f32(bf, *r_tw_t, &tw_v, &err) == 0 &&
-            tmu_v.size() == (size_t)hn &&
-            tw_v.size() == (size_t)db->n_routes * (size_t)hn) {
+        if (r_tmu_t && dims_ok &&
+            read_tensor_exact_f32(bf, *r_tmu_t, hn_u64, &tmu_v, &err) &&
+            read_tensor_exact_f32(bf, *r_tw_t, tw_elems, &tw_v, &err)) {
             std::vector<float> trtbl;
-            trtbl.reserve((size_t)((1 + db->n_routes) * hn + db->n_routes));
+            trtbl.reserve((size_t)trtbl_elems);
             trtbl.insert(trtbl.end(), tmu_v.begin(), tmu_v.end());
             trtbl.insert(trtbl.end(), tw_v.begin(), tw_v.end());
             const auto& tb_src = !pol.think_router_bias.empty() ? pol.think_router_bias : pol.router_bias;
@@ -754,17 +813,30 @@ DeviceBundle* get_or_upload_device_bundle(int dev) {
         }
     }
     if (const auto* ob = bf.find("router.ood_basis"); ob && db->ood_rank > 0) {
+        uint64_t ood_elems = 0;
         std::vector<float> v;
-        if (ocast::read_tensor_f32(bf, *ob, &v, &err) == 0) db->d_ood_b = hip_upload_f32(v);
+        if (mul_u64_ok((uint64_t)db->ood_rank, hn_u64, &ood_elems) &&
+            read_tensor_exact_f32(bf, *ob, ood_elems, &v, &err)) {
+            db->d_ood_b = hip_upload_f32(v);
+        } else {
+            std::fprintf(stderr, "opencast: rejecting malformed router.ood_basis (expected %llu floats)\n",
+                         (unsigned long long)ood_elems);
+        }
     }
     const auto* ois = bf.find("router.ood_inv_std");
     if (!ois) ois = bf.find("router.ood_whiten");
     if (ois) {
         std::vector<float> v;
-        if (ocast::read_tensor_f32(bf, *ois, &v, &err) == 0) db->d_ood_is = hip_upload_f32(v);
+        if (read_tensor_exact_f32(bf, *ois, hn_u64, &v, &err)) {
+            db->d_ood_is = hip_upload_f32(v);
+        } else {
+            std::fprintf(stderr, "opencast: rejecting malformed %s (expected %llu floats)\n",
+                         ois->name.c_str(), (unsigned long long)hn_u64);
+        }
     }
     /* v6.5 Multi-View SiLU Residual-MLP router + Top-2 Soft-Blending + Difficulty Value-Head. */
-    if (pol.ml_router.enabled || bf.find("router.mlp_p") != nullptr) {
+    const bool ml_router_explicitly_disabled = pol.ml_router.has_enabled_field && !pol.ml_router.enabled;
+    if (!ml_router_explicitly_disabled && (pol.ml_router.enabled || bf.find("router.mlp_p") != nullptr)) {
         std::vector<float> mlp_tbl;
         int32_t dp = 0, dh = 0;
         bool has_val = false;
@@ -813,34 +885,52 @@ DeviceBundle* get_or_upload_device_bundle(int dev) {
         }
     }
 
-    /* 2. Upload multi-prototype token-gate table: [mu (G, hn), c_mp (K, G, hn)] + gcfg (G, 5) */
+    /* 2. Upload multi-prototype token-gate table: [mu (G, hn), c_mp (G, K, hn)] + gcfg (G, 5) */
     if (db->n_gates > 0) {
         const auto* tmu_t = bf.find("tgate.mu");
         const auto* cmp_t = bf.find("tgate.c_mp");
         if (!cmp_t) cmp_t = bf.find("tgate.c");
         if (tmu_t && cmp_t) {
+            const int32_t G = db->n_gates;
+            const int32_t K = db->k_protos;
+            uint64_t g_hn = 0, cmp_elems = 0, gtbl_elems = 0;
+            uint64_t tmu_actual = 0, cmp_actual = 0;
+            const bool shape_ok =
+                mul_u64_ok((uint64_t)G, hn_u64, &g_hn) &&
+                mul_u64_ok((uint64_t)K, g_hn, &cmp_elems) &&
+                add_u64_ok(g_hn, cmp_elems, &gtbl_elems) &&
+                gtbl_elems <= (uint64_t)std::numeric_limits<size_t>::max() / sizeof(float) &&
+                checked_tensor_numel(*tmu_t, &tmu_actual) &&
+                checked_tensor_numel(*cmp_t, &cmp_actual) &&
+                (tmu_actual == g_hn || tmu_actual == hn_u64) &&
+                (cmp_actual == cmp_elems);
             std::vector<float> tmu_v, cmp_v;
-            if (ocast::read_tensor_f32(bf, *tmu_t, &tmu_v, &err) == 0 &&
-                ocast::read_tensor_f32(bf, *cmp_t, &cmp_v, &err) == 0) {
+            if (shape_ok &&
+                ocast::read_tensor_f32(bf, *tmu_t, &tmu_v, &err) == 0 &&
+                ocast::read_tensor_f32(bf, *cmp_t, &cmp_v, &err) == 0 &&
+                tmu_v.size() == (size_t)tmu_actual &&
+                cmp_v.size() == (size_t)cmp_elems) {
                 /* tgate.c_mp in .ocast is stored [G, K, hc, n]; kernel indexes:
                  *   mu[g]       at gtbl + g * hn
                  *   proto[g,kp] at gtbl + (G + g * K + kp) * hn  (i.e. [mu (G, hn), c_mp (G, K, hn)]). */
-                const int32_t G = db->n_gates;
-                const int32_t K = db->k_protos;
-                std::vector<float> gtbl((size_t)(1 + K) * (size_t)G * (size_t)hn, 0.0f);
-                if (tmu_v.size() >= (size_t)G * (size_t)hn) {
-                    std::memcpy(gtbl.data(), tmu_v.data(), (size_t)G * (size_t)hn * sizeof(float));
-                } else if (tmu_v.size() == (size_t)hn) {
+                std::vector<float> gtbl((size_t)gtbl_elems, 0.0f);
+                if (tmu_v.size() == (size_t)g_hn) {
+                    std::memcpy(gtbl.data(), tmu_v.data(), (size_t)g_hn * sizeof(float));
+                } else {
                     for (int32_t g = 0; g < G; ++g) {
-                        std::memcpy(gtbl.data() + (size_t)g * (size_t)hn, tmu_v.data(),
-                                    (size_t)hn * sizeof(float));
+                        std::memcpy(gtbl.data() + (size_t)g * (size_t)hn_u64, tmu_v.data(),
+                                    (size_t)hn_u64 * sizeof(float));
                     }
                 }
-                if (cmp_v.size() == (size_t)G * (size_t)K * (size_t)hn) {
-                    std::memcpy(gtbl.data() + (size_t)G * (size_t)hn, cmp_v.data(),
-                                cmp_v.size() * sizeof(float));
-                }
+                std::memcpy(gtbl.data() + (size_t)g_hn, cmp_v.data(),
+                            cmp_v.size() * sizeof(float));
                 db->d_gtbl = hip_upload_f32(gtbl);
+            } else {
+                std::fprintf(stderr,
+                             "opencast: rejecting malformed tgate.mu/tgate.c_mp "
+                             "(expected %llu or %llu, and %llu floats)\n",
+                             (unsigned long long)g_hn, (unsigned long long)hn_u64,
+                             (unsigned long long)cmp_elems);
             }
         }
         std::vector<float> gcfg((size_t)db->n_gates * 5, 0.0f);
@@ -871,16 +961,17 @@ DeviceBundle* get_or_upload_device_bundle(int dev) {
         int32_t best_gl = 1000000;
         int32_t best_g  = 0;
         for (int32_t g = 0; g < db->n_gates; ++g) {
-            const int32_t gl = pol.token_gates[g].gate_layer > 0 ? pol.token_gates[g].gate_layer : pol.tgate_gate_layer;
-            if (gl > 0 && gl < best_gl) {
+            const int32_t gl = pol.token_gates[g].gate_layer >= 0 ? pol.token_gates[g].gate_layer : pol.tgate_gate_layer;
+            if (gl >= 0 && gl < best_gl) {
                 best_gl = gl;
                 best_g  = g;
             }
         }
         db->primary_pid_gate = best_g;
-        db->loop_pid_gate    = (pol.think_exit.pid_gate_index >= 0 &&
-                                pol.think_exit.pid_gate_index < db->n_gates)
-                                   ? pol.think_exit.pid_gate_index
+        const auto& base_te  = g_rt_bundle.think_exit;
+        db->loop_pid_gate    = (base_te.pid_gate_index >= 0 &&
+                                base_te.pid_gate_index < db->n_gates)
+                                   ? base_te.pid_gate_index
                                    : 0;
 
         /* v6.4 gate EMA + hysteresis config, guard masks, and cross-gate inhibition matrix. */
@@ -1006,7 +1097,7 @@ DeviceBundle* get_or_upload_device_bundle(int dev) {
             (void)hipMemset(db->d_slot_true_pid, 0, true_pid_elems * sizeof(float));
         }
         std::vector<float> route_te;
-        if (build_route_te_table(pol, &route_te)) {
+        if (build_route_te_table(pol, g_rt_bundle.think_exit, &route_te)) {
             db->d_route_te_cfg = hip_upload_f32(route_te);
             db->has_route_te   = (db->d_route_te_cfg != nullptr) ? 1 : 0;
         }
@@ -1025,7 +1116,13 @@ DeviceBundle* get_or_upload_device_bundle(int dev) {
     const ocast::TensorEntry* exp_ss_t  = bf.find("exp.stream_scale");
     if (exp_rho_t && ocast::read_tensor_f32(bf, *exp_rho_t, &exp_rho_all, &err) != 0) exp_rho_all.clear();
     if (exp_ss_t  && ocast::read_tensor_f32(bf, *exp_ss_t,  &exp_ss_all,  &err) != 0) exp_ss_all.clear();
-    const int32_t cast_span = (pol.layer_last >= pol.layer_first) ? (pol.layer_last - pol.layer_first + 1) : 0;
+    const int64_t cast_span_i64 =
+        (pol.layer_last >= pol.layer_first)
+            ? ((int64_t)pol.layer_last - (int64_t)pol.layer_first + 1)
+            : 0;
+    const int32_t cast_span = (cast_span_i64 > 0 && cast_span_i64 <= 1025)
+                                  ? (int32_t)cast_span_i64
+                                  : 0;
     auto upload_exp_v2_slice = [&](const ocast::TensorEntry* t, const std::vector<float>& all,
                                    int32_t lid, int32_t cast_li) -> float* {
         if (!t || all.empty() || db->n_experts <= 0) return nullptr;
@@ -1069,7 +1166,9 @@ DeviceBundle* get_or_upload_device_bundle(int dev) {
         }
     }
 
-    for (int32_t lid = min_lid; lid <= max_lid; ++lid) {
+    for (int64_t lid64 = std::max<int64_t>(0, min_lid);
+         lid64 <= std::min<int64_t>(1024, max_lid); ++lid64) {
+        const int32_t lid = (int32_t)lid64;
         const bool has_cast = pol.cast_active_for_layer(lid);
         const int32_t gmask = pol.gate_mask_for_layer(lid);
         const bool has_tg   = (gmask != 0);
@@ -1077,58 +1176,58 @@ DeviceBundle* get_or_upload_device_bundle(int dev) {
 
         LayerGpuBuffers lb;
         if (has_cast) {
-            const int32_t cast_li = lid - pol.layer_first;
+            const int32_t cast_li = (int32_t)((int64_t)lid - (int64_t)pol.layer_first);
+            uint64_t dir_elems = 0;
+            const bool dir_dims_ok =
+                db->n_experts > 0 &&
+                mul_u64_ok((uint64_t)db->n_experts, hn_u64, &dir_elems);
             if (const auto* vt = bf.find("direction." + std::to_string(lid))) {
                 std::vector<float> v;
-                if (ocast::read_tensor_f32(bf, *vt, &v, &err) == 0) lb.d_v = hip_upload_f32(v);
+                if (dir_dims_ok && read_tensor_exact_f32(bf, *vt, dir_elems, &v, &err)) {
+                    lb.d_v = hip_upload_f32(v);
+                } else {
+                    std::fprintf(stderr, "opencast: rejecting malformed %s (expected %llu floats)\n",
+                                 vt->name.c_str(), (unsigned long long)dir_elems);
+                }
             }
-            if (db->lr_rank > 0) {
+            if (db->lr_rank > 0 && db->n_experts > 0) {
+                uint64_t lrb_elems = 0, lruv_elems = 0;
+                const bool lr_dims_ok =
+                    mul_u64_ok((uint64_t)db->n_experts, (uint64_t)hc, &lrb_elems) &&
+                    mul_u64_ok(lrb_elems, (uint64_t)db->lr_rank, &lrb_elems) &&
+                    mul_u64_ok(lrb_elems, (uint64_t)n, &lruv_elems);
                 if (const auto* ut = bf.find("lowrank.u." + std::to_string(lid))) {
                     std::vector<float> v;
-                    if (ocast::read_tensor_f32(bf, *ut, &v, &err) == 0) lb.d_lr_u = hip_upload_f32(v);
+                    if (lr_dims_ok && read_tensor_exact_f32(bf, *ut, lruv_elems, &v, &err)) {
+                        lb.d_lr_u = hip_upload_f32(v);
+                    } else {
+                        std::fprintf(stderr, "opencast: rejecting malformed %s (expected %llu floats)\n",
+                                     ut->name.c_str(), (unsigned long long)lruv_elems);
+                    }
                 }
                 if (const auto* vt = bf.find("lowrank.v." + std::to_string(lid))) {
                     std::vector<float> v;
-                    if (ocast::read_tensor_f32(bf, *vt, &v, &err) == 0) lb.d_lr_v = hip_upload_f32(v);
+                    if (lr_dims_ok && read_tensor_exact_f32(bf, *vt, lruv_elems, &v, &err)) {
+                        lb.d_lr_v = hip_upload_f32(v);
+                    } else {
+                        std::fprintf(stderr, "opencast: rejecting malformed %s (expected %llu floats)\n",
+                                     vt->name.c_str(), (unsigned long long)lruv_elems);
+                    }
                 }
                 if (const auto* bt = bf.find("lowrank.b." + std::to_string(lid))) {
                     std::vector<float> v;
-                    if (ocast::read_tensor_f32(bf, *bt, &v, &err) == 0) lb.d_lr_b = hip_upload_f32(v);
+                    if (lr_dims_ok && read_tensor_exact_f32(bf, *bt, lrb_elems, &v, &err)) {
+                        lb.d_lr_b = hip_upload_f32(v);
+                    } else {
+                        std::fprintf(stderr, "opencast: rejecting malformed %s (expected %llu floats)\n",
+                                     bt->name.c_str(), (unsigned long long)lrb_elems);
+                    }
                 }
             }
             if (db->n_experts > 0) {
                 std::vector<float> ecfg((size_t)db->n_experts * 4, 0.0f);
                 for (int32_t e = 0; e < db->n_experts; ++e) {
-                    const std::string mode_str = (e < (int32_t)pol.expert_inject_mode.size())
-                                                     ? pol.expert_inject_mode[e]
-                                                     : std::string();
-                    const int mode = !mode_str.empty() ? parse_inject_mode_code(mode_str) : 0;
-                    float tcos = 0.0f;
-                    if (e < (int32_t)pol.expert_target_cos.size() && !pol.expert_target_cos[e].empty()) {
-                        const auto& row = pol.expert_target_cos[e];
-                        tcos = (cast_li >= 0 && cast_li < (int32_t)row.size()) ? row[cast_li] : row[0];
-                    }
-                    const bool has_ea = (e < (int32_t)pol.expert_alpha.size());
-                    const float ealpha = has_ea ? pol.expert_alpha[e] : 0.06f;
-                    /* Kernel ecfg layout: [mode, target, is_cos, active].
-                     *   mode 4: target = raw ealpha
-                     *   mode 5: target = projection strength lambda (ealpha if set, else tcos if >0, else 1.0),
-                     *           is_cos = 1.0 for norm-preserving ("subspace_project_norm"), 0.0 for linear. */
-                    float target = 0.0f;
-                    float is_cos = 0.0f;
-                    if (mode == 4) {
-                        target = ealpha;
-                    } else if (mode == 5) {
-                        target = has_ea ? ealpha : (tcos > 0.0f ? tcos : 1.0f);
-                        is_cos = (mode_str == "subspace_project_norm") ? 1.0f : 0.0f;
-                    } else if (mode == 2 || mode == 3) {
-                        target = tcos;
-                        is_cos = 1.0f;
-                    }
-                    ecfg[e * 4 + 0] = (float)mode;
-                    ecfg[e * 4 + 1] = target;
-                    ecfg[e * 4 + 2] = is_cos;
-                    ecfg[e * 4 + 3] = 1.0f;
+                    ocast::fill_expert_ecfg_row(pol, e, cast_li, &ecfg[(size_t)e * 4u]);
                 }
                 lb.d_ecfg = hip_upload_f32(ecfg);
                 lb.d_exp_rho    = upload_exp_v2_slice(exp_rho_t, exp_rho_all, lid, cast_li);
@@ -1252,6 +1351,12 @@ int opencast_init_dev_op(const RadParam* p, int np, int rank, int /*world*/, voi
         if (ng != (int64_t)pol.token_gates.size()) return RAD_OK;
     } else {
         if (n != bn || hc != pol.hc) return RAD_OK;  /* Different model/test: fall back to RadArgs::t[]. */
+        if ((OP_KIND == 0 || OP_KIND == 1 || OP_KIND == 4) &&
+            param_i(p, np, "n_routes", 0) != (int64_t)pol.n_routes) return RAD_OK;
+        if ((OP_KIND == 1 || OP_KIND == 4) &&
+            param_i(p, np, "n_experts", 0) != (int64_t)pol.n_experts) return RAD_OK;
+        if ((OP_KIND == 2 || OP_KIND == 3 || OP_KIND == 4) &&
+            param_i(p, np, "n_gates", 0) != (int64_t)pol.token_gates.size()) return RAD_OK;
     }
 
     int dev = 0;
@@ -1266,6 +1371,9 @@ int opencast_init_dev_op(const RadParam* p, int np, int rank, int /*world*/, voi
     bi->op_kind              = OP_KIND;
     bi->device_id            = dev;
     bi->explicit_layer       = (int32_t)param_i(p, np, "layer_idx", -1);
+    bi->n_routes             = db->n_routes;
+    bi->n_experts            = db->n_experts;
+    bi->n_gates              = db->n_gates;
     bi->layer_table          = &db->layer_table;
     bi->lr_rank              = db->lr_rank;
     bi->k_protos             = db->k_protos;
@@ -1286,11 +1394,12 @@ int opencast_init_dev_op(const RadParam* p, int np, int rank, int /*world*/, voi
     bi->d_slot_fp_len        = db->d_slot_fp_len;
     bi->d_slot_fp_proposed   = db->d_slot_fp_proposed;
     bi->has_route_te         = db->has_route_te;
-    bi->base_te_min          = pol.think_exit.min_think_tokens;
-    bi->base_te_max          = pol.think_exit.max_think_tokens;
-    bi->base_te_ramp         = pol.think_exit.ramp_tokens;
-    bi->base_te_thresh       = pol.think_exit.pid_threshold;
-    bi->base_te_full         = pol.think_exit.pid_full;
+    const auto& base_te      = g_rt_bundle.think_exit;
+    bi->base_te_min          = base_te.min_think_tokens;
+    bi->base_te_max          = base_te.max_think_tokens;
+    bi->base_te_ramp         = base_te.ramp_tokens;
+    bi->base_te_thresh       = base_te.pid_threshold;
+    bi->base_te_full         = base_te.pid_full;
     bi->d_route_te_cfg       = db->d_route_te_cfg;
     bi->d_slot_route         = db->d_slot_route;
     bi->d_slot_skip_answer   = db->d_slot_skip_answer;
@@ -1341,9 +1450,9 @@ int opencast_init_dev_op(const RadParam* p, int np, int rank, int /*world*/, voi
     } else if (OP_KIND == 2 || OP_KIND == 5) {
         const int32_t all_mask = (db->n_gates > 0) ? ((1 << db->n_gates) - 1) : 0;
         const int32_t emask    = (int32_t)param_i(p, np, "eval_mask", all_mask);
-        int32_t ev_lid = pol.tgate_gate_layer > 0 ? pol.tgate_gate_layer : pol.layer_first;
+        int32_t ev_lid = pol.tgate_gate_layer >= 0 ? pol.tgate_gate_layer : pol.layer_first;
         for (int32_t g = 0; g < db->n_gates; ++g) {
-            if (((emask >> g) & 1) != 0 && pol.token_gates[g].gate_layer > 0) {
+            if (((emask >> g) & 1) != 0 && pol.token_gates[g].gate_layer >= 0) {
                 ev_lid = pol.token_gates[g].gate_layer;
                 break;
             }
@@ -1383,12 +1492,17 @@ int opencast_init_dev_op(const RadParam* p, int np, int rank, int /*world*/, voi
             }
             lid = sched[idx];
         } else {
-            const int32_t n_layers = std::max<int32_t>(1, pol.layer_last - pol.layer_first + 1);
+            const int64_t raw_span =
+                (pol.layer_last >= pol.layer_first)
+                    ? ((int64_t)pol.layer_last - (int64_t)pol.layer_first + 1)
+                    : 1;
+            const int32_t n_layers = (int32_t)std::clamp<int64_t>(raw_span, 1, 1025);
             if (db->last_M[OP_KIND] >= 0 && M <= db->last_M[OP_KIND]) {
                 db->next_layer_idx[OP_KIND] = (db->next_layer_idx[OP_KIND] + 1) % n_layers;
             }
             db->last_M[OP_KIND] = M;
-            lid = pol.layer_first + db->next_layer_idx[OP_KIND];
+            lid = (int32_t)std::min<int64_t>((int64_t)pol.layer_first + db->next_layer_idx[OP_KIND],
+                                             (int64_t)std::numeric_limits<int32_t>::max());
         }
         bi->layer = lid;
         const auto lit = db->layers.find(lid);
@@ -1537,8 +1651,12 @@ void plugin_close() {
     g_rt_bundle = RuntimeBundle{};
 }
 
-const RuntimeBundle& runtime_bundle() {
-    (void)plugin_open();
+RuntimeBundle runtime_bundle() {
+    std::lock_guard<std::mutex> lk(g_rt_mu);
+    ensure_bundle_loaded_locked(nullptr, nullptr);
+#ifndef OCAST_WITH_HIP
+    ensure_ttc_gateway_started_locked(nullptr, 0, 0);
+#endif
     return g_rt_bundle;
 }
 

@@ -26,13 +26,70 @@ RadKernelInfo        opencast_make_row(int op, RadLaunchFn launch, int domain, i
 namespace ocast {
 
 struct RuntimeBundle {
-    bool          attempted = false;
-    bool          loaded    = false;
-    std::string   path;
-    std::string   active_profile;
-    ProfilePolicy profile;
-    BundleFile    file;
+    bool            attempted = false;
+    bool            loaded    = false;
+    std::string     path;
+    std::string     active_profile;
+    std::string     active_effort;
+    ProfilePolicy   profile;
+    ThinkExitPolicy think_exit;
+    BundleFile      file;
 };
+
+inline int parse_inject_mode_code(const std::string& s) {
+    if (s == "subspace_project" || s == "subspace_project_norm" ||
+        s == "ortho_project" || s == "rank2_ortho_project")
+        return 5;
+    if (s == "lowrank_geodesic")        return 4;
+    if (s == "geodesic_cosine_clamp")   return 3;
+    if (s == "clamped_norm_preserving") return 2;
+    if (s == "cosine_clamp")            return 2;
+    if (s == "norm_preserving")         return 1;
+    return 0;
+}
+
+inline void fill_expert_ecfg_row(const BundlePolicy& pol, int32_t e, int32_t cast_li, float out[4]) {
+    const std::string mode_str = (e >= 0 && e < (int32_t)pol.expert_inject_mode.size())
+                                     ? pol.expert_inject_mode[(size_t)e]
+                                     : std::string();
+    const int mode = !mode_str.empty() ? parse_inject_mode_code(mode_str) : 0;
+    const bool has_tcos = (e >= 0 && e < (int32_t)pol.expert_target_cos.size() &&
+                           !pol.expert_target_cos[(size_t)e].empty());
+    float tcos = 0.0f;
+    if (has_tcos) {
+        const auto& row = pol.expert_target_cos[(size_t)e];
+        tcos = (cast_li >= 0 && cast_li < (int32_t)row.size()) ? row[(size_t)cast_li] : row[0];
+    }
+    const bool has_ea = (e >= 0 && e < (int32_t)pol.expert_alpha.size());
+    const float ealpha = has_ea ? pol.expert_alpha[(size_t)e] : 0.06f;
+    /* Kernel ecfg layout: [mode, target, is_cos, active].
+     *   mode 4: target = raw ealpha
+     *   mode 5: target = projection strength lambda (ealpha if set, else explicit tcos if set, else 1.0),
+     *           is_cos = 1.0 for norm-preserving ("subspace_project_norm"), 0.0 for linear. */
+    float target = 0.0f;
+    float is_cos = 0.0f;
+    if (mode == 4) {
+        target = ealpha;
+    } else if (mode == 5) {
+        target = has_ea ? ealpha : (has_tcos ? tcos : 1.0f);
+        is_cos = (mode_str == "subspace_project_norm") ? 1.0f : 0.0f;
+    } else if (mode == 2 || mode == 3) {
+        target = tcos;
+        is_cos = 1.0f;
+    }
+    out[0] = (float)mode;
+    out[1] = target;
+    out[2] = is_cos;
+    out[3] = 1.0f;
+}
+
+inline ThinkExitPolicy resolve_runtime_think_exit(const BundlePolicy& pol,
+                                                  const std::string& effort) {
+    if (const ThinkExitPolicy* ep = pol.resolve_think_exit_effort(effort)) {
+        return *ep;
+    }
+    return pol.think_exit;
+}
 
 /* Per-layer read-only device/host pointer view indexed by deterministic resolved layer_idx. */
 struct LayerBoundView {
@@ -56,12 +113,13 @@ struct LayerStrideTable {
     int32_t        cast_layer_first   = 0;
     int32_t        tgate_layer_first  = 0;
     size_t         cast_stride_bytes  = 0; /* n_experts * hc * n * sizeof(float) */
-    size_t         tgate_stride_bytes = 0; /* n_gates * hc * n * sizeof(float) */
-    uintptr_t      cast_owner_rmap    = 0;
-    uintptr_t      cast_min_ptr       = UINTPTR_MAX;
-    uintptr_t      tgate_exact_base   = 0; /* gcfg_ptr + align64(n_gates * 20) from eval */
-    uintptr_t      tgate_min_ptr      = UINTPTR_MAX;
-    LayerBoundView layers[OPENCAST_MAX_MODEL_LAYERS];
+    size_t           tgate_stride_bytes = 0; /* n_gates * hc * n * sizeof(float) */
+    mutable uint32_t cast_lock          = 0; /* guards (cast_owner_rmap, cast_min_ptr) against torn resets */
+    uintptr_t        cast_owner_rmap    = 0;
+    uintptr_t        cast_min_ptr       = UINTPTR_MAX;
+    uintptr_t        tgate_exact_base   = 0; /* gcfg_ptr + align64(n_gates * 20) from eval */
+    uintptr_t        tgate_min_ptr      = UINTPTR_MAX;
+    LayerBoundView   layers[OPENCAST_MAX_MODEL_LAYERS];
 
     void calibrate_tgate_from_gcfg(const void* gcfg_ptr, int32_t n_gates) {
         if (!gcfg_ptr || n_gates <= 0) return;
@@ -77,19 +135,29 @@ struct LayerStrideTable {
         }
         if (!dir_ptr || cast_stride_bytes == 0) return fallback_lid;
         const uintptr_t p = reinterpret_cast<uintptr_t>(dir_ptr);
+        uintptr_t base = UINTPTR_MAX;
+        while (__atomic_exchange_n(&cast_lock, 1u, __ATOMIC_ACQUIRE) != 0u) {
+            /* Spin briefly on rare concurrent rmap reset or min_ptr lowering. */
+        }
         if (rmap_ptr) {
             const uintptr_t rm = reinterpret_cast<uintptr_t>(rmap_ptr);
-            const uintptr_t cur_rm = __atomic_load_n(&cast_owner_rmap, __ATOMIC_RELAXED);
-            if (cur_rm != rm) {
-                uintptr_t exp_rm = cur_rm;
-                if (__atomic_compare_exchange_n(&cast_owner_rmap, &exp_rm, rm,
-                                                false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
-                    __atomic_store_n(&cast_min_ptr, p, __ATOMIC_RELAXED);
+            if (cast_owner_rmap != rm) {
+                cast_owner_rmap = rm;
+                cast_min_ptr    = p;
+            }
+        }
+        if (p < cast_min_ptr) {
+            if (cast_min_ptr == UINTPTR_MAX) {
+                cast_min_ptr = p;
+            } else {
+                const size_t diff = (size_t)(cast_min_ptr - p);
+                if ((diff % cast_stride_bytes) == 0 && (diff / cast_stride_bytes) < OPENCAST_MAX_MODEL_LAYERS) {
+                    cast_min_ptr = p;
                 }
             }
         }
-        observe_min(&cast_min_ptr, p, cast_stride_bytes);
-        const uintptr_t base = __atomic_load_n(&cast_min_ptr, __ATOMIC_RELAXED);
+        base = cast_min_ptr;
+        __atomic_store_n(&cast_lock, 0u, __ATOMIC_RELEASE);
         if (base != UINTPTR_MAX && p >= base) {
             const size_t diff = (size_t)(p - base);
             if ((diff % cast_stride_bytes) == 0) {
@@ -159,6 +227,9 @@ struct BoundOpInstance {
     int32_t device_id        = -1;
     int32_t layer            = -1;
     int32_t explicit_layer   = -1;   /* >= 0 if engine passed PIO("layer_idx") at init */
+    int32_t n_routes         = 0;
+    int32_t n_experts        = 0;
+    int32_t n_gates          = 0;
     int32_t lr_rank          = 0;
     int32_t k_protos         = 1;
     int32_t stream_mean_cos  = 0;
@@ -263,8 +334,8 @@ bool pack_ml_router_table(const BundleFile& bf, int64_t hn, std::vector<float>* 
 bool pack_early_router_table(const BundleFile& bf, int64_t hn, int32_t expected_dp,
                              std::vector<float>* out_tbl);
 
-const RuntimeBundle& runtime_bundle();
-int                  plugin_open();
-void                 plugin_close();
+RuntimeBundle runtime_bundle();
+int            plugin_open();
+void           plugin_close();
 
 }  /* namespace ocast */

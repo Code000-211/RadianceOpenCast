@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 namespace {
@@ -55,6 +56,21 @@ static double p_f64(const RadArgs* a, const char* key, double def) {
 }
 
 static int64_t t_numel(const RadTensor* t) { return rad_tensor_numel(t); }
+
+static inline bool mul_i64_ok(int64_t a, int64_t b, int64_t* out) {
+    if (a < 0 || b < 0) return false;
+    if (a == 0 || b == 0) { *out = 0; return true; }
+    if (a > std::numeric_limits<int64_t>::max() / b) return false;
+    *out = a * b;
+    return true;
+}
+
+static inline bool add_i64_ok(int64_t a, int64_t b, int64_t* out) {
+    if (a < 0 || b < 0) return false;
+    if (a > std::numeric_limits<int64_t>::max() - b) return false;
+    *out = a + b;
+    return true;
+}
 
 static int64_t rows_of(const RadTensor* t, int64_t row_elems) {
     if (!t || row_elems <= 0) return 0;
@@ -576,7 +592,7 @@ static void steer_subspace_f64(double* hv, int64_t n,
     if (!std::isfinite(stream_scale)) stream_scale = 1.0;
     const double eff_scale = scale * stream_scale;
     if (!std::isfinite(eff_scale)) return;
-    const double tgt = (std::isfinite(target) && target > 0.0) ? target : 1.0;
+    const double tgt = (std::isfinite(target) && target > 0.0) ? target : 0.0;
     const double lam = std::min(1.0, std::max(0.0, eff_scale * tgt));
     if (lam <= 1e-12) {
         if (std::fabs(rho - 1.0) > 1e-6) {
@@ -666,7 +682,11 @@ extern "C" int ocast_hc_cast_route_host(const RadArgs* a, RadStream) {
     if (!supported_act_dt(h->dtype) || rtbl->dtype != RAD_F32 ||
         on->dtype != RAD_I32 || seq_route->dtype != RAD_I32)
         return RAD_E_INVAL;
-    if (think_rtbl_t && think_rtbl_t->dtype != RAD_F32) return RAD_E_INVAL;
+    if ((ood_basis && ood_basis->dtype != RAD_F32) ||
+        (ood_inv_std && ood_inv_std->dtype != RAD_F32) ||
+        (trace_out && trace_out->dtype != RAD_F32) ||
+        (think_rtbl_t && think_rtbl_t->dtype != RAD_F32))
+        return RAD_E_DTYPE;
 
     const auto* bi = static_cast<const ocast::BoundOpInstance*>(a->instance);
     const int64_t n          = p_int(a, "n", 0);
@@ -679,19 +699,35 @@ extern "C" int ocast_hc_cast_route_host(const RadArgs* a, RadStream) {
     const int64_t ood_norm   = p_int(a, "ood_norm", 1);
     if (n <= 0 || hc < 1 || n_routes < 1 || n_routes > 16 || max_slots < 1)
         return RAD_E_SHAPE;
+    if (bi && (bi->d_rtbl || (bi->has_think_router && bi->d_think_rtbl) ||
+               (bi->has_ml_router && bi->d_mlp_tbl)) &&
+        bi->n_routes > 0 && n_routes != (int64_t)bi->n_routes)
+        return RAD_E_SHAPE;
 
-    const int64_t hn   = hc * n;
+    int64_t hn = 0;
+    if (!mul_i64_ok(hc, n, &hn)) return RAD_E_SHAPE;
     const int64_t rows = rows_of(h, hn);
     const int64_t hrow = row_pitch(h, hn);
     if (rows <= 0 || t_numel(on) < rows || t_numel(seq_route) < max_slots)
         return RAD_E_SHAPE;
+    int64_t rtbl_req = 0;
+    if (!mul_i64_ok(1 + n_routes, hn, &rtbl_req) || !add_i64_ok(rtbl_req, n_routes, &rtbl_req))
+        return RAD_E_SHAPE;
     if (!bi || !bi->d_rtbl) {
-        if (t_numel(rtbl) < (1 + n_routes) * hn + n_routes) return RAD_E_SHAPE;
-        if (ood_basis && ood_rank > 0 && t_numel(ood_basis) < ood_rank * hn) return RAD_E_SHAPE;
+        if (t_numel(rtbl) < rtbl_req) return RAD_E_SHAPE;
+        if (ood_basis && ood_rank > 0) {
+            int64_t ob_req = 0;
+            if (!mul_i64_ok(ood_rank, hn, &ob_req) || t_numel(ood_basis) < ob_req)
+                return RAD_E_SHAPE;
+        }
         if (ood_inv_std && t_numel(ood_inv_std) < hn) return RAD_E_SHAPE;
     }
-    if (trace_out && t_numel(trace_out) < max_slots * 6) return RAD_E_SHAPE;
-    if (think_rtbl_t && t_numel(think_rtbl_t) < (1 + n_routes) * hn + n_routes) return RAD_E_SHAPE;
+    if (trace_out) {
+        int64_t tr_req = 0;
+        if (!mul_i64_ok(max_slots, 6, &tr_req) || t_numel(trace_out) < tr_req)
+            return RAD_E_SHAPE;
+    }
+    if (think_rtbl_t && t_numel(think_rtbl_t) < rtbl_req) return RAD_E_SHAPE;
 
     const float*   rt = (bi && bi->d_rtbl) ? bi->d_rtbl : static_cast<const float*>(rtbl->data);
     const float*   trt = (bi && bi->has_think_router && bi->d_think_rtbl)
@@ -1091,8 +1127,13 @@ extern "C" int ocast_hc_cast_add_host(const RadArgs* a, RadStream) {
     if (!supported_act_dt(h->dtype) || v->dtype != RAD_F32 ||
         on->dtype != RAD_I32 || seq_route->dtype != RAD_I32 || rmap->dtype != RAD_I32)
         return RAD_E_INVAL;
-    if ((exp_rho_t && exp_rho_t->dtype != RAD_F32) || (exp_ss_t && exp_ss_t->dtype != RAD_F32))
-        return RAD_E_INVAL;
+    if ((ecfg_t && ecfg_t->dtype != RAD_F32) ||
+        (lr_u_t && lr_u_t->dtype != RAD_F32) ||
+        (lr_v_t && lr_v_t->dtype != RAD_F32) ||
+        (lr_b_t && lr_b_t->dtype != RAD_F32) ||
+        (exp_rho_t && exp_rho_t->dtype != RAD_F32) ||
+        (exp_ss_t && exp_ss_t->dtype != RAD_F32))
+        return RAD_E_DTYPE;
 
     const auto* bi = static_cast<const ocast::BoundOpInstance*>(a->instance);
     const int     phase_allow = ocast_phase_allow_mask(bi);
@@ -1103,39 +1144,54 @@ extern "C" int ocast_hc_cast_add_host(const RadArgs* a, RadStream) {
     const int64_t n_routes  = p_int(a, "n_routes", 0);
     const int64_t n_experts = p_int(a, "n_experts", 0);
     const int64_t max_slots = p_int(a, "max_slots", 0);
-    const int64_t lr_rank   = (bi && bi->d_v) ? (int64_t)bi->lr_rank : p_int(a, "lr_rank", 0);
+    const auto*   lv        = resolve_host_cast_layer_view(bi, a, v->data, rmap->data);
+    const bool    lv_has_cast = (lv && lv->d_v != nullptr);
+    const bool    bi_has_cast = (bi && bi->d_v != nullptr);
+    const int64_t lr_rank   = (lv_has_cast || bi_has_cast) ? (int64_t)bi->lr_rank : p_int(a, "lr_rank", 0);
     double        sc        = p_f64(a, "scale", 1.0);
     if (bi) sc *= (double)bi->alpha_scale;
     if (n <= 0 || hc < 1 || n_routes < 1 || n_routes > 16 ||
         n_experts < 1 || n_experts > 16 || max_slots < 1 || lr_rank < 0 || lr_rank > kMaxLowRank)
         return RAD_E_SHAPE;
+    if (bi && (lv_has_cast || bi_has_cast || bi->d_exp_rho || bi->d_exp_sscale || bi->d_exp_guard_mask)) {
+        if (bi->n_experts > 0 && n_experts > (int64_t)bi->n_experts) return RAD_E_SHAPE;
+        if (bi->n_routes > 0 && n_routes > (int64_t)bi->n_routes) return RAD_E_SHAPE;
+    }
 
-    const int64_t hn   = hc * n;
+    int64_t hn = 0, v_req = 0, er_req = 0;
+    if (!mul_i64_ok(hc, n, &hn) ||
+        !mul_i64_ok(n_experts, hn, &v_req) ||
+        !mul_i64_ok(n_experts, hc, &er_req))
+        return RAD_E_SHAPE;
     const int64_t rows = rows_of(h, hn);
     const int64_t hrow = row_pitch(h, hn);
-    if (rows <= 0 || t_numel(v) < n_experts * hn || t_numel(on) < rows ||
+    if (rows <= 0 || t_numel(v) < v_req || t_numel(on) < rows ||
         t_numel(seq_route) < max_slots || t_numel(rmap) < n_routes * 3)
         return RAD_E_SHAPE;
     if (ecfg_t && t_numel(ecfg_t) < n_experts * 4) return RAD_E_SHAPE;
-    if (exp_rho_t && t_numel(exp_rho_t) < n_experts * hc) return RAD_E_SHAPE;
-    if (exp_ss_t && t_numel(exp_ss_t) < n_experts * hc) return RAD_E_SHAPE;
-    if (lr_rank > 0 && lr_u_t && lr_v_t && lr_b_t) {
-        const int64_t lrb = n_experts * hc * lr_rank;
-        if (t_numel(lr_u_t) < lrb * n || t_numel(lr_v_t) < lrb * n || t_numel(lr_b_t) < lrb)
+    if (exp_rho_t && t_numel(exp_rho_t) < er_req) return RAD_E_SHAPE;
+    if (exp_ss_t && t_numel(exp_ss_t) < er_req) return RAD_E_SHAPE;
+    if (lr_rank > 0 && (lr_u_t || lr_v_t || lr_b_t)) {
+        int64_t lrb = 0, lruv = 0;
+        if (!mul_i64_ok(n_experts, hc, &lrb) ||
+            !mul_i64_ok(lrb, lr_rank, &lrb) ||
+            !mul_i64_ok(lrb, n, &lruv))
             return RAD_E_SHAPE;
+        if (lr_u_t && t_numel(lr_u_t) < lruv) return RAD_E_SHAPE;
+        if (lr_v_t && t_numel(lr_v_t) < lruv) return RAD_E_SHAPE;
+        if (lr_b_t && t_numel(lr_b_t) < lrb)  return RAD_E_SHAPE;
     }
 
-    const auto* lv = resolve_host_cast_layer_view(bi, a, v->data, rmap->data);
-    const float*   vt     = (lv && lv->d_v) ? lv->d_v : ((bi && bi->d_v) ? bi->d_v : static_cast<const float*>(v->data));
+    const float*   vt     = lv_has_cast ? lv->d_v    : (bi_has_cast ? bi->d_v    : static_cast<const float*>(v->data));
     const int32_t* of     = static_cast<const int32_t*>(on->data);
     const int32_t* sr     = static_cast<const int32_t*>(seq_route->data);
     const int32_t* rm     = static_cast<const int32_t*>(rmap->data);
-    const float*   ec     = lv ? lv->d_ecfg : ((bi && bi->d_v) ? bi->d_ecfg : (ecfg_t ? static_cast<const float*>(ecfg_t->data) : nullptr));
-    const float*   lru    = lv ? lv->d_lr_u : ((bi && bi->d_v) ? bi->d_lr_u : (lr_u_t ? static_cast<const float*>(lr_u_t->data) : nullptr));
-    const float*   lrv    = lv ? lv->d_lr_v : ((bi && bi->d_v) ? bi->d_lr_v : (lr_v_t ? static_cast<const float*>(lr_v_t->data) : nullptr));
-    const float*   lrb    = lv ? lv->d_lr_b : ((bi && bi->d_v) ? bi->d_lr_b : (lr_b_t ? static_cast<const float*>(lr_b_t->data) : nullptr));
-    const float*   erho   = lv ? lv->d_exp_rho : ((bi && bi->d_exp_rho) ? bi->d_exp_rho : (exp_rho_t ? static_cast<const float*>(exp_rho_t->data) : nullptr));
-    const float*   ess    = lv ? lv->d_exp_sscale : ((bi && bi->d_exp_sscale) ? bi->d_exp_sscale : (exp_ss_t ? static_cast<const float*>(exp_ss_t->data) : nullptr));
+    const float*   ec     = lv_has_cast ? lv->d_ecfg : (bi_has_cast ? bi->d_ecfg : (ecfg_t ? static_cast<const float*>(ecfg_t->data) : nullptr));
+    const float*   lru    = lv_has_cast ? lv->d_lr_u : (bi_has_cast ? bi->d_lr_u : (lr_u_t ? static_cast<const float*>(lr_u_t->data) : nullptr));
+    const float*   lrv    = lv_has_cast ? lv->d_lr_v : (bi_has_cast ? bi->d_lr_v : (lr_v_t ? static_cast<const float*>(lr_v_t->data) : nullptr));
+    const float*   lrb    = lv_has_cast ? lv->d_lr_b : (bi_has_cast ? bi->d_lr_b : (lr_b_t ? static_cast<const float*>(lr_b_t->data) : nullptr));
+    const float*   erho   = lv_has_cast ? lv->d_exp_rho : ((bi && bi->d_exp_rho) ? bi->d_exp_rho : (exp_rho_t ? static_cast<const float*>(exp_rho_t->data) : nullptr));
+    const float*   ess    = lv_has_cast ? lv->d_exp_sscale : ((bi && bi->d_exp_sscale) ? bi->d_exp_sscale : (exp_ss_t ? static_cast<const float*>(exp_ss_t->data) : nullptr));
     const int32_t* slot_pos      = (bi && bi->d_slot_pos) ? bi->d_slot_pos : g_host_state.slot_pos.data();
     const float*   slot_ood_sc   = (bi && bi->d_slot_ood_scale) ? bi->d_slot_ood_scale : g_host_state.slot_ood_scale.data();
     const int32_t* slot_skip_ans = (bi && bi->d_slot_skip_answer) ? bi->d_slot_skip_answer : g_host_state.slot_skip_answer.data();
@@ -1272,16 +1328,28 @@ extern "C" int ocast_hc_token_gate_eval_host(const RadArgs* a, RadStream) {
     if (n <= 0 || hc < 1 || n_gates < 1 || n_gates > RAD_CONTROL_VECTOR_MAX_TOKEN_GATES ||
         k_protos < 1 || k_protos > kMaxProtos)
         return RAD_E_SHAPE;
+    if (bi && bi->n_gates > 0) {
+        if (bi->d_gtbl && n_gates != (int64_t)bi->n_gates) return RAD_E_SHAPE;
+        if ((bi->d_gcfg || bi->d_gate_guard_mask) && n_gates > (int64_t)bi->n_gates)
+            return RAD_E_SHAPE;
+    }
 
-    const int64_t hn    = hc * n;
+    int64_t hn = 0;
+    if (!mul_i64_ok(hc, n, &hn)) return RAD_E_SHAPE;
     const int64_t rows  = rows_of(h, hn);
     const int64_t hrow  = row_pitch(h, hn);
     const int64_t rgrow = row_pitch(row_gates, n_gates);
-    if (rows <= 0 || t_numel(on) < rows || t_numel(row_gates) < rows * n_gates)
+    int64_t rg_req = 0;
+    if (rows <= 0 || !mul_i64_ok(rows, n_gates, &rg_req) ||
+        t_numel(on) < rows || t_numel(row_gates) < rg_req)
         return RAD_E_SHAPE;
     if (!bi || !bi->d_gtbl) {
-        if (t_numel(gtbl) < (1 + k_protos) * n_gates * hn || t_numel(gcfg) < n_gates * 5)
+        int64_t gtbl_req = 0;
+        if (!mul_i64_ok((1 + k_protos) * n_gates, hn, &gtbl_req) || t_numel(gtbl) < gtbl_req)
             return RAD_E_SHAPE;
+    }
+    if (!bi || !bi->d_gcfg) {
+        if (t_numel(gcfg) < n_gates * 5) return RAD_E_SHAPE;
     }
 
     if (bi && bi->layer_table) {
@@ -1520,15 +1588,23 @@ extern "C" int ocast_hc_token_gate_pid_host(const RadArgs* a, RadStream) {
     const int32_t eval_mask = (int32_t)p_int(a, "eval_mask", -1);
     if (n_gates < 1 || n_gates > RAD_CONTROL_VECTOR_MAX_TOKEN_GATES || max_slots < 1 || pid_hist < 1)
         return RAD_E_SHAPE;
+    if (bi && (bi->d_gcfg || bi->d_gate_ema_cfg || bi->d_gate_guard_mask) &&
+        bi->n_gates > 0 && n_gates > (int64_t)bi->n_gates)
+        return RAD_E_SHAPE;
 
     const int64_t rows  = rows_of(row_gates, n_gates);
     const int64_t rgrow = row_pitch(row_gates, n_gates);
     const int64_t cu_n  = t_numel(cu);
     if (rows <= 0 || cu_n < 2) return RAD_E_SHAPE;
     const int64_t n_seq = cu_n - 1;
+    int64_t pst_req = 0;
+    if (!mul_i64_ok(max_slots, n_gates, &pst_req) ||
+        !mul_i64_ok(pst_req, pid_hist, &pst_req) ||
+        !mul_i64_ok(pst_req, 2, &pst_req))
+        return RAD_E_SHAPE;
     if (t_numel(pid_cfg) < n_gates * 5 || t_numel(gcfg) < n_gates * 5 ||
         t_numel(on) < rows || (num_acc && t_numel(num_acc) < n_seq) ||
-        t_numel(pid_state) < max_slots * n_gates * pid_hist * 2)
+        t_numel(pid_state) < pst_req)
         return RAD_E_SHAPE;
 
     float*         rg  = static_cast<float*>(row_gates->data);
@@ -1574,28 +1650,37 @@ extern "C" int ocast_hc_token_gate_pid_host(const RadArgs* a, RadStream) {
         if (g != primary_g && ((eval_mask >> g) & 1) != 0) gate_order.push_back(g);
     }
 
-    for (int32_t g : gate_order) {
-        for (int64_t i = 0; i < n_seq; ++i) {
-            const int32_t row0 = cup[i], row1 = cup[i + 1];
-            if (row0 < 0 || row0 >= row1 || row0 >= rows) continue;
-            const int32_t rend = (row1 < (int32_t)rows) ? row1 : (int32_t)rows;
-            const int32_t f0 = of[row0], fl = of[rend - 1];
-            if ((f0 & 0xF) < 2 && (fl & 0xF) < 2) continue;
-            const int32_t active_flag = ((f0 & 0xF) >= 2) ? f0 : fl;
-            if ((active_flag & 0xF) > 4) continue;
-            const int32_t slot = (active_flag >> 8) & 0xFFF;
-            if (slot < 0 || slot >= max_slots) continue;
+    for (int64_t i = 0; i < n_seq; ++i) {
+        const int32_t row0 = cup[i], row1 = cup[i + 1];
+        if (row0 < 0 || row0 >= row1 || row0 >= rows) continue;
+        const int32_t rend = (row1 < (int32_t)rows) ? row1 : (int32_t)rows;
+        const int32_t f0 = of[row0], fl = of[rend - 1];
+        if ((f0 & 0xF) < 2 && (fl & 0xF) < 2) continue;
+        const int32_t active_flag = ((f0 & 0xF) >= 2) ? f0 : fl;
+        if ((active_flag & 0xF) > 4) continue;
+        const int32_t slot = (active_flag >> 8) & 0xFFF;
+        if (slot < 0 || slot >= max_slots) continue;
 
-            const int32_t n_acc = nap ? nap[i] : 1;
-            int32_t prev_idx = n_acc - 1;
-            if (prev_idx < 0) prev_idx = 0;
-            if (prev_idx >= (int32_t)pid_hist) prev_idx = (int32_t)pid_hist - 1;
+        const int32_t n_acc = nap ? nap[i] : 1;
+        int32_t prev_idx = n_acc - 1;
+        if (prev_idx < 0) prev_idx = 0;
+        if (prev_idx >= (int32_t)pid_hist) prev_idx = (int32_t)pid_hist - 1;
 
+        const int32_t q_len = rend - row0;
+        const bool is_prefill_chunk = ((f0 & 0x20) != 0) || ((fl & 0x20) != 0) ||
+                                      ((f0 & 0xF) < 2) || (q_len > (int32_t)pid_hist);
+        const bool valid_pslot = (slot >= 0 && slot < OPENCAST_MAX_PLUGIN_SLOTS);
+        bool    defer_prefill_pos = false;
+        int32_t deferred_end_pos  = 0;
+
+        /* Execute primary_g first per sequence: decode updates slot_pos immediately so
+         * non-primary gates see batch start pos; prefill defers slot_pos commit until
+         * after all gates run so every gate observes the exact pre-chunk start pos. */
+        for (int32_t g : gate_order) {
             const float kp = pc[g * 5 + 0], ki = pc[g * 5 + 1], kd = pc[g * 5 + 2];
             const float gamma = pc[g * 5 + 3], i_max = pc[g * 5 + 4];
             const float gscale = gc[g * 5 + 2];
 
-            const bool valid_pslot = (slot >= 0 && slot < OPENCAST_MAX_PLUGIN_SLOTS);
             const bool split_true_pid = use_route_te && valid_pslot && (g == loop_g) &&
                                         (slot_true_pid != nullptr) && (pid_hist <= OPENCAST_PID_HIST_CAP);
 
@@ -1609,10 +1694,6 @@ extern "C" int ocast_hc_token_gate_pid_host(const RadArgs* a, RadStream) {
             if (I_prev > i_max) I_prev = i_max;
             if (!std::isfinite(e_prev) || e_prev < 0.0f) e_prev = 0.0f;
             if (e_prev > 1.0f) e_prev = 1.0f;
-
-            const int32_t q_len = rend - row0;
-            const bool is_prefill_chunk = ((f0 & 0x20) != 0) || ((fl & 0x20) != 0) ||
-                                          ((f0 & 0xF) < 2) || (q_len > (int32_t)pid_hist);
 
             const bool is_primary = valid_pslot && (slot_pos != nullptr) &&
                                     (slot_proposed != nullptr) && (g == primary_g);
@@ -1692,7 +1773,7 @@ extern "C" int ocast_hc_token_gate_pid_host(const RadArgs* a, RadStream) {
                     loop_detected = false;
                 }
                 const int32_t row_pos = is_prefill_chunk ? cur_pos : (cur_pos + j);
-                if (is_primary && is_prefill_chunk && ph >= 2 && ph <= 4) {
+                if (is_prefill_chunk && ph >= 2 && ph <= 4) {
                     ++cur_pos;
                 }
                 if (track_loop && !is_prefill_chunk) {
@@ -1787,8 +1868,13 @@ extern "C" int ocast_hc_token_gate_pid_host(const RadArgs* a, RadStream) {
                 }
             }
             if (is_primary) {
-                slot_pos[slot]      = cur_pos;
-                slot_proposed[slot] = is_prefill_chunk ? 0 : q_len;
+                if (is_prefill_chunk) {
+                    defer_prefill_pos = true;
+                    deferred_end_pos  = cur_pos;
+                } else {
+                    slot_pos[slot]      = cur_pos;
+                    slot_proposed[slot] = q_len;
+                }
             }
             if (track_loop) {
                 if (is_prefill_chunk) {
@@ -1814,6 +1900,10 @@ extern "C" int ocast_hc_token_gate_pid_host(const RadArgs* a, RadStream) {
                     hist[1] = 0.0f;
                 }
             }
+        }
+        if (defer_prefill_pos) {
+            slot_pos[slot]      = deferred_end_pos;
+            slot_proposed[slot] = 0;
         }
     }
     return RAD_OK;
@@ -1844,21 +1934,34 @@ extern "C" int ocast_hc_token_gate_add_host(const RadArgs* a, RadStream) {
     if (n <= 0 || hc < 1 || n_gates < 1 || n_gates > RAD_CONTROL_VECTOR_MAX_TOKEN_GATES)
         return RAD_E_INVAL;
 
-    const int64_t hn    = hc * n;
+    int64_t hn = 0, tv_req = 0, rg_req = 0, gr_req = 0;
+    if (!mul_i64_ok(hc, n, &hn) ||
+        !mul_i64_ok(n_gates, hn, &tv_req) ||
+        !mul_i64_ok(n_gates, hc, &gr_req))
+        return RAD_E_SHAPE;
     const int64_t rows  = rows_of(h, hn);
     const int64_t hrow  = row_pitch(h, hn);
     const int64_t rgrow = row_pitch(row_gates, n_gates);
-    if (rows <= 0 || rad_tensor_numel(tv) < n_gates * hn ||
-        rad_tensor_numel(row_gates) < rows * n_gates)
+    if (rows <= 0 || !mul_i64_ok(rows, n_gates, &rg_req)) return RAD_E_SHAPE;
+    if (rad_tensor_numel(tv) < tv_req || rad_tensor_numel(row_gates) < rg_req)
         return RAD_E_STRIDE;
-    if (gate_rho_t && t_numel(gate_rho_t) < n_gates * hc) return RAD_E_SHAPE;
-    if (gate_ss_t && t_numel(gate_ss_t) < n_gates * hc) return RAD_E_SHAPE;
+    if (gate_rho_t && t_numel(gate_rho_t) < gr_req) return RAD_E_SHAPE;
+    if (gate_ss_t && t_numel(gate_ss_t) < gr_req) return RAD_E_SHAPE;
+    if (gsteer && t_numel(gsteer) < n_gates * 4) return RAD_E_SHAPE;
 
     const auto* lv = resolve_host_tgate_layer_view(bi, a, tv->data);
-    const float* tvp  = (lv && lv->d_tv) ? lv->d_tv : ((bi && bi->d_tv) ? bi->d_tv : static_cast<const float*>(tv->data));
-    const float* tv2p = lv ? lv->d_tv2 : (bi ? bi->d_tv2 : nullptr);
+    const bool lv_has_tg = (lv && lv->d_tv != nullptr);
+    const bool bi_has_tg = (bi && bi->d_tv != nullptr);
+    if (bi && (lv_has_tg || bi_has_tg || bi->d_gate_rho || bi->d_gate_sscale || bi->d_gate_inhibit)) {
+        if (bi->d_gate_inhibit && bi->n_gates > 0 && n_gates != (int64_t)bi->n_gates)
+            return RAD_E_SHAPE;
+        if (bi->n_gates > 0 && n_gates > (int64_t)bi->n_gates)
+            return RAD_E_SHAPE;
+    }
+    const float* tvp  = lv_has_tg ? lv->d_tv     : (bi_has_tg ? bi->d_tv     : static_cast<const float*>(tv->data));
+    const float* tv2p = lv_has_tg ? lv->d_tv2    : (bi_has_tg ? bi->d_tv2    : nullptr);
     const float* rg   = static_cast<const float*>(row_gates->data);
-    const float* gs   = lv ? lv->d_gsteer : ((bi && bi->d_tv) ? bi->d_gsteer : (gsteer ? static_cast<const float*>(gsteer->data) : nullptr));
+    const float* gs   = lv_has_tg ? lv->d_gsteer : (bi_has_tg ? bi->d_gsteer : (gsteer ? static_cast<const float*>(gsteer->data) : nullptr));
     const float* grho = (bi && bi->d_gate_rho) ? bi->d_gate_rho : (gate_rho_t ? static_cast<const float*>(gate_rho_t->data) : nullptr);
     const float* gss  = (bi && bi->d_gate_sscale) ? bi->d_gate_sscale : (gate_ss_t ? static_cast<const float*>(gate_ss_t->data) : nullptr);
     const float* ginh = bi ? bi->d_gate_inhibit : nullptr;
@@ -1930,9 +2033,16 @@ extern "C" int ocast_hc_cast_tgate_add_host(const RadArgs* a, RadStream) {
         on->dtype != RAD_I32 || seq_route->dtype != RAD_I32 || rmap->dtype != RAD_I32 ||
         tv->dtype != RAD_F32 || row_gates->dtype != RAD_F32)
         return RAD_E_INVAL;
-    if ((exp_rho_t && exp_rho_t->dtype != RAD_F32) || (exp_ss_t && exp_ss_t->dtype != RAD_F32) ||
-        (gate_rho_t && gate_rho_t->dtype != RAD_F32) || (gate_ss_t && gate_ss_t->dtype != RAD_F32))
-        return RAD_E_INVAL;
+    if ((ecfg_t && ecfg_t->dtype != RAD_F32) ||
+        (gsteer_t && gsteer_t->dtype != RAD_F32) ||
+        (lr_u_t && lr_u_t->dtype != RAD_F32) ||
+        (lr_v_t && lr_v_t->dtype != RAD_F32) ||
+        (lr_b_t && lr_b_t->dtype != RAD_F32) ||
+        (exp_rho_t && exp_rho_t->dtype != RAD_F32) ||
+        (exp_ss_t && exp_ss_t->dtype != RAD_F32) ||
+        (gate_rho_t && gate_rho_t->dtype != RAD_F32) ||
+        (gate_ss_t && gate_ss_t->dtype != RAD_F32))
+        return RAD_E_DTYPE;
 
     const auto* bi = static_cast<const ocast::BoundOpInstance*>(a->instance);
     const int     phase_allow = ocast_phase_allow_mask(bi);
@@ -1943,7 +2053,12 @@ extern "C" int ocast_hc_cast_tgate_add_host(const RadArgs* a, RadStream) {
     const int64_t n_experts = p_int(a, "n_experts", 0);
     const int64_t max_slots = p_int(a, "max_slots", 0);
     const int64_t n_gates   = p_int(a, "n_gates", 0);
-    const int64_t lr_rank   = (bi && bi->d_v) ? (int64_t)bi->lr_rank : p_int(a, "lr_rank", 0);
+    const auto* lv = resolve_host_cast_layer_view(bi, a, v->data, rmap->data);
+    const bool lv_has_cast = (lv && lv->d_v != nullptr);
+    const bool bi_has_cast = (bi && bi->d_v != nullptr);
+    const bool lv_has_tg   = (lv && lv->d_tv != nullptr);
+    const bool bi_has_tg   = (bi && bi->d_tv != nullptr);
+    const int64_t lr_rank  = (lv_has_cast || bi_has_cast) ? (int64_t)bi->lr_rank : p_int(a, "lr_rank", 0);
     double        sc        = p_f64(a, "scale", 1.0);
     if (bi) sc *= (double)bi->alpha_scale;
     double        tsc       = p_f64(a, "tscale", 1.0);
@@ -1954,42 +2069,63 @@ extern "C" int ocast_hc_cast_tgate_add_host(const RadArgs* a, RadStream) {
         n_gates < 1 || n_gates > RAD_CONTROL_VECTOR_MAX_TOKEN_GATES ||
         lr_rank < 0 || lr_rank > kMaxLowRank)
         return RAD_E_SHAPE;
-
-    const int64_t hn    = hc * n;
-    const int64_t rows  = rows_of(h, hn);
-    const int64_t hrow  = row_pitch(h, hn);
-    const int64_t rgrow = row_pitch(row_gates, n_gates);
-    if (rows <= 0 || t_numel(v) < n_experts * hn || t_numel(on) < rows ||
-        t_numel(seq_route) < max_slots || t_numel(rmap) < n_routes * 3 ||
-        t_numel(tv) < n_gates * hn || t_numel(row_gates) < rows * n_gates)
-        return RAD_E_SHAPE;
-    if (ecfg_t && t_numel(ecfg_t) < n_experts * 4) return RAD_E_SHAPE;
-    if (gsteer_t && t_numel(gsteer_t) < n_gates * 4) return RAD_E_SHAPE;
-    if (exp_rho_t && t_numel(exp_rho_t) < n_experts * hc) return RAD_E_SHAPE;
-    if (exp_ss_t && t_numel(exp_ss_t) < n_experts * hc) return RAD_E_SHAPE;
-    if (gate_rho_t && t_numel(gate_rho_t) < n_gates * hc) return RAD_E_SHAPE;
-    if (gate_ss_t && t_numel(gate_ss_t) < n_gates * hc) return RAD_E_SHAPE;
-    if (lr_rank > 0 && lr_u_t && lr_v_t && lr_b_t) {
-        const int64_t lrb = n_experts * hc * lr_rank;
-        if (t_numel(lr_u_t) < lrb * n || t_numel(lr_v_t) < lrb * n || t_numel(lr_b_t) < lrb)
+    if (bi && (lv_has_cast || bi_has_cast || bi->d_exp_rho || bi->d_exp_sscale || bi->d_exp_guard_mask)) {
+        if (bi->n_experts > 0 && n_experts > (int64_t)bi->n_experts) return RAD_E_SHAPE;
+        if (bi->n_routes > 0 && n_routes > (int64_t)bi->n_routes) return RAD_E_SHAPE;
+    }
+    if (bi && (lv_has_tg || bi_has_tg || bi->d_gate_rho || bi->d_gate_sscale || bi->d_gate_inhibit)) {
+        if (bi->d_gate_inhibit && bi->n_gates > 0 && n_gates != (int64_t)bi->n_gates)
+            return RAD_E_SHAPE;
+        if (bi->n_gates > 0 && n_gates > (int64_t)bi->n_gates)
             return RAD_E_SHAPE;
     }
 
-    const auto* lv = resolve_host_cast_layer_view(bi, a, v->data, rmap->data);
-    const float*   vt   = (lv && lv->d_v)  ? lv->d_v      : ((bi && bi->d_v)  ? bi->d_v      : static_cast<const float*>(v->data));
+    int64_t hn = 0, v_req = 0, tv_req = 0, rg_req = 0, er_req = 0, gr_req = 0;
+    if (!mul_i64_ok(hc, n, &hn) ||
+        !mul_i64_ok(n_experts, hn, &v_req) ||
+        !mul_i64_ok(n_gates, hn, &tv_req) ||
+        !mul_i64_ok(n_experts, hc, &er_req) ||
+        !mul_i64_ok(n_gates, hc, &gr_req))
+        return RAD_E_SHAPE;
+    const int64_t rows  = rows_of(h, hn);
+    const int64_t hrow  = row_pitch(h, hn);
+    const int64_t rgrow = row_pitch(row_gates, n_gates);
+    if (rows <= 0 || !mul_i64_ok(rows, n_gates, &rg_req) ||
+        t_numel(v) < v_req || t_numel(on) < rows ||
+        t_numel(seq_route) < max_slots || t_numel(rmap) < n_routes * 3 ||
+        t_numel(tv) < tv_req || t_numel(row_gates) < rg_req)
+        return RAD_E_SHAPE;
+    if (ecfg_t && t_numel(ecfg_t) < n_experts * 4) return RAD_E_SHAPE;
+    if (gsteer_t && t_numel(gsteer_t) < n_gates * 4) return RAD_E_SHAPE;
+    if (exp_rho_t && t_numel(exp_rho_t) < er_req) return RAD_E_SHAPE;
+    if (exp_ss_t && t_numel(exp_ss_t) < er_req) return RAD_E_SHAPE;
+    if (gate_rho_t && t_numel(gate_rho_t) < gr_req) return RAD_E_SHAPE;
+    if (gate_ss_t && t_numel(gate_ss_t) < gr_req) return RAD_E_SHAPE;
+    if (lr_rank > 0 && (lr_u_t || lr_v_t || lr_b_t)) {
+        int64_t lrb = 0, lruv = 0;
+        if (!mul_i64_ok(n_experts, hc, &lrb) ||
+            !mul_i64_ok(lrb, lr_rank, &lrb) ||
+            !mul_i64_ok(lrb, n, &lruv))
+            return RAD_E_SHAPE;
+        if (lr_u_t && t_numel(lr_u_t) < lruv) return RAD_E_SHAPE;
+        if (lr_v_t && t_numel(lr_v_t) < lruv) return RAD_E_SHAPE;
+        if (lr_b_t && t_numel(lr_b_t) < lrb)  return RAD_E_SHAPE;
+    }
+
+    const float*   vt   = lv_has_cast ? lv->d_v      : (bi_has_cast ? bi->d_v      : static_cast<const float*>(v->data));
     const int32_t* of   = static_cast<const int32_t*>(on->data);
     const int32_t* sr   = static_cast<const int32_t*>(seq_route->data);
     const int32_t* rm   = static_cast<const int32_t*>(rmap->data);
-    const float*   tvt  = (lv && lv->d_tv) ? lv->d_tv     : ((bi && bi->d_tv) ? bi->d_tv     : static_cast<const float*>(tv->data));
-    const float*   tv2t = lv ? lv->d_tv2   : (bi ? bi->d_tv2 : nullptr);
+    const float*   tvt  = lv_has_tg   ? lv->d_tv     : (bi_has_tg   ? bi->d_tv     : static_cast<const float*>(tv->data));
+    const float*   tv2t = lv_has_tg   ? lv->d_tv2    : (bi_has_tg   ? bi->d_tv2    : nullptr);
     const float*   rg   = static_cast<const float*>(row_gates->data);
-    const float*   ec   = lv ? lv->d_ecfg   : ((bi && bi->d_v)  ? bi->d_ecfg   : (ecfg_t ? static_cast<const float*>(ecfg_t->data) : nullptr));
-    const float*   gs   = lv ? lv->d_gsteer : ((bi && bi->d_tv) ? bi->d_gsteer : (gsteer_t ? static_cast<const float*>(gsteer_t->data) : nullptr));
-    const float*   lru  = lv ? lv->d_lr_u   : ((bi && bi->d_v)  ? bi->d_lr_u   : (lr_u_t ? static_cast<const float*>(lr_u_t->data) : nullptr));
-    const float*   lrv  = lv ? lv->d_lr_v   : ((bi && bi->d_v)  ? bi->d_lr_v   : (lr_v_t ? static_cast<const float*>(lr_v_t->data) : nullptr));
-    const float*   lrb  = lv ? lv->d_lr_b   : ((bi && bi->d_v)  ? bi->d_lr_b   : (lr_b_t ? static_cast<const float*>(lr_b_t->data) : nullptr));
-    const float*   erho = lv ? lv->d_exp_rho : ((bi && bi->d_exp_rho) ? bi->d_exp_rho : (exp_rho_t ? static_cast<const float*>(exp_rho_t->data) : nullptr));
-    const float*   ess  = lv ? lv->d_exp_sscale : ((bi && bi->d_exp_sscale) ? bi->d_exp_sscale : (exp_ss_t ? static_cast<const float*>(exp_ss_t->data) : nullptr));
+    const float*   ec   = lv_has_cast ? lv->d_ecfg   : (bi_has_cast ? bi->d_ecfg   : (ecfg_t ? static_cast<const float*>(ecfg_t->data) : nullptr));
+    const float*   gs   = lv_has_tg   ? lv->d_gsteer : (bi_has_tg   ? bi->d_gsteer : (gsteer_t ? static_cast<const float*>(gsteer_t->data) : nullptr));
+    const float*   lru  = lv_has_cast ? lv->d_lr_u   : (bi_has_cast ? bi->d_lr_u   : (lr_u_t ? static_cast<const float*>(lr_u_t->data) : nullptr));
+    const float*   lrv  = lv_has_cast ? lv->d_lr_v   : (bi_has_cast ? bi->d_lr_v   : (lr_v_t ? static_cast<const float*>(lr_v_t->data) : nullptr));
+    const float*   lrb  = lv_has_cast ? lv->d_lr_b   : (bi_has_cast ? bi->d_lr_b   : (lr_b_t ? static_cast<const float*>(lr_b_t->data) : nullptr));
+    const float*   erho = lv_has_cast ? lv->d_exp_rho : ((bi && bi->d_exp_rho) ? bi->d_exp_rho : (exp_rho_t ? static_cast<const float*>(exp_rho_t->data) : nullptr));
+    const float*   ess  = lv_has_cast ? lv->d_exp_sscale : ((bi && bi->d_exp_sscale) ? bi->d_exp_sscale : (exp_ss_t ? static_cast<const float*>(exp_ss_t->data) : nullptr));
     const float*   grho = (bi && bi->d_gate_rho) ? bi->d_gate_rho : (gate_rho_t ? static_cast<const float*>(gate_rho_t->data) : nullptr);
     const float*   gss  = (bi && bi->d_gate_sscale) ? bi->d_gate_sscale : (gate_ss_t ? static_cast<const float*>(gate_ss_t->data) : nullptr);
     const int32_t* slot_pos      = (bi && bi->d_slot_pos) ? bi->d_slot_pos : g_host_state.slot_pos.data();

@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -25,6 +26,10 @@ constexpr int      kMaxRoutes     = 6;   /* 0..3 domains, 4 = BYPASS, 5 = MANUAL
 constexpr int      kRouteBypass   = 4;
 constexpr int      kRouteManual   = 5;
 constexpr int      kMaxBanks      = 32;
+constexpr uint32_t kMaxLayers     = 512u;
+constexpr uint32_t kMaxDim        = 131072u;
+constexpr uint32_t kMaxOodRank    = 256u;
+constexpr uint64_t kMaxOcrvBytes  = 16ULL * 1024ULL * 1024ULL * 1024ULL;
 constexpr int      kMetaDim       = 8;
 constexpr int      kProjDim       = 64;
 constexpr int      kMaxMlpHid     = 128; /* Shared-memory u_hid[128] bound in opencast_tap_v4.hip */
@@ -149,7 +154,7 @@ struct LiveCtrlBlock {
     uint32_t min_mid_decode_gen;
     float    moe_bias_scale;
     RequestPolicySlot req_queue[kReqQueueCap];
-    /* Modern Hopfield Energy-Based Router (Offset 14992..27424, 12432 bytes, 16B aligned) */
+    /* Modern Hopfield Energy-Based Router (Offset 14992..27436, 12444 bytes, 16B aligned) */
     float    hopfield_K[kHopfieldProtos][kProjDim];
     float    hopfield_V[kMaxBanks][kHopfieldProtos];
     float    hopfield_b[kMaxBanks];
@@ -202,22 +207,73 @@ struct LiveTelemBlock {
 };
 static_assert(sizeof(LiveTelemBlock) == 32768, "LiveTelemBlock size mismatch");
 
-inline uint64_t calc_ocrv_payload_floats(const OcrvHeader& h) {
+inline bool checked_mul_u64(uint64_t a, uint64_t b, uint64_t& out) {
+    if (a != 0u && b > (std::numeric_limits<uint64_t>::max() / a)) return false;
+    out = a * b;
+    return true;
+}
+
+inline bool checked_add_u64(uint64_t a, uint64_t b, uint64_t& out) {
+    if (b > (std::numeric_limits<uint64_t>::max() - a)) return false;
+    out = a + b;
+    return true;
+}
+
+inline bool calc_ocrv_payload_floats_checked(const OcrvHeader& h, uint64_t& out) {
+    if (h.R == 0 || h.R > static_cast<uint32_t>(kMaxBanks) ||
+        h.L == 0 || h.L > kMaxLayers ||
+        h.D == 0 || h.D > kMaxDim ||
+        h.router_layer >= h.L ||
+        h.d_proj == 0 || h.d_proj > static_cast<uint32_t>(kProjDim) ||
+        h.d_hid == 0 || h.d_hid > static_cast<uint32_t>(kMaxMlpHid) ||
+        h.ood_rank > kMaxOodRank) {
+        return false;
+    }
     const uint64_t R   = h.R;
     const uint64_t L   = h.L;
     const uint64_t D   = h.D;
     const uint64_t dp  = h.d_proj;
     const uint64_t dh  = h.d_hid;
     const uint64_t ork = h.ood_rank;
-    return D + D + ork * D +
-           R * D + R +
-           dp * D + dh * (2u * dp) + dh +
-           R * dh + R +
-           R * L * D;
+
+    uint64_t t_ork_d = 0, t_r_d = 0, t_dp_d = 0, t_2dp = 0, t_dh_2dp = 0, t_r_dh = 0, t_rl = 0, t_rld = 0;
+    if (!checked_mul_u64(ork, D, t_ork_d) ||
+        !checked_mul_u64(R, D, t_r_d) ||
+        !checked_mul_u64(dp, D, t_dp_d) ||
+        !checked_mul_u64(2u, dp, t_2dp) ||
+        !checked_mul_u64(dh, t_2dp, t_dh_2dp) ||
+        !checked_mul_u64(R, dh, t_r_dh) ||
+        !checked_mul_u64(R, L, t_rl) ||
+        !checked_mul_u64(t_rl, D, t_rld)) {
+        return false;
+    }
+    uint64_t sum = 0;
+    const uint64_t terms[] = {D, D, t_ork_d, t_r_d, R, t_dp_d, t_dh_2dp, dh, t_r_dh, R, t_rld};
+    for (uint64_t term : terms) {
+        if (!checked_add_u64(sum, term, sum)) return false;
+    }
+    out = sum;
+    return true;
+}
+
+inline bool calc_ocrv_file_bytes_checked(const OcrvHeader& h, uint64_t& out) {
+    uint64_t nf = 0, pbytes = 0, total = 0;
+    if (!calc_ocrv_payload_floats_checked(h, nf)) return false;
+    if (!checked_mul_u64(nf, sizeof(float), pbytes)) return false;
+    if (!checked_add_u64(sizeof(OcrvHeader), pbytes, total)) return false;
+    if (total > kMaxOcrvBytes) return false;
+    out = total;
+    return true;
+}
+
+inline uint64_t calc_ocrv_payload_floats(const OcrvHeader& h) {
+    uint64_t nf = 0;
+    return calc_ocrv_payload_floats_checked(h, nf) ? nf : 0u;
 }
 
 inline uint64_t calc_ocrv_file_bytes(const OcrvHeader& h) {
-    return sizeof(OcrvHeader) + calc_ocrv_payload_floats(h) * sizeof(float);
+    uint64_t total = 0;
+    return calc_ocrv_file_bytes_checked(h, total) ? total : 0u;
 }
 
 inline bool inspect_ocrv_header(
@@ -238,10 +294,9 @@ inline bool inspect_ocrv_header(
         if (err) *err = "invalid OCRV magic or truncated header: " + path;
         return false;
     }
-    if (h.R == 0 || h.R > kMaxBanks || h.L == 0 || h.D == 0 ||
-        h.router_layer >= h.L || h.d_proj == 0 || h.d_proj > kProjDim ||
-        h.d_hid == 0 || h.d_hid > kMaxMlpHid) {
-        if (err) *err = "unsupported OCRV geometry in: " + path;
+    uint64_t expected = 0;
+    if (!calc_ocrv_file_bytes_checked(h, expected)) {
+        if (err) *err = "unsupported or overflowing OCRV geometry in: " + path;
         return false;
     }
     if (verify_file_size) {
@@ -251,7 +306,6 @@ inline bool inspect_ocrv_header(
             return false;
         }
         const uint64_t file_bytes = static_cast<uint64_t>(st.st_size);
-        const uint64_t expected = calc_ocrv_file_bytes(h);
         if (file_bytes != expected) {
             if (err) {
                 *err = "OCRV file size mismatch in " + path + " (got " +

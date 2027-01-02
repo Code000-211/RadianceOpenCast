@@ -87,6 +87,7 @@ struct ThinkExitPolicy {
     int32_t reserve_output_tokens = 4096;
     float   bias_start            = 3.0f;
     float   bias_max              = 22.0f;
+    int32_t think_close_token_id  = -1;
 };
 
 struct ThinkExitRoutePolicy {
@@ -187,7 +188,7 @@ struct MultiStreamTtcPolicy {
 
 struct TokenGatePolicy {
     std::string name;
-    int32_t     gate_layer      = 0;
+    int32_t     gate_layer      = -1;
     int32_t     layer_first     = 0;
     int32_t     layer_last      = -1;
     float       tau_lo          = 0.5f;
@@ -219,6 +220,7 @@ struct TokenGatePolicy {
 
 struct MlRouterPolicy {
     bool    enabled                 = false;
+    bool    has_enabled_field       = false;
     int32_t d_proj                  = 0;     /* bottleneck PCA dim per view [1..64] */
     int32_t d_hid                   = 0;     /* Layer-1 SiLU hidden dim [1..128] */
     int32_t ctx_samples             = 16;    /* prefill context tokens pooled [1..16] */
@@ -255,7 +257,7 @@ struct BundlePolicy {
     int32_t                          k_protos = 1;
     bool                             use_stream_mean_cos = false;
     float                            tgate_scale = 1.0f;
-    int32_t                          tgate_gate_layer  = 0;
+    int32_t                          tgate_gate_layer  = -1;
     int32_t                          tgate_layer_first = 0;
     int32_t                          tgate_layer_last  = -1;
     std::vector<float>               router_bias;
@@ -275,6 +277,7 @@ struct BundlePolicy {
     std::string                      auto_low_effort_profile = "fast";
     std::map<std::string, ProfilePolicy>        profiles;
     ThinkExitPolicy                             think_exit;
+    std::map<std::string, ThinkExitPolicy>      think_exit_by_effort;
     std::map<std::string, ThinkExitRoutePolicy> think_exit_by_route;
     TempAlphaScalingPolicy                      temp_alpha_scaling;
     EntropyBackoffPolicy                        entropy_backoff;
@@ -289,6 +292,16 @@ struct BundlePolicy {
     const ProfilePolicy* resolve_profile(const std::string& explicit_name,
                                          bool has_tools,
                                          const std::string& reasoning_effort) const;
+
+    const ThinkExitPolicy* resolve_think_exit_effort(const std::string& effort) const {
+        if (effort.empty()) return nullptr;
+        std::string key = effort;
+        for (char& c : key) {
+            if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+        }
+        const auto it = think_exit_by_effort.find(key);
+        return (it == think_exit_by_effort.end()) ? nullptr : &it->second;
+    }
 
     const ThinkExitRoutePolicy* resolve_think_exit_route(const std::string& route_name) const {
         const auto it = think_exit_by_route.find(route_name);

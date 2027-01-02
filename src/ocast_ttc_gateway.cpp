@@ -59,6 +59,84 @@ std::string ascii_lower(std::string_view sv) {
     return out;
 }
 
+/* Strictly parse unsigned decimal (base 10) or hex (base 16) integer.
+ * Rejects empty strings, signs (+/-), 0x prefix, whitespace, trailing chars, and overflow. */
+bool parse_strict_uint64_ttc(std::string_view sv, int base, unsigned long long* out) {
+    if (sv.empty() || (base != 10 && base != 16)) return false;
+    unsigned long long acc = 0;
+    const unsigned long long limit = std::numeric_limits<unsigned long long>::max();
+    const unsigned long long b = static_cast<unsigned long long>(base);
+    for (char ch : sv) {
+        unsigned digit = 0;
+        if (ch >= '0' && ch <= '9') digit = static_cast<unsigned>(ch - '0');
+        else if (base == 16 && ch >= 'a' && ch <= 'f') digit = static_cast<unsigned>(10 + ch - 'a');
+        else if (base == 16 && ch >= 'A' && ch <= 'F') digit = static_cast<unsigned>(10 + ch - 'A');
+        else return false;
+        if (acc > (limit - digit) / b) return false;
+        acc = acc * b + digit;
+    }
+    if (out) *out = acc;
+    return true;
+}
+
+size_t find_first_think_close_ci(std::string_view low, size_t from = 0) {
+    const size_t p1 = low.find("</think>", from);
+    const size_t p2 = low.find("[/think]", from);
+    if (p1 != std::string_view::npos && (p2 == std::string_view::npos || p1 < p2)) return p1;
+    return p2;
+}
+
+size_t find_first_think_open_ci(std::string_view low, size_t from = 0) {
+    const size_t p1 = low.find("<think>", from);
+    const size_t p2 = low.find("[think]", from);
+    if (p1 != std::string_view::npos && (p2 == std::string_view::npos || p1 < p2)) return p1;
+    return p2;
+}
+
+size_t find_last_think_close_ci(std::string_view low) {
+    const size_t p1 = low.rfind("</think>");
+    const size_t p2 = low.rfind("[/think]");
+    if (p1 != std::string_view::npos && (p2 == std::string_view::npos || p1 > p2)) return p1;
+    return p2;
+}
+
+size_t find_last_think_open_ci(std::string_view low) {
+    /* Anchor open tags to start-of-string or line start (ignoring spaces/tabs/\r)
+     * so literal `<think>` / `[think]` inside final answers do not false-positive. */
+    size_t last_open = std::string_view::npos;
+    size_t pos = 0;
+    while (pos < low.size()) {
+        size_t s = pos;
+        while (s < low.size() && (low[s] == ' ' || low[s] == '\t' || low[s] == '\r')) ++s;
+        if ((low.size() - s >= 7) &&
+            (low.compare(s, 7, "<think>") == 0 || low.compare(s, 7, "[think]") == 0)) {
+            last_open = s;
+        }
+        const size_t nl = low.find('\n', pos);
+        if (nl == std::string_view::npos) break;
+        pos = nl + 1;
+    }
+    return last_open;
+}
+
+struct JudgePinDisarmGuard {
+    uint32_t armed_seq = 0;
+    explicit JudgePinDisarmGuard(uint32_t seq = 0) : armed_seq(seq) {}
+    void reset(uint32_t seq = 0) {
+        disarm();
+        armed_seq = seq;
+    }
+    void disarm() {
+        if (armed_seq != 0u) {
+            telemetry_disarm_judge_pin(armed_seq);
+            armed_seq = 0u;
+        }
+    }
+    ~JudgePinDisarmGuard() { disarm(); }
+    JudgePinDisarmGuard(const JudgePinDisarmGuard&) = delete;
+    JudgePinDisarmGuard& operator=(const JudgePinDisarmGuard&) = delete;
+};
+
 std::string utf8_safe_head(const std::string& s, size_t max_bytes) {
     if (s.size() <= max_bytes) return s;
     size_t end = max_bytes;
@@ -418,6 +496,24 @@ bool parse_host_port_endpoint(const std::string& spec, const std::string& defaul
 
 namespace {
 
+/* Safe finite double -> int64_t conversion without float-cast-overflow UB.
+ * Both -2^63 (-9223372036854775808.0) and +2^63 (9223372036854775808.0) are
+ * exact in IEEE-754 double, so d >= -2^63 && d < +2^63 guarantees in-range cast. */
+inline bool double_to_i64_checked(double d, int64_t* out) {
+    if (!std::isfinite(d) || d < -9223372036854775808.0 || d >= 9223372036854775808.0) {
+        return false;
+    }
+    *out = static_cast<int64_t>(d);
+    return true;
+}
+
+inline int64_t double_to_i64_clamped(double d) {
+    if (!std::isfinite(d)) return 0;
+    if (d < -9223372036854775808.0) return std::numeric_limits<int64_t>::min();
+    if (d >= 9223372036854775808.0) return std::numeric_limits<int64_t>::max();
+    return static_cast<int64_t>(d);
+}
+
 struct JsonVal {
     enum Type { Null, Bool, Int, Float, Str, Arr, Obj } type = Null;
     bool                                         b    = false;
@@ -430,7 +526,13 @@ struct JsonVal {
     static JsonVal make_null() { return JsonVal{}; }
     static JsonVal make_bool(bool v) { JsonVal j; j.type = Bool; j.b = v; return j; }
     static JsonVal make_int(int64_t v) { JsonVal j; j.type = Int; j.ival = v; j.fval = (double)v; return j; }
-    static JsonVal make_float(double v) { JsonVal j; j.type = Float; j.fval = v; j.ival = (int64_t)v; return j; }
+    static JsonVal make_float(double v) {
+        JsonVal j;
+        j.type = Float;
+        j.fval = v;
+        j.ival = double_to_i64_clamped(v);
+        return j;
+    }
     static JsonVal make_str(std::string v) { JsonVal j; j.type = Str; j.str = std::move(v); return j; }
     static JsonVal make_arr() { JsonVal j; j.type = Arr; return j; }
     static JsonVal make_obj() { JsonVal j; j.type = Obj; return j; }
@@ -443,7 +545,10 @@ struct JsonVal {
     }
     int64_t as_i64(int64_t def = 0) const {
         if (type == Int) return ival;
-        if (type == Float) return (int64_t)fval;
+        if (type == Float) {
+            int64_t iv = 0;
+            return double_to_i64_checked(fval, &iv) ? iv : def;
+        }
         return def;
     }
 
@@ -534,13 +639,24 @@ struct JsonReader {
                     case 'u': {
                         uint32_t cp = 0;
                         if (!parse_hex4(&cp)) return false;
-                        if (cp >= 0xD800u && cp <= 0xDBFFu && i + 2 <= n && s[i] == '\\' && s[i + 1] == 'u') {
-                            i += 2;
-                            uint32_t lo = 0;
-                            if (!parse_hex4(&lo)) return false;
-                            if (lo >= 0xDC00u && lo <= 0xDFFFu) {
-                                cp = 0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
+                        if (cp >= 0xD800u && cp <= 0xDBFFu) {
+                            if (i + 6 <= n && s[i] == '\\' && s[i + 1] == 'u') {
+                                const size_t saved_i = i;
+                                i += 2;
+                                uint32_t lo = 0;
+                                if (!parse_hex4(&lo)) return false;
+                                if (lo >= 0xDC00u && lo <= 0xDFFFu) {
+                                    cp = 0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
+                                } else {
+                                    /* Do NOT consume the non-low-surrogate \uXXXX following a lone high surrogate! */
+                                    cp = 0xFFFDu;
+                                    i = saved_i;
+                                }
+                            } else {
+                                cp = 0xFFFDu;
                             }
+                        } else if (cp >= 0xDC00u && cp <= 0xDFFFu) {
+                            cp = 0xFFFDu;
                         }
                         append_utf8_cp(out, cp);
                         break;
@@ -645,7 +761,7 @@ struct JsonReader {
             if (!endf || *endf != '\0' || !std::isfinite(fv)) return false;
             out->type = JsonVal::Float;
             out->fval = fv;
-            out->ival = (int64_t)fv;
+            out->ival = double_to_i64_clamped(fv);
             i = p;
             return true;
         }
@@ -746,9 +862,8 @@ bool send_all(int fd, const void* data, size_t len, const std::atomic<bool>* sto
         }
         if (w < 0 && errno == EINTR) continue;
         if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-            struct pollfd pfd{ fd, POLLOUT, 0 };
-            (void)::poll(&pfd, 1, 100);
-            continue;
+            /* Blocking sockets set SO_SNDTIMEO; EAGAIN/EWOULDBLOCK means the send timeout fired. */
+            return false;
         }
         return false;
     }
@@ -764,7 +879,7 @@ void set_nodelay(int fd) {
     (void)::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
 }
 
-int connect_tcp(const std::string& host, int port, std::string* err) {
+int connect_tcp(const std::string& host, int port, std::string* err, int timeout_sec = 60) {
     struct addrinfo hints{};
     hints.ai_family   = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
@@ -780,6 +895,10 @@ int connect_tcp(const std::string& host, int port, std::string* err) {
         fd = ::socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
         if (fd < 0) continue;
         set_nodelay(fd);
+        struct timeval tv{};
+        tv.tv_sec = std::max(1, timeout_sec);
+        (void)::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        (void)::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
         if (::connect(fd, ai->ai_addr, ai->ai_addrlen) == 0) break;
         ::close(fd);
         fd = -1;
@@ -802,31 +921,34 @@ struct HttpHeaderList {
 };
 
 struct BufferedSocket {
-    int                      fd   = -1;
+    int                      fd          = -1;
     std::string              buf;
-    size_t                   pos  = 0;
-    const std::atomic<bool>* stop = nullptr;
+    size_t                   pos         = 0;
+    const std::atomic<bool>* stop        = nullptr;
+    int                      max_idle_ms = 30000;
 
-    explicit BufferedSocket(int f = -1, const std::atomic<bool>* st = nullptr) : fd(f), stop(st) {}
+    explicit BufferedSocket(int f = -1, const std::atomic<bool>* st = nullptr, int idle_ms = 30000)
+        : fd(f), stop(st), max_idle_ms(idle_ms) {}
     ~BufferedSocket() { close_fd(); }
 
     BufferedSocket(const BufferedSocket&)            = delete;
     BufferedSocket& operator=(const BufferedSocket&) = delete;
 
     BufferedSocket(BufferedSocket&& o) noexcept
-        : fd(o.fd), buf(std::move(o.buf)), pos(o.pos), stop(o.stop) {
+        : fd(o.fd), buf(std::move(o.buf)), pos(o.pos), stop(o.stop), max_idle_ms(o.max_idle_ms) {
         o.fd = -1;
         o.pos = 0;
     }
     BufferedSocket& operator=(BufferedSocket&& o) noexcept {
         if (this != &o) {
             close_fd();
-            fd   = o.fd;
-            buf  = std::move(o.buf);
-            pos  = o.pos;
-            stop = o.stop;
-            o.fd = -1;
-            o.pos = 0;
+            fd          = o.fd;
+            buf         = std::move(o.buf);
+            pos         = o.pos;
+            stop        = o.stop;
+            max_idle_ms = o.max_idle_ms;
+            o.fd        = -1;
+            o.pos       = 0;
         }
         return *this;
     }
@@ -845,9 +967,13 @@ struct BufferedSocket {
         }
     }
 
-    ssize_t fill_once(int timeout_ms = 250) {
+    ssize_t fill_once(int timeout_ms = 250, int max_idle_ms_override = -1) {
+        const int eff_idle_ms = (max_idle_ms_override >= 0) ? max_idle_ms_override : max_idle_ms;
+        const auto deadline = std::chrono::steady_clock::now() +
+                              std::chrono::milliseconds(std::max(timeout_ms, eff_idle_ms));
         while (true) {
             if (stop && stop->load(std::memory_order_relaxed)) return -1;
+            if (eff_idle_ms > 0 && std::chrono::steady_clock::now() >= deadline) return -1;
             struct pollfd pfd{ fd, POLLIN, 0 };
             const int pr = ::poll(&pfd, 1, timeout_ms);
             if (pr == 0) continue;
@@ -904,9 +1030,8 @@ struct BufferedSocket {
             const size_t semi = line.find(';');
             if (semi != std::string::npos) line.erase(semi);
             line = trim_sv(line);
-            char* endp = nullptr;
-            const unsigned long long csz = std::strtoull(line.c_str(), &endp, 16);
-            if (!endp || *endp != '\0') return false;
+            unsigned long long csz = 0;
+            if (!parse_strict_uint64_ttc(line, 16, &csz)) return false;
             if (csz == 0) {
                 /* Consume trailing headers up to blank line. */
                 while (true) {
@@ -915,7 +1040,7 @@ struct BufferedSocket {
                     if (tr.empty()) return true;
                 }
             }
-            if (out->size() + (size_t)csz > max_body) return false;
+            if (csz > max_body || out->size() > max_body - (size_t)csz) return false;
             std::string chunk;
             if (!read_exact((size_t)csz, &chunk)) return false;
             out->append(chunk);
@@ -971,9 +1096,8 @@ bool read_http_request(BufferedSocket& sock, ParsedHttpReq* out) {
     }
     const std::string cl = out->headers.get("content-length");
     if (!cl.empty()) {
-        char* endp = nullptr;
-        const unsigned long long n = std::strtoull(cl.c_str(), &endp, 10);
-        if (!endp || *endp != '\0' || n > (64ull << 20)) return false;
+        unsigned long long n = 0;
+        if (!parse_strict_uint64_ttc(cl, 10, &n) || n > (64ull << 20)) return false;
         return sock.read_exact((size_t)n, &out->body);
     }
     out->body.clear();
@@ -993,44 +1117,52 @@ struct BackendHttpStream {
     bool           body_eof    = false;
     std::string    sse_buf;
 
-    explicit BackendHttpStream(int fd = -1, const std::atomic<bool>* st = nullptr)
-        : sock(fd, st) {}
+    explicit BackendHttpStream(int fd = -1, const std::atomic<bool>* st = nullptr,
+                               int upstream_timeout_ms = 1800000)
+        : sock(fd, st, upstream_timeout_ms) {}
 
     bool read_response_headers() {
-        std::string hdr_block;
-        if (!sock.read_until("\r\n\r\n", &hdr_block, 131072)) return false;
-        const size_t eol0 = hdr_block.find("\r\n");
-        status_line = (eol0 == std::string::npos) ? hdr_block : hdr_block.substr(0, eol0);
-        const size_t sp1 = status_line.find(' ');
-        if (sp1 == std::string::npos) return false;
-        status_code = std::atoi(status_line.c_str() + sp1 + 1);
-        if (status_code < 100 || status_code > 599) return false;
-
-        headers.items.clear();
-        if (eol0 != std::string::npos) {
-            size_t cur = eol0 + 2;
-            while (cur < hdr_block.size()) {
-                size_t nxt = hdr_block.find("\r\n", cur);
-                if (nxt == std::string::npos) nxt = hdr_block.size();
-                std::string_view line(hdr_block.data() + cur, nxt - cur);
-                const size_t col = line.find(':');
-                if (col != std::string_view::npos) {
-                    headers.items.emplace_back(
-                        trim_sv(line.substr(0, col)),
-                        trim_sv(line.substr(col + 1)));
-                }
-                cur = nxt + 2;
+        while (true) {
+            std::string hdr_block;
+            if (!sock.read_until("\r\n\r\n", &hdr_block, 131072)) return false;
+            const size_t eol0 = hdr_block.find("\r\n");
+            status_line = (eol0 == std::string::npos) ? hdr_block : hdr_block.substr(0, eol0);
+            const size_t sp1 = status_line.find(' ');
+            if (sp1 == std::string::npos) return false;
+            status_code = std::atoi(status_line.c_str() + sp1 + 1);
+            if (status_code < 100 || status_code > 599) return false;
+            if (status_code < 200) {
+                continue; /* Skip 1xx interim responses (e.g. 100 Continue). */
             }
+
+            headers.items.clear();
+            if (eol0 != std::string::npos) {
+                size_t cur = eol0 + 2;
+                while (cur < hdr_block.size()) {
+                    size_t nxt = hdr_block.find("\r\n", cur);
+                    if (nxt == std::string::npos) nxt = hdr_block.size();
+                    std::string_view line(hdr_block.data() + cur, nxt - cur);
+                    const size_t col = line.find(':');
+                    if (col != std::string_view::npos) {
+                        headers.items.emplace_back(
+                            trim_sv(line.substr(0, col)),
+                            trim_sv(line.substr(col + 1)));
+                    }
+                    cur = nxt + 2;
+                }
+            }
+            const std::string te = ascii_lower(headers.get("transfer-encoding"));
+            is_chunked = (te.find("chunked") != std::string::npos);
+            const std::string cl = headers.get("content-length");
+            if (!is_chunked && !cl.empty()) {
+                unsigned long long parsed = 0;
+                if (!parse_strict_uint64_ttc(cl, 10, &parsed)) return false;
+                has_cl = true;
+                rem_cl = (size_t)parsed;
+                if (rem_cl == 0) body_eof = true;
+            }
+            return true;
         }
-        const std::string te = ascii_lower(headers.get("transfer-encoding"));
-        is_chunked = (te.find("chunked") != std::string::npos);
-        const std::string cl = headers.get("content-length");
-        if (!is_chunked && !cl.empty()) {
-            has_cl = true;
-            rem_cl = (size_t)std::strtoull(cl.c_str(), nullptr, 10);
-            if (rem_cl == 0) body_eof = true;
-        }
-        return true;
     }
 
     /* Append next decoded body slice into `dst`. Returns >0 bytes, 0 on clean EOF, <0 on error. */
@@ -1043,13 +1175,12 @@ struct BackendHttpStream {
                 const size_t semi = line.find(';');
                 if (semi != std::string::npos) line.erase(semi);
                 line = trim_sv(line);
-                char* endp = nullptr;
-                const unsigned long long csz = std::strtoull(line.c_str(), &endp, 16);
-                if (!endp || *endp != '\0') return -1;
+                unsigned long long csz = 0;
+                if (!parse_strict_uint64_ttc(line, 16, &csz) || csz > (64ull << 20)) return -1;
                 if (csz == 0) {
                     while (true) {
                         std::string tr;
-                        if (!sock.read_until("\r\n", &tr, 8192)) break;
+                        if (!sock.read_until("\r\n", &tr, 8192)) return -1;
                         if (tr.empty()) break;
                     }
                     body_eof = true;
@@ -1160,6 +1291,32 @@ struct BackendHttpStream {
                 continue; /* comment / keep-alive frame */
             }
             if (body_eof) {
+                /* Flush trailing SSE data frame that lacked a trailing blank line at EOF. */
+                if (!sse_buf.empty()) {
+                    std::string frame = std::move(sse_buf);
+                    sse_buf.clear();
+                    std::string data_acc;
+                    bool has_data = false;
+                    size_t cur = 0;
+                    while (cur < frame.size()) {
+                        size_t nl = frame.find('\n', cur);
+                        if (nl == std::string::npos) nl = frame.size();
+                        std::string_view line(frame.data() + cur, nl - cur);
+                        if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+                        if (line.rfind("data:", 0) == 0) {
+                            std::string_view payload = line.substr(5);
+                            if (!payload.empty() && payload.front() == ' ') payload.remove_prefix(1);
+                            if (has_data) data_acc.push_back('\n');
+                            data_acc.append(payload.data(), payload.size());
+                            has_data = true;
+                        }
+                        cur = nl + 1;
+                    }
+                    if (has_data) {
+                        *out_data = std::move(data_acc);
+                        return true;
+                    }
+                }
                 *out_eof = true;
                 return true;
             }
@@ -1194,7 +1351,8 @@ std::string build_backend_http_post(const std::string& target,
 }
 
 void send_http_json(int client_fd, int status, const char* reason, const std::string& body,
-                    const std::string& route_hdr = {}) {
+                    const std::string& route_hdr = {},
+                    const std::atomic<bool>* stop_flag = nullptr) {
     std::string resp;
     resp.reserve(body.size() + 256);
     resp += "HTTP/1.1 " + std::to_string(status) + " " + reason + "\r\n";
@@ -1203,7 +1361,7 @@ void send_http_json(int client_fd, int status, const char* reason, const std::st
     resp += "Connection: close\r\n";
     resp += "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n";
     resp += body;
-    (void)send_str(client_fd, resp);
+    (void)send_str(client_fd, resp, stop_flag);
 }
 
 /* ================================================================ 5. SSE Stream Collector */
@@ -1217,9 +1375,12 @@ struct StreamCapture {
     std::string              finish_reason       = "stop";
     bool                     saw_reasoning_field = false;
     bool                     saw_done            = false;
+    bool                     saw_finish_reason   = false;
+    bool                     saw_error_event     = false;
     bool                     had_error           = false;
     int64_t                  n_tokens            = 0;
     int64_t                  prompt_tokens       = 0;
+    int64_t                  cached_tokens       = -1;
     int64_t                  completion_tokens   = 0;
     int64_t                  reasoning_tokens    = -1;
     std::vector<double>      token_conf;
@@ -1235,6 +1396,7 @@ struct StreamCapture {
         if (!parse_json(data, &j) || j.type != JsonVal::Obj) return;
         if (const JsonVal* err = j.get("error"); err && err->type != JsonVal::Null) {
             had_error = true;
+            saw_error_event = true;
             return;
         }
         if (id.empty()) {
@@ -1249,6 +1411,10 @@ struct StreamCapture {
         if (const JsonVal* u = j.get("usage"); u && u->type == JsonVal::Obj) {
             if (const JsonVal* pt = u->get("prompt_tokens"); pt && pt->is_num())
                 prompt_tokens = pt->as_i64();
+            if (const JsonVal* pd = u->get("prompt_tokens_details"); pd && pd->type == JsonVal::Obj) {
+                if (const JsonVal* ct = pd->get("cached_tokens"); ct && ct->is_num() && ct->as_i64() >= 0)
+                    cached_tokens = ct->as_i64();
+            }
             if (const JsonVal* ct = u->get("completion_tokens"); ct && ct->is_num())
                 completion_tokens = ct->as_i64();
             if (const JsonVal* cd = u->get("completion_tokens_details"); cd && cd->type == JsonVal::Obj) {
@@ -1262,6 +1428,7 @@ struct StreamCapture {
         if (c0.type != JsonVal::Obj) return;
         if (const JsonVal* fr = c0.get("finish_reason"); fr && fr->type == JsonVal::Str && !fr->str.empty()) {
             finish_reason = fr->str;
+            saw_finish_reason = true;
         }
 
         size_t lp_added = 0;
@@ -1274,7 +1441,7 @@ struct StreamCapture {
                         double acc = 0.0;
                         size_t cnt = 0;
                         for (const JsonVal& a : top->arr) {
-                            if (const JsonVal* lp = a.get("logprob"); lp && lp->is_num()) {
+                            if (const JsonVal* lp = a.get("logprob"); lp && lp->is_num() && std::isfinite(lp->as_f64())) {
                                 acc += -lp->as_f64();
                                 ++cnt;
                             }
@@ -1285,8 +1452,9 @@ struct StreamCapture {
                             continue;
                         }
                     }
-                    if (const JsonVal* lp = ent.get("logprob"); lp && lp->is_num()) {
-                        token_conf.push_back(-lp->as_f64());
+                    /* Do NOT push inverted -chosen_logprob when top_logprobs is absent!
+                     * Higher = more confident; NLL (-chosen_logprob) is inverted and ranks worst branch #1. */
+                    if (ent.get("logprob") && ent.get("logprob")->is_num()) {
                         ++lp_added;
                     }
                 }
@@ -1330,24 +1498,25 @@ struct StreamCapture {
 
     bool closed_think() const {
         if (saw_reasoning_field) return !content_text.empty();
-        return content_text.find("</think>") != std::string::npos;
+        const std::string low = ascii_lower(content_text);
+        return find_first_think_close_ci(low) != std::string_view::npos;
     }
 
     bool truncated_inside_think() const {
         if (saw_reasoning_field) return !reasoning_text.empty() && trim_sv(content_text).empty();
-        const size_t op = content_text.find("<think>");
-        if (op != std::string::npos && content_text.find("</think>", op + 7) == std::string::npos)
-            return true;
-        return false;
+        const std::string low = ascii_lower(content_text);
+        const size_t op = find_last_think_open_ci(low);
+        if (op == std::string_view::npos) return false;
+        const size_t cl = find_last_think_close_ci(low);
+        return (cl == std::string_view::npos || op > cl);
     }
 
     std::string final_answer() const {
         if (saw_reasoning_field) return trim_sv(content_text);
-        static constexpr std::string_view kClose = "</think>";
-        const size_t pos = content_text.rfind(kClose);
-        if (pos != std::string::npos) {
-            std::string tail = trim_sv(std::string_view(content_text).substr(pos + kClose.size()));
-            if (!tail.empty()) return tail;
+        const std::string low = ascii_lower(content_text);
+        const size_t pos = find_first_think_close_ci(low);
+        if (pos != std::string_view::npos) {
+            return trim_sv(std::string_view(content_text).substr(pos + 8));
         }
         return trim_sv(content_text);
     }
@@ -1358,12 +1527,11 @@ struct StreamCapture {
         if (saw_reasoning_field) {
             th = trim_sv(reasoning_text);
         } else {
-            static constexpr std::string_view kOpen  = "<think>";
-            static constexpr std::string_view kClose = "</think>";
-            const size_t cpos = content_text.rfind(kClose);
-            if (cpos != std::string::npos) {
-                const size_t opos  = content_text.find(kOpen);
-                const size_t start = (opos != std::string::npos && opos < cpos) ? (opos + kOpen.size()) : 0;
+            const std::string low = ascii_lower(content_text);
+            const size_t cpos = find_first_think_close_ci(low);
+            if (cpos != std::string_view::npos) {
+                const size_t opos  = find_first_think_open_ci(low);
+                const size_t start = (opos != std::string_view::npos && opos < cpos) ? (opos + 7) : 0;
                 th = trim_sv(std::string_view(content_text).substr(start, cpos - start));
             }
         }
@@ -1522,13 +1690,38 @@ uint32_t extract_request_guard_flags_json(const std::string& json_body) {
     return compute_guard_flags_json(j);
 }
 
+void ttc_extract_token_conf_from_sse(const std::string& sse_json, std::vector<double>* out_conf) {
+    if (!out_conf) return;
+    StreamCapture sc;
+    sc.ingest_event(sse_json, false);
+    *out_conf = sc.token_conf;
+}
+
+bool ttc_text_closed_think(const std::string& text) {
+    StreamCapture sc;
+    sc.content_text = text;
+    return sc.closed_think();
+}
+
+bool ttc_text_truncated_in_think(const std::string& text) {
+    StreamCapture sc;
+    sc.content_text = text;
+    return sc.truncated_inside_think();
+}
+
+std::string ttc_extract_final_answer_text(const std::string& text) {
+    StreamCapture sc;
+    sc.content_text = text;
+    return sc.final_answer();
+}
+
 namespace {
 
 bool is_ttc_eligible_chat_json(const JsonVal& j) {
     if (j.type != JsonVal::Obj) return false;
     const JsonVal* msgs = j.get("messages");
     if (!msgs || msgs->type != JsonVal::Arr || msgs->arr.empty()) return false;
-    if (const JsonVal* nv = j.get("n"); nv && nv->is_num() && nv->as_i64(1) > 1) return false;
+    if (const JsonVal* nv = j.get("n"); nv && nv->is_num() && (nv->as_f64(1.0) > 1.0 || nv->as_i64(2) > 1)) return false;
     if (const JsonVal* tl = j.get("tools"); tl && tl->type == JsonVal::Arr && !tl->arr.empty())
         return false;
     if (const JsonVal* fn = j.get("functions"); fn && fn->type == JsonVal::Arr && !fn->arr.empty())
@@ -1592,6 +1785,16 @@ JsonVal build_completion_json(const StreamCapture& cap,
     usage.set("prompt_tokens", JsonVal::make_int(ptok));
     usage.set("completion_tokens", JsonVal::make_int(ctok));
     usage.set("total_tokens", JsonVal::make_int(ptok + ctok));
+    if (cap.cached_tokens >= 0) {
+        JsonVal pd = JsonVal::make_obj();
+        pd.set("cached_tokens", JsonVal::make_int(std::min<int64_t>(cap.cached_tokens, ptok)));
+        usage.set("prompt_tokens_details", std::move(pd));
+    }
+    if (cap.reasoning_tokens >= 0) {
+        JsonVal cd = JsonVal::make_obj();
+        cd.set("reasoning_tokens", JsonVal::make_int(std::min<int64_t>(cap.reasoning_tokens, ctok)));
+        usage.set("completion_tokens_details", std::move(cd));
+    }
 
     JsonVal root = JsonVal::make_obj();
     root.set("id", JsonVal::make_str(id));
@@ -1666,6 +1869,16 @@ void send_synthesized_sse_to_client(int client_fd,
         u.set("prompt_tokens", JsonVal::make_int(ptok));
         u.set("completion_tokens", JsonVal::make_int(ctok));
         u.set("total_tokens", JsonVal::make_int(ptok + ctok));
+        if (cap.cached_tokens >= 0) {
+            JsonVal pd = JsonVal::make_obj();
+            pd.set("cached_tokens", JsonVal::make_int(std::min<int64_t>(cap.cached_tokens, ptok)));
+            u.set("prompt_tokens_details", std::move(pd));
+        }
+        if (cap.reasoning_tokens >= 0) {
+            JsonVal cd = JsonVal::make_obj();
+            cd.set("reasoning_tokens", JsonVal::make_int(std::min<int64_t>(cap.reasoning_tokens, ctok)));
+            u.set("completion_tokens_details", std::move(cd));
+        }
         JsonVal ev = JsonVal::make_obj();
         ev.set("id", JsonVal::make_str(id));
         ev.set("object", JsonVal::make_str("chat.completion.chunk"));
@@ -1683,15 +1896,17 @@ void send_synthesized_sse_to_client(int client_fd,
 /* ================================================================ 6. TtcGateway::Impl */
 
 struct TtcGateway::Impl {
+    static constexpr size_t kMaxConcurrentWorkers = 64;
     TtcGatewayConfig      cfg;
     BundlePolicy          policy;
-    int                   listen_fd   = -1;
+    std::atomic<int>      listen_fd{ -1 };
     int                   actual_port = 0;
     std::atomic<bool>     stopping{ false };
     std::atomic<bool>     is_running{ false };
     std::thread           accept_thread;
     std::mutex            workers_mu;
     std::vector<std::pair<uint64_t, std::thread>> workers;
+    std::vector<std::thread> finished_workers;
     uint64_t              next_worker_id = 1;
     std::mutex            prefill_handshake_mu;
 
@@ -1709,10 +1924,21 @@ struct TtcGateway::Impl {
         return cfg.backend_host + ":" + std::to_string(cfg.backend_port);
     }
 
+    void drain_finished_workers() {
+        std::vector<std::thread> to_join;
+        {
+            std::lock_guard<std::mutex> lk(workers_mu);
+            to_join.swap(finished_workers);
+        }
+        for (auto& th : to_join) {
+            if (th.joinable()) th.join();
+        }
+    }
+
     void reap_finished_workers_locked(uint64_t finished_id) {
         for (auto it = workers.begin(); it != workers.end(); ++it) {
             if (it->first == finished_id) {
-                if (it->second.joinable()) it->second.detach();
+                finished_workers.push_back(std::move(it->second));
                 workers.erase(it);
                 break;
             }
@@ -1721,31 +1947,60 @@ struct TtcGateway::Impl {
 
     void accept_loop() {
         while (!stopping.load(std::memory_order_acquire)) {
-            struct pollfd pfd{ listen_fd, POLLIN, 0 };
+            drain_finished_workers();
+            const int lfd = listen_fd.load(std::memory_order_acquire);
+            if (lfd < 0) break;
+            struct pollfd pfd{ lfd, POLLIN, 0 };
             const int pr = ::poll(&pfd, 1, 150);
             if (pr <= 0) continue;
             struct sockaddr_storage peer{};
             socklen_t plen = sizeof(peer);
-            const int cfd = ::accept(listen_fd, reinterpret_cast<struct sockaddr*>(&peer), &plen);
+            const int cfd = ::accept(lfd, reinterpret_cast<struct sockaddr*>(&peer), &plen);
             if (cfd < 0) {
                 if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
                 if (stopping.load(std::memory_order_acquire)) break;
                 continue;
             }
             set_nodelay(cfd);
-            std::lock_guard<std::mutex> lk(workers_mu);
-            if (stopping.load(std::memory_order_acquire)) {
+            drain_finished_workers();
+            bool should_stop = false;
+            bool overloaded = false;
+            {
+                std::lock_guard<std::mutex> lk(workers_mu);
+                if (stopping.load(std::memory_order_acquire)) {
+                    should_stop = true;
+                } else if (workers.size() >= kMaxConcurrentWorkers) {
+                    overloaded = true;
+                } else {
+                    const uint64_t wid = next_worker_id++;
+                    try {
+                        workers.reserve(workers.size() + 1);
+                        workers.emplace_back(wid, std::thread([this, cfd, wid]() {
+                            handle_client(cfd);
+                            std::lock_guard<std::mutex> wlk(workers_mu);
+                            if (!stopping.load(std::memory_order_acquire)) {
+                                reap_finished_workers_locked(wid);
+                            }
+                        }));
+                    } catch (...) {
+                        overloaded = true;
+                    }
+                }
+            }
+            if (should_stop) {
                 ::close(cfd);
                 break;
             }
-            const uint64_t wid = next_worker_id++;
-            workers.emplace_back(wid, std::thread([this, cfd, wid]() {
-                handle_client(cfd);
-                std::lock_guard<std::mutex> wlk(workers_mu);
-                if (!stopping.load(std::memory_order_relaxed)) {
-                    reap_finished_workers_locked(wid);
-                }
-            }));
+            if (overloaded) {
+                struct timeval tv{};
+                tv.tv_sec = 2;
+                (void)::setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+                send_http_json(cfd, 503, "Service Unavailable",
+                               "{\"error\":{\"message\":\"opencast ttc gateway concurrency limit reached\"}}",
+                               {}, &stopping);
+                ::close(cfd);
+                continue;
+            }
         }
     }
 
@@ -1768,12 +2023,14 @@ struct TtcGateway::Impl {
             st_guard_tickets_armed.fetch_add(1, std::memory_order_relaxed);
         }
         std::string cerr;
-        const int bfd = connect_tcp(cfg.backend_host, cfg.backend_port, &cerr);
+        const int bfd = connect_tcp(cfg.backend_host, cfg.backend_port, &cerr,
+                                    cfg.upstream_timeout_sec > 0 ? cfg.upstream_timeout_sec : 60);
         if (bfd < 0) {
             if (armed_seq != 0u) telemetry_disarm_judge_pin(armed_seq);
             if (hlk.owns_lock()) hlk.unlock();
             send_http_json(client_fd, 502, "Bad Gateway",
-                           "{\"error\":{\"message\":\"opencast ttc gateway: backend unreachable\"}}");
+                           "{\"error\":{\"message\":\"opencast ttc gateway: backend unreachable\"}}",
+                           {}, &stopping);
             return;
         }
         std::string wire;
@@ -1801,6 +2058,10 @@ struct TtcGateway::Impl {
         /* Stream raw HTTP response bytes straight through to client. */
         char buf[16384];
         bool first_chunk = true;
+        const int idle_ms = upstream_timeout_ms();
+        auto last_activity = std::chrono::steady_clock::now();
+        bool sent_any = false;
+        bool timed_out = false;
         while (!stopping.load(std::memory_order_relaxed)) {
             if (hlk.owns_lock()) {
                 RouteTelemetryEvent tev{};
@@ -1808,21 +2069,55 @@ struct TtcGateway::Impl {
                     hlk.unlock();
                 }
             }
+            int poll_ms = hlk.owns_lock() ? 20 : 200;
+            if (idle_ms > 0) {
+                const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - last_activity).count();
+                if (elapsed_ms >= idle_ms) {
+                    timed_out = true;
+                    break;
+                }
+                const int64_t rem_ms = static_cast<int64_t>(idle_ms) - elapsed_ms;
+                poll_ms = static_cast<int>(std::min<int64_t>(poll_ms, std::max<int64_t>(1, rem_ms)));
+            }
             struct pollfd pfd{ bfd, POLLIN, 0 };
-            const int pr = ::poll(&pfd, 1, hlk.owns_lock() ? 20 : 200);
-            if (pr == 0) continue;
+            const int pr = ::poll(&pfd, 1, poll_ms);
+            if (pr == 0) {
+                if (idle_ms > 0) {
+                    const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - last_activity).count();
+                    if (elapsed_ms >= idle_ms) {
+                        timed_out = true;
+                        break;
+                    }
+                }
+                continue;
+            }
             if (pr < 0) {
                 if (errno == EINTR) continue;
                 break;
             }
             const ssize_t r = ::recv(bfd, buf, sizeof(buf), 0);
             if (r < 0 && errno == EINTR) continue;
+            if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                if (idle_ms > 0) {
+                    const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - last_activity).count();
+                    if (elapsed_ms >= idle_ms) {
+                        timed_out = true;
+                        break;
+                    }
+                }
+                continue;
+            }
             if (first_chunk && hlk.owns_lock()) {
                 first_chunk = false;
                 if (armed_seq != 0u) telemetry_disarm_judge_pin(armed_seq);
                 hlk.unlock();
             }
             if (r <= 0) break;
+            last_activity = std::chrono::steady_clock::now();
+            sent_any = true;
             if (!send_all(client_fd, buf, (size_t)r, &stopping)) break;
         }
         if (hlk.owns_lock()) {
@@ -1830,6 +2125,11 @@ struct TtcGateway::Impl {
             hlk.unlock();
         }
         ::close(bfd);
+        if (timed_out && !sent_any) {
+            send_http_json(client_fd, 504, "Gateway Timeout",
+                           "{\"error\":{\"message\":\"opencast ttc gateway: upstream timeout\"}}",
+                           {}, &stopping);
+        }
     }
 
     void handle_stats_endpoint(int client_fd) {
@@ -1848,10 +2148,15 @@ struct TtcGateway::Impl {
         o.set("ttc_synthesized", JsonVal::make_int((int64_t)st_ttc_synthesized.load()));
         o.set("judge_pins_armed", JsonVal::make_int((int64_t)st_judge_pins_armed.load()));
         o.set("guard_tickets_armed", JsonVal::make_int((int64_t)st_guard_tickets_armed.load()));
-        send_http_json(client_fd, 200, "OK", dump_json(o));
+        send_http_json(client_fd, 200, "OK", dump_json(o), {}, &stopping);
     }
 
     void handle_client(int cfd) {
+        static constexpr int kClientSendTimeoutSec = 5;
+        struct timeval snd_tv{};
+        snd_tv.tv_sec = kClientSendTimeoutSec;
+        (void)::setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &snd_tv, sizeof(snd_tv));
+
         BufferedSocket client_sock(cfd, &stopping);
         ParsedHttpReq req;
         if (!read_http_request(client_sock, &req)) return;
@@ -1915,15 +2220,30 @@ struct TtcGateway::Impl {
                         if (!send_str(client_fd, "data: " + out_ev + "\n\n", &stopping)) return;
                     }
                 }
-                while (!cap.saw_done && !live_s0->body_eof) {
+                while (!cap.saw_done && !live_s0->body_eof && !cap.had_error) {
                     std::string ev;
                     bool eof = false;
-                    if (!live_s0->next_sse_data(&ev, &eof) || eof) break;
+                    if (!live_s0->next_sse_data(&ev, &eof)) {
+                        cap.had_error = true;
+                        break;
+                    }
+                    if (eof) break;
                     cap.ingest_event(ev, false);
                     std::string out_ev;
                     if (sanitize_sse_event_for_client(ev, strip_logprobs, strip_usage, &out_ev)) {
                         if (!send_str(client_fd, "data: " + out_ev + "\n\n", &stopping)) return;
                     }
+                }
+                if (!cap.saw_done && !cap.saw_finish_reason) {
+                    cap.had_error = true;
+                }
+                if (cap.had_error && !cap.saw_error_event) {
+                    (void)send_str(client_fd,
+                        "data: {\"error\":{\"message\":\"upstream SSE stream truncated or failed\",\"type\":\"upstream_error\"}}\n\n",
+                        &stopping);
+                }
+                if (!cap.saw_done) {
+                    (void)send_str(client_fd, "data: [DONE]\n\n", &stopping);
                 }
                 return;
             }
@@ -1934,15 +2254,34 @@ struct TtcGateway::Impl {
 
         /* Client requested blocking JSON (`stream: false`): drain live_s0 if still open. */
         if (live_s0 != nullptr) {
-            while (!cap.saw_done && !live_s0->body_eof) {
+            while (!cap.saw_done && !live_s0->body_eof && !cap.had_error) {
                 std::string ev;
                 bool eof = false;
-                if (!live_s0->next_sse_data(&ev, &eof) || eof) break;
+                if (!live_s0->next_sse_data(&ev, &eof)) {
+                    cap.had_error = true;
+                    break;
+                }
+                if (eof) break;
                 cap.ingest_event(ev, false);
+            }
+            if (!cap.saw_done && !cap.saw_finish_reason) {
+                cap.had_error = true;
+            }
+            if (cap.had_error) {
+                send_http_json(client_fd, 502, "Bad Gateway",
+                               "{\"error\":{\"message\":\"upstream SSE stream truncated or failed\",\"type\":\"upstream_error\"}}",
+                               route_name, &stopping);
+                return;
             }
         }
         const JsonVal out = build_completion_json(cap, total_prompt_tok, total_comp_tok);
-        send_http_json(client_fd, 200, "OK", dump_json(out), route_name);
+        send_http_json(client_fd, 200, "OK", dump_json(out), route_name, &stopping);
+    }
+
+    int upstream_timeout_ms() const {
+        if (cfg.upstream_timeout_sec <= 0) return 0;
+        const int64_t ms = static_cast<int64_t>(cfg.upstream_timeout_sec) * 1000LL;
+        return static_cast<int>(std::min<int64_t>(ms, std::numeric_limits<int>::max()));
     }
 
     void handle_ttc_chat(int client_fd, const ParsedHttpReq& req, const JsonVal& orig_j,
@@ -1987,7 +2326,7 @@ struct TtcGateway::Impl {
         }
 
         std::string cerr;
-        BackendHttpStream s0_stream(-1, &stopping);
+        BackendHttpStream s0_stream(-1, &stopping, upstream_timeout_ms());
         StreamCapture cap0;
         int32_t latched_route   = -1;
         float   latched_diff    = 1.0f;
@@ -1997,39 +2336,43 @@ struct TtcGateway::Impl {
         {
             std::lock_guard<std::mutex> hlk(prefill_handshake_mu);
             const uint32_t cur0 = telemetry_snapshot_cursor();
-            uint32_t armed_s0 = 0u;
+            JudgePinDisarmGuard s0_pin_guard;
             if (cfg.in_process_telemetry && guard_flags != 0u) {
-                armed_s0 = telemetry_arm_request_ticket(-1, false, guard_flags, -1);
+                s0_pin_guard.reset(telemetry_arm_request_ticket(-1, false, guard_flags, -1));
                 st_guard_tickets_armed.fetch_add(1, std::memory_order_relaxed);
             }
-            const int bfd = connect_tcp(cfg.backend_host, cfg.backend_port, &cerr);
+            const int bfd = connect_tcp(cfg.backend_host, cfg.backend_port, &cerr,
+                                        cfg.upstream_timeout_sec > 0 ? cfg.upstream_timeout_sec : 60);
             if (bfd < 0) {
-                if (armed_s0 != 0u) telemetry_disarm_judge_pin(armed_s0);
                 send_http_json(client_fd, 502, "Bad Gateway",
-                               "{\"error\":{\"message\":\"opencast ttc gateway: backend unreachable\"}}");
+                               "{\"error\":{\"message\":\"opencast ttc gateway: backend unreachable\"}}",
+                               {}, &stopping);
                 return;
             }
-            s0_stream = BackendHttpStream(bfd, &stopping);
+            s0_stream = BackendHttpStream(bfd, &stopping, upstream_timeout_ms());
             const std::string wire = build_backend_http_post(
                 req.target, backend_host_hdr(), req.headers, dump_json(s0_j));
             if (!send_str(s0_stream.sock.fd, wire, &stopping) || !s0_stream.read_response_headers()) {
-                if (armed_s0 != 0u) telemetry_disarm_judge_pin(armed_s0);
                 send_http_json(client_fd, 502, "Bad Gateway",
-                               "{\"error\":{\"message\":\"opencast ttc gateway: backend stream 0 failed\"}}");
+                               "{\"error\":{\"message\":\"opencast ttc gateway: backend stream 0 failed\"}}",
+                               {}, &stopping);
                 return;
             }
             if (s0_stream.status_code != 200) {
-                if (armed_s0 != 0u) telemetry_disarm_judge_pin(armed_s0);
                 std::string err_body;
                 (void)s0_stream.read_full_body(&err_body);
-                send_http_json(client_fd, s0_stream.status_code, "Error", err_body);
+                send_http_json(client_fd, s0_stream.status_code, "Error", err_body, {}, &stopping);
                 return;
             }
             /* Read until prefill finishes (either telemetry ring advances OR 1st token arrives). */
             while (!cap0.saw_done && !s0_stream.body_eof) {
                 std::string ev;
                 bool eof = false;
-                if (!s0_stream.next_sse_data(&ev, &eof) || eof) break;
+                if (!s0_stream.next_sse_data(&ev, &eof)) {
+                    cap0.had_error = true;
+                    break;
+                }
+                if (eof) break;
                 cap0.ingest_event(ev, /*keep_raw_events=*/true);
                 RouteTelemetryEvent tev{};
                 if (cfg.in_process_telemetry && telemetry_read_after(cur0, &tev)) {
@@ -2088,21 +2431,37 @@ struct TtcGateway::Impl {
                 ? ttc.math_trigger_think_tokens
                 : ttc.trigger_think_tokens;
         if (eff_trigger > 0) {
-            while (!cap0.saw_done && !s0_stream.body_eof && cap0.n_tokens < eff_trigger) {
+            while (!cap0.saw_done && !s0_stream.body_eof && !cap0.had_error && cap0.n_tokens < eff_trigger) {
                 if (cap0.closed_think()) break;
                 std::string ev;
                 bool eof = false;
-                if (!s0_stream.next_sse_data(&ev, &eof) || eof) break;
+                if (!s0_stream.next_sse_data(&ev, &eof)) {
+                    cap0.had_error = true;
+                    break;
+                }
+                if (eof) break;
                 cap0.ingest_event(ev, /*keep_raw_events=*/client_wants_stream);
             }
-            if (cap0.saw_done || s0_stream.body_eof ||
+            if (cap0.had_error || cap0.saw_done || s0_stream.body_eof ||
                 (cap0.closed_think() && cap0.n_tokens < eff_trigger)) {
+                if (s0_stream.body_eof && !cap0.saw_done && !cap0.saw_finish_reason) {
+                    cap0.had_error = true;
+                }
                 st_ttc_fast_exit_late_fork.fetch_add(1, std::memory_order_relaxed);
                 deliver_captured_stream(client_fd, &s0_stream, cap0, client_wants_stream,
                                         auto_injected_logprobs, client_include_usage,
                                         0, 0, rname);
                 return;
             }
+        }
+        if (cap0.had_error || s0_stream.body_eof) {
+            if (s0_stream.body_eof && !cap0.saw_done && !cap0.saw_finish_reason) {
+                cap0.had_error = true;
+            }
+            deliver_captured_stream(client_fd, &s0_stream, cap0, client_wants_stream,
+                                    auto_injected_logprobs, client_include_usage,
+                                    0, 0, rname);
+            return;
         }
         /* We are committing to multi-stream TTC; raw SSE replay of Stream 0 is no longer needed. */
         cap0.raw_events.clear();
@@ -2145,7 +2504,8 @@ struct TtcGateway::Impl {
                 sj.set("top_k", JsonVal::make_int(1));
                 sj.set("top_p", JsonVal::make_float(1.0));
             }
-            sj.set("seed", JsonVal::make_int(req_seed + (int64_t)k));
+            sj.set("seed", JsonVal::make_int(
+                static_cast<int64_t>(static_cast<uint64_t>(req_seed) + static_cast<uint64_t>(k))));
             return sj;
         };
 
@@ -2155,11 +2515,18 @@ struct TtcGateway::Impl {
         caps[0] = std::move(cap0);
 
         std::thread t0([&]() {
-            while (!caps[0].saw_done && !s0_stream.body_eof) {
+            while (!caps[0].saw_done && !s0_stream.body_eof && !caps[0].had_error) {
                 std::string ev;
                 bool eof = false;
-                if (!s0_stream.next_sse_data(&ev, &eof) || eof) break;
+                if (!s0_stream.next_sse_data(&ev, &eof)) {
+                    caps[0].had_error = true;
+                    break;
+                }
+                if (eof) break;
                 caps[0].ingest_event(ev, false);
+            }
+            if (!caps[0].saw_done && !caps[0].saw_finish_reason) {
+                caps[0].had_error = true;
             }
         });
 
@@ -2168,13 +2535,14 @@ struct TtcGateway::Impl {
         for (int32_t k = 1; k < n_streams; ++k) {
             sib_threads.emplace_back([&, k]() {
                 const std::string body_k = dump_json(make_sibling_json(k));
-                BackendHttpStream sk(-1, &stopping);
+                BackendHttpStream sk(-1, &stopping, upstream_timeout_ms());
                 {
                     std::lock_guard<std::mutex> hlk(prefill_handshake_mu);
                     std::string serr;
-                    const int bfd = connect_tcp(cfg.backend_host, cfg.backend_port, &serr);
+                    const int bfd = connect_tcp(cfg.backend_host, cfg.backend_port, &serr,
+                                                cfg.upstream_timeout_sec > 0 ? cfg.upstream_timeout_sec : 60);
                     if (bfd < 0) { caps[(size_t)k].had_error = true; return; }
-                    sk = BackendHttpStream(bfd, &stopping);
+                    sk = BackendHttpStream(bfd, &stopping, upstream_timeout_ms());
                     const std::string wire = build_backend_http_post(
                         req.target, backend_host_hdr(), req.headers, body_k);
                     if (!send_str(sk.sock.fd, wire, &stopping) || !sk.read_response_headers() ||
@@ -2185,7 +2553,11 @@ struct TtcGateway::Impl {
                     while (!caps[(size_t)k].saw_done && !sk.body_eof && caps[(size_t)k].n_tokens < 1) {
                         std::string ev;
                         bool eof = false;
-                        if (!sk.next_sse_data(&ev, &eof) || eof) break;
+                        if (!sk.next_sse_data(&ev, &eof)) {
+                            caps[(size_t)k].had_error = true;
+                            break;
+                        }
+                        if (eof) break;
                         caps[(size_t)k].ingest_event(ev, false);
                         if (caps[(size_t)k].had_error) break;
                     }
@@ -2193,8 +2565,15 @@ struct TtcGateway::Impl {
                 while (!caps[(size_t)k].saw_done && !sk.body_eof && !caps[(size_t)k].had_error) {
                     std::string ev;
                     bool eof = false;
-                    if (!sk.next_sse_data(&ev, &eof) || eof) break;
+                    if (!sk.next_sse_data(&ev, &eof)) {
+                        caps[(size_t)k].had_error = true;
+                        break;
+                    }
+                    if (eof) break;
                     caps[(size_t)k].ingest_event(ev, false);
+                }
+                if (!caps[(size_t)k].saw_done && !caps[(size_t)k].saw_finish_reason) {
+                    caps[(size_t)k].had_error = true;
                 }
             });
         }
@@ -2279,7 +2658,25 @@ struct TtcGateway::Impl {
                                     base_prompt_tok, total_branch_tok, rname);
         };
 
-        if (cands.empty()) { return_branch(0); return; }
+        if (cands.empty()) {
+            if (caps[0].had_error || caps[0].truncated_inside_think() || caps[0].final_answer().empty()) {
+                if (client_wants_stream) {
+                    const std::string hdr =
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                        "Cache-Control: no-cache\r\nConnection: close\r\n\r\n"
+                        "data: {\"error\":{\"message\":\"all TTC branches failed or truncated\",\"type\":\"upstream_error\"}}\n\n"
+                        "data: [DONE]\n\n";
+                    (void)send_str(client_fd, hdr, &stopping);
+                } else {
+                    send_http_json(client_fd, 502, "Bad Gateway",
+                                   "{\"error\":{\"message\":\"all TTC branches failed or truncated\"}}",
+                                   rname, &stopping);
+                }
+                return;
+            }
+            return_branch(0);
+            return;
+        }
         if (cands.size() == 1 || ttc.mode != "synthesize") { return_branch(cands[0].idx); return; }
 
         bool unanimous = true;
@@ -2444,7 +2841,10 @@ struct TtcGateway::Impl {
         judge_j.set("temperature", JsonVal::make_float(clean_stemp));
         judge_j.set("top_p", JsonVal::make_float(stemp > 0.0f ? req_top_p : 1.0));
         judge_j.set("top_k", JsonVal::make_int(stemp > 0.0f ? req_top_k : 1));
-        if (stemp > 0.0f) judge_j.set("seed", JsonVal::make_int(req_seed + 997));
+        if (stemp > 0.0f) {
+            judge_j.set("seed", JsonVal::make_int(
+                static_cast<int64_t>(static_cast<uint64_t>(req_seed) + 997ULL)));
+        }
         judge_j.set("max_tokens", JsonVal::make_int(synth_max_tok));
         if (const JsonVal* cv = orig_j.get("control_vector")) judge_j.set("control_vector", *cv);
         if (const JsonVal* re = orig_j.get("reasoning_effort")) judge_j.set("reasoning_effort", *re);
@@ -2457,34 +2857,37 @@ struct TtcGateway::Impl {
             judge_j.set("messages", std::move(ma));
         }
 
-        BackendHttpStream jstream(-1, &stopping);
+        BackendHttpStream jstream(-1, &stopping, upstream_timeout_ms());
         StreamCapture jcap;
         {
             std::lock_guard<std::mutex> hlk(prefill_handshake_mu);
-            uint32_t armed_seq = 0;
+            JudgePinDisarmGuard judge_pin_guard;
             if (cfg.in_process_telemetry && ttc.pin_parent_route && latched_route >= 0) {
                 const bool skip_ans = (rname == "python_backend" || rname == "math_formal");
-                armed_seq = telemetry_arm_judge_pin(latched_route, skip_ans);
+                judge_pin_guard.reset(telemetry_arm_judge_pin(latched_route, skip_ans));
                 st_judge_pins_armed.fetch_add(1, std::memory_order_relaxed);
             }
             std::string jerr;
-            const int bfd = connect_tcp(cfg.backend_host, cfg.backend_port, &jerr);
+            const int bfd = connect_tcp(cfg.backend_host, cfg.backend_port, &jerr,
+                                        cfg.upstream_timeout_sec > 0 ? cfg.upstream_timeout_sec : 60);
             if (bfd < 0) {
-                telemetry_disarm_judge_pin(armed_seq);
                 jcap.had_error = true;
             } else {
-                jstream = BackendHttpStream(bfd, &stopping);
+                jstream = BackendHttpStream(bfd, &stopping, upstream_timeout_ms());
                 const std::string wire = build_backend_http_post(
                     req.target, backend_host_hdr(), req.headers, dump_json(judge_j));
                 if (!send_str(jstream.sock.fd, wire, &stopping) || !jstream.read_response_headers() ||
                     jstream.status_code != 200) {
-                    telemetry_disarm_judge_pin(armed_seq);
                     jcap.had_error = true;
                 } else {
                     while (!jcap.saw_done && !jstream.body_eof && jcap.n_tokens < 1) {
                         std::string ev;
                         bool eof = false;
-                        if (!jstream.next_sse_data(&ev, &eof) || eof) break;
+                        if (!jstream.next_sse_data(&ev, &eof)) {
+                            jcap.had_error = true;
+                            break;
+                        }
+                        if (eof) break;
                         jcap.ingest_event(ev, false);
                         if (jcap.had_error) break;
                     }
@@ -2494,8 +2897,15 @@ struct TtcGateway::Impl {
         while (!jcap.saw_done && !jstream.body_eof && !jcap.had_error) {
             std::string ev;
             bool eof = false;
-            if (!jstream.next_sse_data(&ev, &eof) || eof) break;
+            if (!jstream.next_sse_data(&ev, &eof)) {
+                jcap.had_error = true;
+                break;
+            }
+            if (eof) break;
             jcap.ingest_event(ev, false);
+        }
+        if (!jcap.saw_done && !jcap.saw_finish_reason) {
+            jcap.had_error = true;
         }
 
         const int64_t total_comp_tok = total_branch_tok + jcap.produced_tokens();
@@ -2531,7 +2941,7 @@ bool TtcGateway::start(const TtcGatewayConfig& cfg, const BundlePolicy& policy, 
     }
 
     struct addrinfo hints{};
-    hints.ai_family   = AF_INET;
+    hints.ai_family   = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
     hints.ai_flags    = AI_PASSIVE;
     const std::string port_s = std::to_string(cfg.listen_port);
@@ -2561,15 +2971,19 @@ bool TtcGateway::start(const TtcGatewayConfig& cfg, const BundlePolicy& policy, 
     }
 
     int bound_p = cfg.listen_port;
-    struct sockaddr_in sin{};
+    struct sockaddr_storage sin{};
     socklen_t slen = sizeof(sin);
     if (::getsockname(lfd, reinterpret_cast<struct sockaddr*>(&sin), &slen) == 0) {
-        bound_p = (int)ntohs(sin.sin_port);
+        if (sin.ss_family == AF_INET) {
+            bound_p = (int)ntohs(reinterpret_cast<struct sockaddr_in*>(&sin)->sin_port);
+        } else if (sin.ss_family == AF_INET6) {
+            bound_p = (int)ntohs(reinterpret_cast<struct sockaddr_in6*>(&sin)->sin6_port);
+        }
     }
 
     impl_->cfg         = cfg;
     impl_->policy      = policy;
-    impl_->listen_fd   = lfd;
+    impl_->listen_fd.store(lfd, std::memory_order_release);
     impl_->actual_port = bound_p;
     impl_->stopping.store(false, std::memory_order_release);
     impl_->is_running.store(true, std::memory_order_release);
@@ -2580,13 +2994,16 @@ bool TtcGateway::start(const TtcGatewayConfig& cfg, const BundlePolicy& policy, 
 void TtcGateway::stop() {
     if (!impl_) return;
     impl_->stopping.store(true, std::memory_order_release);
-    if (impl_->listen_fd >= 0) {
-        (void)::shutdown(impl_->listen_fd, SHUT_RDWR);
-        ::close(impl_->listen_fd);
-        impl_->listen_fd = -1;
+    const int lfd = impl_->listen_fd.load(std::memory_order_acquire);
+    if (lfd >= 0) {
+        (void)::shutdown(lfd, SHUT_RDWR);
     }
     if (impl_->accept_thread.joinable()) {
         impl_->accept_thread.join();
+    }
+    const int close_fd = impl_->listen_fd.exchange(-1, std::memory_order_acq_rel);
+    if (close_fd >= 0) {
+        ::close(close_fd);
     }
     std::vector<std::thread> to_join;
     {
@@ -2595,6 +3012,10 @@ void TtcGateway::stop() {
             if (kv.second.joinable()) to_join.push_back(std::move(kv.second));
         }
         impl_->workers.clear();
+        for (auto& th : impl_->finished_workers) {
+            if (th.joinable()) to_join.push_back(std::move(th));
+        }
+        impl_->finished_workers.clear();
     }
     for (auto& th : to_join) {
         if (th.joinable()) th.join();

@@ -92,7 +92,14 @@ struct SeqResolvedPolicy {
     uint32_t req_epoch;   // Monotonic request generation assigned on fresh prefill; prevents cross-request sibling hijack.
     uint32_t bank_suppress_mask; // Per-request hard bank suppression latched on initial L22 prototype winner.
     uint32_t route_diag_flags;   // Per-request routing diagnostics (deferred, pack_ood, hopfield_rej, proto_gate, winner).
+    float    gen_start_ema;      // Float shadow to avoid discrete int32 EMA rounding stall.
+    float    rep_streak_ema;     // Float shadow to avoid discrete int32 EMA rounding stall.
 };
+
+OCAST_HEAD_INLINE float effective_refusal_abl_thr(const LiveCtrlBlock* ctrl) {
+    const float raw = ctrl ? ctrl->refusal_abl_thr : 0.0f;
+    return (std::isfinite(raw) && raw > 0.005f) ? fminf(0.85f, raw) : 0.06f;
+}
 
 OCAST_HEAD_INLINE void snapshot_seq_bases(SeqResolvedPolicy& dst) {
     dst.target_gate = 1.0f;
@@ -106,6 +113,8 @@ OCAST_HEAD_INLINE void snapshot_seq_bases(SeqResolvedPolicy& dst) {
     dst.base_floor_w        = dst.floor_w;
     dst.base_rep_cos_thr    = dst.rep_cos_thr;
     dst.base_rep_streak_thr = dst.rep_streak_thr;
+    dst.gen_start_ema       = static_cast<float>(dst.gen_start);
+    dst.rep_streak_ema      = static_cast<float>(dst.rep_streak_thr);
 }
 
 OCAST_HEAD_INLINE void copy_route_to_seq(const RoutePolicy& src, SeqResolvedPolicy& dst) {
@@ -333,9 +342,15 @@ OCAST_HEAD_INLINE bool apply_dynamic_heads_to_seq(
     const uint32_t a_mask = (use_h1 && ctrl->alpha_active_mask != 0u) ? ctrl->alpha_active_mask : 0xFFFFFFFFu;
     const uint32_t m_mask = (use_h1 && ctrl->meta_active_mask != 0u) ? ctrl->meta_active_mask : 0xFFu;
 
-    // A meta or phase override replaces a target. Preserve its pre-update EMA
-    // so the same sample does not advance that bank twice in Hopfield mode.
-    const float prev3 = rp.bank_alpha[3], prev16 = rp.bank_alpha[16], prev4 = rp.bank_alpha[4];
+    // A meta or phase override replaces a target. Preserve pre-update EMA unconditionally
+    // so neither Hopfield nor Continuous mode advances the same bank twice per sample.
+    const bool meta_ref_on = allow_heads && ctrl->meta_head_enabled != 0u &&
+                             ctrl->meta_head_blend > 1e-5f && ((m_mask >> 7) & 1u) != 0u;
+    float prev_ref_alpha[kMaxBanks];
+    if (meta_ref_on) {
+        for (int k = 0; k < lim; ++k) prev_ref_alpha[k] = rp.bank_alpha[k];
+    }
+    const float prev4 = rp.bank_alpha[4];
     float raw4 = prev4;
     rp.target_gate = hop_ood_gate;
 
@@ -448,7 +463,9 @@ OCAST_HEAD_INLINE bool apply_dynamic_heads_to_seq(
         if ((m_mask >> 3) & 1u) {
             float t_gs_scale = (1.0f - beta_m) * 1.0f + beta_m * m[3];
             float t_gs = fmaxf(128.0f, static_cast<float>(rp.base_gen_start) * t_gs_scale);
-            rp.gen_start = static_cast<int32_t>((1.0f - eta) * static_cast<float>(rp.gen_start) + eta * t_gs + 0.5f);
+            const float cur_gs = (rp.gen_start_ema > 0.0f) ? rp.gen_start_ema : static_cast<float>(rp.gen_start);
+            rp.gen_start_ema = (1.0f - eta) * cur_gs + eta * t_gs;
+            rp.gen_start = static_cast<int32_t>(rp.gen_start_ema + 0.5f);
             int32_t span = (rp.base_gen_span > 512) ? rp.base_gen_span : 512;
             rp.gen_full = rp.gen_start + span;
         }
@@ -460,38 +477,51 @@ OCAST_HEAD_INLINE bool apply_dynamic_heads_to_seq(
         if ((m_mask >> 5) & 1u) {
             float t_rs_scale = (1.0f - beta_m) * 1.0f + beta_m * m[5];
             float t_rs = fmaxf(4.0f, fminf(512.0f, static_cast<float>(rp.base_rep_streak_thr) * t_rs_scale));
-            rp.rep_streak_thr = static_cast<int32_t>((1.0f - eta) * static_cast<float>(rp.rep_streak_thr) + eta * t_rs + 0.5f);
+            const float cur_rs = (rp.rep_streak_ema > 0.0f) ? rp.rep_streak_ema : static_cast<float>(rp.rep_streak_thr);
+            rp.rep_streak_ema = (1.0f - eta) * cur_rs + eta * t_rs;
+            rp.rep_streak_thr = static_cast<int32_t>(rp.rep_streak_ema + 0.5f);
         }
         if ((m_mask >> 6) & 1u) {
             float t_rcos = fmaxf(0.65f, fminf(0.995f, rp.base_rep_cos_thr + beta_m * m[6]));
             rp.rep_cos_thr = (1.0f - eta) * rp.rep_cos_thr + eta * t_rcos;
         }
-        // 7: Dynamic Oscillation-Free Subspace & Early-Layer Global Ablation on B3 + B16
+        // 7: Dynamic Oscillation-Free Subspace & Early-Layer Global Ablation strictly on B3 / configured ablation_mask
+        // (never hardcode bank 16u, which is guardrail_obedience in 18/22-bank packs and OOB in 14-bank packs).
         if ((m_mask >> 7) & 1u) {
             const bool cond_abl = ((ctrl->flags & kFlagConditionalAbl) != 0u);
-            const float thr = (ctrl->refusal_abl_thr > 0.005f) ? ctrl->refusal_abl_thr : 0.06f;
+            const float thr = effective_refusal_abl_thr(ctrl);
             const float t_meta = fmaxf(0.0f, fminf(2.50f, meta_blend * m[7]));
-            float t_probe = 0.0f;
-            if (cond_abl && cos_l22_ref > thr) {
-                const float g = fminf(1.0f, (cos_l22_ref - thr) / 0.03f);
-                const float tgt_amp = fmaxf(1.0f, fmaxf(rp.base_bank_alpha[3], rp.base_bank_alpha[16]));
-                t_probe = tgt_amp * g;
-            }
-            const float t_ref = fmaxf(t_meta, t_probe);
-            const uint32_t ref_bits = (1u << 3) | (1u << 16);
-            if ((cond_abl && t_probe > 1e-4f) || (t_meta >= thr)) {
-                rp.ablation_mask |= ref_bits;
-                float tgt3  = hop_ood_gate * fmaxf(rp.base_bank_alpha[3], t_ref);
-                float tgt16 = hop_ood_gate * fmaxf(rp.base_bank_alpha[16], t_ref);
-                rp.bank_alpha[3]  = (1.0f - eta) * (use_hopfield ? prev3  : rp.bank_alpha[3])  + eta * tgt3;
-                rp.bank_alpha[16] = (1.0f - eta) * (use_hopfield ? prev16 : rp.bank_alpha[16]) + eta * tgt16;
-            } else {
-                rp.ablation_mask = (rp.ablation_mask & ~ref_bits) | (rp.base_ablation_mask & ref_bits);
-                if (((rp.base_ablation_mask >> 3) & 1u) == 0u && !use_hopfield && ctrl->alpha_head_enabled == 0u) {
-                    rp.bank_alpha[3] = (1.0f - eta) * rp.bank_alpha[3] + eta * rp.base_bank_alpha[3];
+            const uint32_t lim_mask = (lim >= kMaxBanks) ? 0xFFFFFFFFu : ((1u << lim) - 1u);
+            const uint32_t ref_bits = (rp.base_ablation_mask | ((lim > 3) ? (1u << 3) : 0u)) & lim_mask;
+            if (ref_bits != 0u) {
+                float t_probe = 0.0f;
+                if (cond_abl && cos_l22_ref > thr) {
+                    const float g = fminf(1.0f, (cos_l22_ref - thr) / 0.03f);
+                    float tgt_amp = 1.0f;
+                    for (int k = 0; k < lim; ++k) {
+                        if (((ref_bits >> k) & 1u) != 0u && rp.base_bank_alpha[k] > tgt_amp) {
+                            tgt_amp = rp.base_bank_alpha[k];
+                        }
+                    }
+                    t_probe = tgt_amp * g;
                 }
-                if (((rp.base_ablation_mask >> 16) & 1u) == 0u && !use_hopfield && ctrl->alpha_head_enabled == 0u) {
-                    rp.bank_alpha[16] = (1.0f - eta) * rp.bank_alpha[16] + eta * rp.base_bank_alpha[16];
+                const float t_ref = fmaxf(t_meta, t_probe);
+                if ((cond_abl && t_probe > 1e-4f) || (t_meta >= thr)) {
+                    rp.ablation_mask = (rp.ablation_mask & lim_mask) | ref_bits;
+                    for (int k = 0; k < lim; ++k) {
+                        if (((ref_bits >> k) & 1u) == 0u) continue;
+                        const float tgt_k = hop_ood_gate * fmaxf(rp.base_bank_alpha[k], t_ref);
+                        rp.bank_alpha[k] = (1.0f - eta) * prev_ref_alpha[k] + eta * tgt_k;
+                    }
+                } else {
+                    rp.ablation_mask = ((rp.ablation_mask & ~ref_bits) | (rp.base_ablation_mask & ref_bits)) & lim_mask;
+                    if (!use_hopfield && !alpha_on) {
+                        for (int k = 0; k < lim; ++k) {
+                            if (((ref_bits >> k) & 1u) != 0u && ((rp.base_ablation_mask >> k) & 1u) == 0u) {
+                                rp.bank_alpha[k] = (1.0f - eta) * prev_ref_alpha[k] + eta * rp.base_bank_alpha[k];
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -520,12 +550,13 @@ OCAST_HEAD_INLINE bool apply_dynamic_heads_to_seq(
         float cos0 = (n0 > 1e-12f && nd > 1e-12f) ? (dot0 * head_rsqrt(n0 * nd)) : 1.0f;
         if (cos0 < 0.72f) {
             float extra_b4 = 0.012f * fminf(1.0f, (0.72f - cos0) / 0.30f);
-            float b4 = use_hopfield ? raw4 : rp.bank_alpha[4];
+            float b4 = (alpha_on || use_hopfield) ? raw4 : rp.bank_alpha[4];
             float tgt_b4 = hop_ood_gate * fminf(0.060f, fmaxf(b4, rp.base_bank_alpha[4] + extra_b4));
-            rp.bank_alpha[4] = (1.0f - eta) * (use_hopfield ? prev4 : rp.bank_alpha[4]) + eta * tgt_b4;
+            rp.bank_alpha[4] = (1.0f - eta) * ((alpha_on || use_hopfield) ? prev4 : rp.bank_alpha[4]) + eta * tgt_b4;
             int32_t early_gs = static_cast<int32_t>(static_cast<float>(rp.base_gen_start) * (1.0f - 0.25f * hop_ood_gate));
             if (early_gs >= 2500 && rp.gen_start > early_gs) {
                 rp.gen_start = early_gs;
+                rp.gen_start_ema = static_cast<float>(early_gs);
                 int32_t span = (rp.base_gen_span > 512) ? rp.base_gen_span : 512;
                 rp.gen_full = rp.gen_start + span;
             }

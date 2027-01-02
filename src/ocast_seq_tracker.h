@@ -10,8 +10,11 @@
 
 #if defined(__HIPCC__) || defined(__HIP__)
 #define OCAST_TRACK_INLINE __device__ __forceinline__
+#define OCAST_TRACK_ACQ_FENCE() __threadfence_system()
 #else
+#include <atomic>
 #define OCAST_TRACK_INLINE inline
+#define OCAST_TRACK_ACQ_FENCE() std::atomic_thread_fence(std::memory_order_acquire)
 #endif
 
 namespace ocast::v4 {
@@ -73,23 +76,203 @@ OCAST_TRACK_INLINE void resolve_seq_slots(
     sid = static_cast<uint32_t>(slots[0]);
 }
 
+OCAST_TRACK_INLINE void sync_req_queue_tail_snapshot(
+    uint32_t head,
+    uint32_t mode,
+    uint32_t* dev_req_tail,
+    uint32_t host_reset_epoch,
+    uint32_t host_reset_target_head,
+    uint32_t* dev_last_reset_epoch) {
+    if (!dev_req_tail) return;
+    if (mode == 0u) {
+        *dev_req_tail = head;
+        if (dev_last_reset_epoch) *dev_last_reset_epoch = host_reset_epoch;
+        return;
+    }
+    const bool reset_seen = dev_last_reset_epoch && (host_reset_epoch != *dev_last_reset_epoch);
+    if (reset_seen) {
+        *dev_last_reset_epoch = host_reset_epoch;
+        const int32_t diff_tgt = static_cast<int32_t>(head - host_reset_target_head);
+        if (diff_tgt < 0 || static_cast<uint32_t>(diff_tgt) > static_cast<uint32_t>(kReqQueueCap)) {
+            *dev_req_tail = (head > static_cast<uint32_t>(kReqQueueCap))
+                ? (head - static_cast<uint32_t>(kReqQueueCap))
+                : 0u;
+        } else {
+            *dev_req_tail = host_reset_target_head;
+        }
+        return;
+    }
+    const int32_t diff = static_cast<int32_t>(head - *dev_req_tail);
+    if (diff < 0 || static_cast<uint32_t>(diff) > static_cast<uint32_t>(kReqQueueCap)) {
+        // Controller restarted with a fresh lower req_queue_head or queue wrapped > cap;
+        // re-anchor to the live ring window.
+        *dev_req_tail = (head > static_cast<uint32_t>(kReqQueueCap))
+            ? (head - static_cast<uint32_t>(kReqQueueCap))
+            : 0u;
+    }
+}
+
+OCAST_TRACK_INLINE void sync_req_queue_tail(
+    const LiveCtrlBlock* ctrl,
+    uint32_t* dev_req_tail,
+    uint32_t host_reset_epoch,
+    uint32_t host_reset_target_head,
+    uint32_t* dev_last_reset_epoch) {
+    if (!ctrl || !dev_req_tail) return;
+    sync_req_queue_tail_snapshot(
+        ctrl->req_queue_head, ctrl->req_queue_mode,
+        dev_req_tail, host_reset_epoch, host_reset_target_head, dev_last_reset_epoch);
+}
+
+// Odd/even seqlock consumer paired with live_watcher_loop():
+//   - host_req_reset_seq[0] is EVEN when (target_head, req_queue[], req_queue_head, req_queue_mode)
+//     are committed together, and ODD while a reset/restart update is in progress.
+//   - host_req_pub_seq[0] (when provided) is EVEN when non-reset publish_live_ctrl_ordered()
+//     writes are committed, and ODD while req_queue[] / mode / head are being updated.
+//   - Returns false when host update is in flight so caller pauses req_queue reads/claims rather
+//     than pairing a new reset epoch with stale req_queue/req_queue_head (or vice versa).
+OCAST_TRACK_INLINE bool try_sync_req_queue_from_host_reset(
+    const LiveCtrlBlock* ctrl,
+    uint32_t* dev_req_tail,
+    const uint32_t* host_req_reset_seq,
+    uint32_t* dev_last_reset_epoch,
+    const uint32_t* host_req_pub_seq = nullptr) {
+    if (!ctrl || !dev_req_tail) return false;
+    if (!host_req_reset_seq && !host_req_pub_seq) {
+        const uint32_t ep = dev_last_reset_epoch ? *dev_last_reset_epoch : 0u;
+        sync_req_queue_tail(ctrl, dev_req_tail, ep, 0u, dev_last_reset_epoch);
+        return true;
+    }
+    const volatile uint32_t* vrs = host_req_reset_seq;
+    const volatile uint32_t* vpub = host_req_pub_seq;
+    const volatile uint32_t* vhead = &ctrl->req_queue_head;
+    const volatile uint32_t* vmode = &ctrl->req_queue_mode;
+    const uint32_t ep0 = vrs ? vrs[0] : 0u;
+    const uint32_t pub0 = vpub ? vpub[0] : 0u;
+    if (((ep0 | pub0) & 1u) != 0u) return false;
+    OCAST_TRACK_ACQ_FENCE();
+    const uint32_t tgt  = vrs ? vrs[1] : 0u;
+    const uint32_t head = *vhead;
+    const uint32_t mode = *vmode;
+    OCAST_TRACK_ACQ_FENCE();
+    const uint32_t pub1 = vpub ? vpub[0] : 0u;
+    const uint32_t ep1 = vrs ? vrs[0] : 0u;
+    if (ep1 != ep0 || pub1 != pub0 || ((ep1 | pub1) & 1u) != 0u) return false;
+    if (vrs) {
+        sync_req_queue_tail_snapshot(head, mode, dev_req_tail, ep0, tgt, dev_last_reset_epoch);
+    } else if (mode == 0u) {
+        *dev_req_tail = head;
+    }
+    return true;
+}
+
+// ABI 53 has no slot-release hook to clear finished slots. When a new request with a
+// prefix-cache hit (has_init == 1) reuses a previously active slot, a short prompt
+// (q_len in 9..kMaxActiveDecodeQLen) can resemble a tree-speculative decode verify batch.
+// Tightening the fallback upper bound from 64 to 32 avoids misclassifying medium
+// prefix-cache prompts (33..64) while preserving Radiance tree-spec decode batches.
+constexpr int32_t kMaxActiveDecodeQLen = 32;
+
+OCAST_TRACK_INLINE bool is_prefill_sequence(
+    int is_chunk_op,
+    int32_t has_init,
+    int32_t q_len,
+    bool has_active_decode_state) {
+    if (is_chunk_op != 0 || has_init == 0) return true;
+    if (q_len > kMaxActiveDecodeQLen) return true;
+    if (q_len > 8 && !has_active_decode_state) return true;
+    return false;
+}
+
 OCAST_TRACK_INLINE bool claim_pinned_slot(
     const LiveCtrlBlock* ctrl,
     uint32_t* dev_req_tail,
     uint32_t extra_pin_flags,
     uint32_t req_epoch,
-    SeqResolvedPolicy& out_rp) {
-    if (!ctrl || !dev_req_tail || ctrl->req_queue_mode == 0u) return false;
-    const uint32_t head = ctrl->req_queue_head;
-    uint32_t tail = *dev_req_tail;
-    if (head <= tail) return false;
-    if (head - tail > 4u) tail = head - 1u;
-    const RequestPolicySlot& sl = ctrl->req_queue[tail % kReqQueueCap];
-    copy_route_to_seq(sl.policy, out_rp);
-    out_rp.pin_flags = kPinFlagPinned | extra_pin_flags | (sl.flags_override & 0x0FFFFFFFu);
-    out_rp.req_epoch = req_epoch;
-    *dev_req_tail = tail + 1u;
-    return true;
+    SeqResolvedPolicy& out_rp,
+    const uint32_t* host_req_reset_seq = nullptr,
+    const uint32_t* host_req_pub_seq = nullptr,
+    uint32_t* dev_last_reset_epoch = nullptr) {
+    if (!ctrl || !dev_req_tail) return false;
+    if (!host_req_reset_seq && !host_req_pub_seq) {
+        if (ctrl->req_queue_mode == 0u) return false;
+        const uint32_t head = ctrl->req_queue_head;
+        uint32_t tail = *dev_req_tail;
+        const int32_t pending = static_cast<int32_t>(head - tail);
+        if (pending <= 0) return false;
+        if (static_cast<uint32_t>(pending) > static_cast<uint32_t>(kReqQueueCap)) {
+            tail = head - static_cast<uint32_t>(kReqQueueCap);
+        }
+        const RequestPolicySlot& sl = ctrl->req_queue[tail % static_cast<uint32_t>(kReqQueueCap)];
+        copy_route_to_seq(sl.policy, out_rp);
+        out_rp.pin_flags = kPinFlagPinned | extra_pin_flags | (sl.flags_override & 0x0FFFFFFFu);
+        out_rp.req_epoch = req_epoch;
+        *dev_req_tail = tail + 1u;
+        return true;
+    }
+
+    static_assert(sizeof(RequestPolicySlot) % sizeof(uint32_t) == 0, "RequestPolicySlot must be uint32-sized");
+    const volatile uint32_t* vrs = host_req_reset_seq;
+    const volatile uint32_t* vpub = host_req_pub_seq;
+    const volatile uint32_t* vhead = &ctrl->req_queue_head;
+    const volatile uint32_t* vmode = &ctrl->req_queue_mode;
+    constexpr int kMaxSeqRetries = 8;
+    for (int attempt = 0; attempt < kMaxSeqRetries; ++attempt) {
+        const uint32_t ep0 = vrs ? vrs[0] : 0u;
+        const uint32_t pub0 = vpub ? vpub[0] : 0u;
+        if (((ep0 | pub0) & 1u) != 0u) return false;
+        OCAST_TRACK_ACQ_FENCE();
+
+        const uint32_t tgt = vrs ? vrs[1] : 0u;
+        const uint32_t mode = *vmode;
+        const uint32_t head = *vhead;
+        uint32_t next_tail = *dev_req_tail;
+        uint32_t next_last_ep = dev_last_reset_epoch ? *dev_last_reset_epoch : ep0;
+        bool has_slot = false;
+        uint32_t slot_tail = 0u;
+        RequestPolicySlot sl_snap{};
+
+        // Sync candidate tail on a local copy first; only commit *dev_req_tail / *dev_last_reset_epoch
+        // AFTER verifying both seqlocks are unchanged and even.
+        if (vrs) {
+            sync_req_queue_tail_snapshot(head, mode, &next_tail, ep0, tgt,
+                                         dev_last_reset_epoch ? &next_last_ep : nullptr);
+        }
+        if (mode != 0u) {
+            const int32_t pending = static_cast<int32_t>(head - next_tail);
+            if (pending > 0) {
+                slot_tail = (static_cast<uint32_t>(pending) > static_cast<uint32_t>(kReqQueueCap))
+                    ? (head - static_cast<uint32_t>(kReqQueueCap))
+                    : next_tail;
+                const volatile uint32_t* src_words =
+                    reinterpret_cast<const volatile uint32_t*>(
+                        &ctrl->req_queue[slot_tail % static_cast<uint32_t>(kReqQueueCap)]);
+                uint32_t* dst_words = reinterpret_cast<uint32_t*>(&sl_snap);
+                constexpr size_t kSlotWords = sizeof(RequestPolicySlot) / sizeof(uint32_t);
+                for (size_t w = 0; w < kSlotWords; ++w) dst_words[w] = src_words[w];
+                has_slot = true;
+            }
+        }
+
+        OCAST_TRACK_ACQ_FENCE();
+        const uint32_t pub1 = vpub ? vpub[0] : 0u;
+        const uint32_t ep1 = vrs ? vrs[0] : 0u;
+        if (ep1 != ep0 || pub1 != pub0 || ((ep1 | pub1) & 1u) != 0u) {
+            if (((ep1 | pub1) & 1u) != 0u) return false;
+            continue;
+        }
+        if (dev_last_reset_epoch && vrs) *dev_last_reset_epoch = next_last_ep;
+        if (!has_slot) {
+            if (vrs) *dev_req_tail = next_tail;
+            return false;
+        }
+        copy_route_to_seq(sl_snap.policy, out_rp);
+        out_rp.pin_flags = kPinFlagPinned | extra_pin_flags | (sl_snap.flags_override & 0x0FFFFFFFu);
+        out_rp.req_epoch = req_epoch;
+        *dev_req_tail = slot_tail + 1u;
+        return true;
+    }
+    return false;
 }
 
 OCAST_TRACK_INLINE void copy_rep_state(
@@ -124,14 +307,18 @@ OCAST_TRACK_INLINE bool track_prefill_sequence(
     SeqResolvedPolicy* seq_pol,
     const LiveCtrlBlock* ctrl,
     uint32_t* dev_req_tail,
-    uint32_t* dev_req_epoch) {
+    uint32_t* dev_req_epoch,
+    const uint32_t* host_req_reset_seq = nullptr,
+    const uint32_t* host_req_pub_seq = nullptr,
+    uint32_t* dev_last_reset_epoch = nullptr) {
     const bool is_new_prefill = (has_init == 0) || ((seq_pol[sid].pin_flags & kPinFlagPrefillFresh) == 0u);
     uint32_t epoch = is_new_prefill ? next_req_epoch(dev_req_epoch) : seq_pol[sid].req_epoch;
     if (epoch == 0u) epoch = next_req_epoch(dev_req_epoch);
 
     SeqResolvedPolicy pinned_rp{};
     const bool claimed_pin = is_new_prefill &&
-        claim_pinned_slot(ctrl, dev_req_tail, kPinFlagPrefillFresh, epoch, pinned_rp);
+        claim_pinned_slot(ctrl, dev_req_tail, kPinFlagPrefillFresh, epoch, pinned_rp,
+                          host_req_reset_seq, host_req_pub_seq, dev_last_reset_epoch);
 
     for (int u = 0; u < n_slots; ++u) {
         const uint32_t sj = static_cast<uint32_t>(slots[u]);
@@ -173,7 +360,10 @@ OCAST_TRACK_INLINE DecodeTrackResult track_decode_sequence(
     SeqResolvedPolicy* seq_pol,
     const LiveCtrlBlock* ctrl,
     uint32_t* dev_req_tail,
-    uint32_t* dev_req_epoch) {
+    uint32_t* dev_req_epoch,
+    const uint32_t* host_req_reset_seq = nullptr,
+    const uint32_t* host_req_pub_seq = nullptr,
+    uint32_t* dev_last_reset_epoch = nullptr) {
     DecodeTrackResult res{false, false, 0};
 
     const bool primary_fresh = (seq_pol[sid].pin_flags & kPinFlagPrefillFresh) != 0u;
@@ -183,24 +373,24 @@ OCAST_TRACK_INLINE DecodeTrackResult track_decode_sequence(
     //    can supply an already-routed policy. A foreign recycled sibling with a different epoch can
     //    never hijack a fresh prefill.
     int32_t src_routed_sid = -1;
-    if (seq_routed[sid] != 0 && !primary_fresh) {
-        src_routed_sid = static_cast<int32_t>(sid);
+    if (!primary_fresh) {
+        if (seq_routed[sid] != 0) {
+            src_routed_sid = static_cast<int32_t>(sid);
+        }
         if (primary_epoch != 0u) {
             for (int u = 1; u < n_slots; ++u) {
                 const uint32_t sj = static_cast<uint32_t>(slots[u]);
-                if (seq_routed[sj] != 0 && seq_pol[sj].req_epoch == primary_epoch &&
-                    (seq_gen_tok[sj] > seq_gen_tok[static_cast<uint32_t>(src_routed_sid)] ||
-                     seq_rep_len[sj] > seq_rep_len[static_cast<uint32_t>(src_routed_sid)])) {
+                if (seq_routed[sj] == 0 || seq_pol[sj].req_epoch != primary_epoch) continue;
+                if (src_routed_sid < 0) {
+                    src_routed_sid = static_cast<int32_t>(sj);
+                    continue;
+                }
+                const uint32_t cur_src = static_cast<uint32_t>(src_routed_sid);
+                const int32_t sj_gen = seq_gen_tok[sj];
+                const int32_t cur_gen = seq_gen_tok[cur_src];
+                if (sj_gen > cur_gen || (sj_gen == cur_gen && seq_rep_len[sj] > seq_rep_len[cur_src])) {
                     src_routed_sid = static_cast<int32_t>(sj);
                 }
-            }
-        }
-    } else if (!primary_fresh && primary_epoch != 0u) {
-        for (int u = 1; u < n_slots; ++u) {
-            const uint32_t sj = static_cast<uint32_t>(slots[u]);
-            if (seq_routed[sj] != 0 && seq_pol[sj].req_epoch == primary_epoch) {
-                src_routed_sid = static_cast<int32_t>(sj);
-                break;
             }
         }
     }
@@ -216,6 +406,8 @@ OCAST_TRACK_INLINE DecodeTrackResult track_decode_sequence(
             if (sj == src) continue;
             const bool need_rep_sync = (seq_routed[sj] == 0) ||
                 (seq_pol[sj].req_epoch != src_pol.req_epoch) ||
+                (seq_gen_tok[sj] != src_gen) ||
+                (seq_rep_streak[sj] != seq_rep_streak[src]) ||
                 (seq_rep_len[sj] != seq_rep_len[src]) ||
                 (seq_rep_head[sj] != seq_rep_head[src]);
             seq_routed[sj] = 1;
@@ -232,7 +424,8 @@ OCAST_TRACK_INLINE DecodeTrackResult track_decode_sequence(
         base_pol.req_epoch = epoch;
         if ((base_pol.pin_flags & kPinFlagPinned) == 0u) {
             SeqResolvedPolicy late_rp{};
-            if (claim_pinned_slot(ctrl, dev_req_tail, 0u, epoch, late_rp)) {
+            if (claim_pinned_slot(ctrl, dev_req_tail, 0u, epoch, late_rp,
+                                  host_req_reset_seq, host_req_pub_seq, dev_last_reset_epoch)) {
                 base_pol = late_rp;
                 res.claimed_late = true;
             }
@@ -301,4 +494,5 @@ OCAST_TRACK_INLINE bool should_trigger_mid_decode(
 }
 
 } // namespace ocast::v4
+#undef OCAST_TRACK_ACQ_FENCE
 #undef OCAST_TRACK_INLINE
