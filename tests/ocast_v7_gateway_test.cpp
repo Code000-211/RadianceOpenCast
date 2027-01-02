@@ -13,6 +13,7 @@
 #include <functional>
 #include <limits>
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -20,6 +21,7 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace {
@@ -1857,6 +1859,158 @@ void test_force_close_think_prefill() {
     gw.stop();
 }
 
+void test_deer_router_p_last_end_to_end() {
+    using namespace ocast::v7;
+    std::string dir = "/tmp/ocast_deer_router_test_" + std::to_string(static_cast<long>(::getpid()));
+    ::mkdir(dir.c_str(), 0755);
+    std::string ctrl_p  = dir + "/live_ctrl.bin";
+    std::string telem_p = dir + "/live_telem.bin";
+    std::string json_p  = dir + "/deer_router.json";
+
+    /* 1. Write deer_router.json: w[0] = +3.0, bias = 12.0 -> p_last=+e0 gives 15.0 (DEEP), -e0 gives 9.0 (FAST) */
+    {
+        std::ostringstream js;
+        js << "{\"bias\":12.0,\"fast_max_log2_tok\":11.0,\"med_max_log2_tok\":13.5,"
+           << "\"fast_min_think\":40,\"med_min_think\":3000,\"deep_min_think\":8000,"
+           << "\"fast_conf_thr\":-0.25,\"med_conf_thr\":-0.18,\"deep_conf_thr\":-0.08,"
+           << "\"fast_max_probes\":2,\"med_max_probes\":2,\"deep_max_probes\":2,\"w\":[3.0";
+        for (int i = 1; i < ocast::v4::kProjDim; ++i) js << ",0.0";
+        js << "]}";
+        FILE* f = std::fopen(json_p.c_str(), "wb");
+        assert(f != nullptr);
+        std::string s = js.str();
+        assert(std::fwrite(s.data(), 1, s.size(), f) == s.size());
+        std::fclose(f);
+    }
+
+    DeerRouterConfig rcfg{};
+    std::string derr;
+    CHECK(load_deer_router_json(json_p, &rcfg, &derr));
+    CHECK(rcfg.enabled);
+
+    float p_fast[ocast::v4::kProjDim]{};
+    float p_deep[ocast::v4::kProjDim]{};
+    p_fast[0] = -2.0f; /* unit -> -1.0 -> pred = 9.0 -> FAST */
+    p_deep[0] =  2.0f; /* unit -> +1.0 -> pred = 15.0 -> DEEP */
+    auto df = eval_deer_router(rcfg, p_fast);
+    auto dd = eval_deer_router(rcfg, p_deep);
+    CHECK(df.tier == 0 && df.min_think_tok == 40);
+    CHECK(dd.tier == 2 && dd.min_think_tok == 8000);
+
+    /* 2. Init live_ctrl.bin + live_telem.bin */
+    ocast::v4::LiveCtrlBlock cb{};
+    cb.magic = ocast::v4::kCtrlMagic;
+    cb.version = ocast::v4::kProtoVer;
+    cb.ctrl_seq = 1;
+    cb.flags = ocast::v4::kFlagMasterEnable | ocast::v4::kFlagLogThinkProj;
+    CHECK(ocast::v4::save_live_ctrl_atomic(ctrl_p, cb));
+
+    auto write_telem_tag = [&](uint32_t tag, float p0) {
+        ocast::v4::LiveTelemBlock tb{};
+        tb.magic = ocast::v4::kTelemMagic;
+        tb.version = ocast::v4::kProtoVer;
+        tb.telem_seq = tag;
+        tb.prompt_ring_head = 1;
+        tb.prompts[0].seq_id = 1;
+        tb.prompts[0].req_tag = tag;
+        tb.prompts[0].p_last[0] = p0;
+        FILE* f = std::fopen(telem_p.c_str(), "wb");
+        assert(f != nullptr);
+        assert(std::fwrite(&tb, 1, sizeof(tb), f) == sizeof(tb));
+        std::fclose(f);
+    };
+
+    write_telem_tag(77u, -1.0f);
+    float out_p[ocast::v4::kProjDim]{};
+    CHECK(lookup_prompt_p_last_by_tag(telem_p, 77u, out_p));
+    CHECK(out_p[0] < -0.5f);
+    CHECK(!lookup_prompt_p_last_by_tag(telem_p, 78u, out_p));
+
+    /* 3. End-to-end gateway: FAST request (tag=1 -> -1.0) triggers DEER at ~50 tok; DEEP request (tag=3 -> +1.0) does NOT! */
+    std::atomic<int> deer_probes{ 0 };
+    auto reply_sse = [](int cfd, const std::string& sse) {
+        std::string hdr =
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n" + sse;
+        size_t off = 0;
+        while (off < hdr.size()) {
+            ssize_t n = ::send(cfd, hdr.data() + off, hdr.size() - off, MSG_NOSIGNAL);
+            if (n <= 0) break;
+            off += static_cast<size_t>(n);
+        }
+    };
+
+    MockServer up;
+    up.start([&](int cfd, const std::string& body) {
+        if (body.find("I have enough to give the final answer now.") != std::string::npos) {
+            deer_probes.fetch_add(1);
+            reply_sse(cfd,
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"FAST_EARLY_EXIT_OK\"},\"logprobs\":{\"content\":[{\"logprob\":-0.02,\"top_logprobs\":[{\"logprob\":-0.02},{\"logprob\":-5.0}]}]},\"finish_reason\":\"stop\"}]}\n\n"
+                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15}}\n\n"
+                "data: [DONE]\n\n");
+            return;
+        }
+        /* Read latest enqueued req_seq from live_ctrl.bin and mirror it into live_telem.bin */
+        ocast::v4::LiveCtrlBlock cur{};
+        if (ocast::v4::load_live_ctrl_file(ctrl_p, &cur) && cur.req_queue_head > 0) {
+            const uint32_t idx = (cur.req_queue_head - 1u) % static_cast<uint32_t>(ocast::v4::kReqQueueCap);
+            const uint32_t tag = static_cast<uint32_t>(cur.req_queue[idx].req_seq & 0xFFFFFFFFu);
+            const bool want_deep = (body.find("DEEP_TASK") != std::string::npos);
+            write_telem_tag(tag, want_deep ? 1.0f : -1.0f);
+        }
+        std::string sse;
+        for (int k = 0; k < 20; ++k) {
+            sse += "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"Thinking step chunk number here.\"},\"finish_reason\":null}]}\n\n";
+        }
+        sse += "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"\\nWait, let me check again.\"},\"finish_reason\":null}]}\n\n";
+        sse += "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"FULL_DEEP_ANSWER\"},\"finish_reason\":\"stop\"}]}\n\n";
+        sse += "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":180,\"total_tokens\":190}}\n\n";
+        sse += "data: [DONE]\n\n";
+        reply_sse(cfd, sse);
+    });
+
+    V7GatewayConfig cfg;
+    cfg.listen_host = "127.0.0.1";
+    cfg.listen_port = 0;
+    cfg.backend_host = "127.0.0.1";
+    cfg.backend_port = up.port;
+    cfg.live_ctrl_path = ctrl_p;
+    cfg.live_telem_path = telem_p;
+    cfg.deer_router = rcfg;
+    cfg.preserve_base_policy = true;
+    cfg.deer_early_exit = true;
+    cfg.cost_aware_deer_eat = true;
+    cfg.deer_min_think_tok = 6000; /* static default is 6000; FAST router lowers it to 40! */
+    cfg.s1_budget_forcing = false;
+    cfg.deepconf_backtrack = false;
+    cfg.struct_guard = false;
+    cfg.creative_stock_bypass = false;
+
+    V7LiveGateway gw;
+    std::string gerr;
+    CHECK(gw.start(cfg, &gerr));
+    int port = gw.bound_port();
+    CHECK(port > 0);
+
+    std::string r_fast = http_post_json(port, "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"FAST_TASK\"}],\"max_tokens\":4096,\"stream\":false}");
+    CHECK(r_fast.find("FAST_EARLY_EXIT_OK") != std::string::npos);
+
+    std::string r_deep = http_post_json(port, "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"DEEP_TASK\"}],\"max_tokens\":4096,\"stream\":false}");
+    CHECK(r_deep.find("FULL_DEEP_ANSWER") != std::string::npos);
+
+    auto st = gw.stats();
+    CHECK(deer_probes.load() == 1);
+    CHECK(st.deer_routed_fast_total == 1);
+    CHECK(st.deer_routed_deep_total == 1);
+    CHECK(st.deer_accepted_total == 1);
+
+    gw.stop();
+    std::remove(ctrl_p.c_str());
+    std::remove((ctrl_p + ".lock").c_str());
+    std::remove(telem_p.c_str());
+    std::remove(json_p.c_str());
+    ::rmdir(dir.c_str());
+}
+
 }  /* namespace */
 
 int main() {
@@ -1871,6 +2025,7 @@ int main() {
     test_round5_regressions();
     test_proxy_cli_flags();
     test_force_close_think_prefill();
+    test_deer_router_p_last_end_to_end();
     std::printf("ocast_v7_gateway_test: %d checks, %d failed\n", g_checks, g_fails);
     return g_fails == 0 ? 0 : 1;
 }

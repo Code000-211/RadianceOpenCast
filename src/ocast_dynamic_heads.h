@@ -90,6 +90,7 @@ struct SeqResolvedPolicy {
     float    pi_pivot_add;
     float    target_gate; // Last accepted confidence for auxiliary PI and pulse targets.
     uint32_t req_epoch;   // Monotonic request generation assigned on fresh prefill; prevents cross-request sibling hijack.
+    uint32_t req_tag;     // Low 32 bits of RequestPolicySlot::req_seq for 1:1 PromptLogEntry matching under concurrency.
     uint32_t bank_suppress_mask; // Per-request hard bank suppression latched on initial L22 prototype winner.
     uint32_t route_diag_flags;   // Per-request routing diagnostics (deferred, pack_ood, hopfield_rej, proto_gate, winner).
     float    gen_start_ema;      // Float shadow to avoid discrete int32 EMA rounding stall.

@@ -698,8 +698,9 @@ void ocast_v21_route_prompt_kernel(
             }
         }
 
-        // Preserve request generation and deferred-step flag assigned on prefill/decode tracker.
+        // Preserve request generation, req_tag, and deferred-step flag assigned on prefill/decode tracker.
         rp.req_epoch = existing_rp.req_epoch;
+        rp.req_tag   = existing_rp.req_tag;
         rp.route_diag_flags = (existing_rp.route_diag_flags & kRouteDiagDeferredStep) |
                               (kRouteDiagWinnerNone << kRouteDiagWinnerShift);
         if (is_ood) rp.route_diag_flags |= kRouteDiagPackOod;
@@ -780,7 +781,7 @@ void ocast_v21_route_prompt_kernel(
                 for (int j = 0; j < kProjDim; ++j) ent.p_last[j] = p_last[j];
                 ent.route_gen = static_cast<uint32_t>(row_gen_tok[row]);
                 ent.route_diag = rp.route_diag_flags;
-                ent.pad[0] = 0u;
+                ent.req_tag = rp.req_tag;
                 __threadfence_system();
                 *vseq = static_cast<uint64_t>(seq_n);
                 __threadfence_system();

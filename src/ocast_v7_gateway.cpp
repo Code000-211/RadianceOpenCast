@@ -1054,7 +1054,8 @@ PassResult stream_upstream_pass(
     int deepconf_max_abort_tok = -1,
     const std::function<bool(const std::string&)>& live_sse_cb = nullptr,
     bool start_in_think = false,
-    bool prior_backend_uses_reasoning_field = false
+    bool prior_backend_uses_reasoning_field = false,
+    const std::function<void(int, int*)>& deer_route_cb = nullptr
 ) {
     PassResult pr;
     if ((cancel_flag && cancel_flag->load(std::memory_order_acquire)) ||
@@ -1102,11 +1103,16 @@ PassResult stream_upstream_pass(
         "\nWait", "\nAlternatively", "\nLet me double-check",
         "\nLet's double check", "\nHold on", "Wait, let me"
     };
+    int eff_deer_min_think = deer_min_think_tok;
 
     auto run_reasoning_monitors = [&](const std::string& r_chunk,
                                       size_t prev_r_len,
                                       const std::vector<TokenLogprobInfo>& r_lps,
                                       bool pure_reasoning_chunk) {
+        if (deer_route_cb && enable_deer_trigger && pure_reasoning_chunk &&
+            (prior_think_tok + pr.think_tok_est) >= 32) {
+            deer_route_cb(prior_think_tok + pr.think_tok_est, &eff_deer_min_think);
+        }
         if (deepconf_cfg && pure_reasoning_chunk && !r_lps.empty()) {
             /* Feed per-token so SpecDec multi-token chunks snapshot exact UTF-8-safe pre-collapse len. */
             const size_t n_lp = r_lps.size();
@@ -1134,7 +1140,7 @@ PassResult stream_upstream_pass(
             }
         }
 
-        if (enable_deer_trigger && (prior_think_tok + pr.think_tok_est) >= deer_min_think_tok && pure_reasoning_chunk) {
+        if (enable_deer_trigger && (prior_think_tok + pr.think_tok_est) >= eff_deer_min_think && pure_reasoning_chunk) {
             for (const char* m : kDeerMarkers) {
                 if (recent_tail.find(m) != std::string::npos) {
                     pr.abort_reason = "deer_probe";
@@ -1941,7 +1947,9 @@ bool enqueue_live_ctrl_locked(
     bool pin_exact_policy,
     bool allow_alpha_head,
     int32_t hint_route,
-    std::string* err
+    std::string* err,
+    uint64_t* out_req_seq,
+    bool ensure_log_think_proj
 ) {
     if (path.empty() || !mem_blk) {
         if (err) *err = "invalid arguments to enqueue_live_ctrl_locked";
@@ -1960,8 +1968,154 @@ bool enqueue_live_ctrl_locked(
         *mem_blk = disk_blk;
         mem_blk->ctrl_seq = std::max(disk_seq, mem_seq);
     }
-    v4::enqueue_live_ctrl_request(mem_blk, pol, master_enable, pin_exact_policy, allow_alpha_head, hint_route);
+    if (ensure_log_think_proj) {
+        mem_blk->flags |= v4::kFlagLogThinkProj;
+    }
+    const uint64_t seq = v4::enqueue_live_ctrl_request(
+        mem_blk, pol, master_enable, pin_exact_policy, allow_alpha_head, hint_route);
+    if (out_req_seq) *out_req_seq = seq;
     return v4::save_live_ctrl_atomic(path, *mem_blk, err);
+}
+
+bool load_deer_router_json(const std::string& path, DeerRouterConfig* out, std::string* err) {
+    if (path.empty() || !out) {
+        if (err) *err = "empty deer_router path";
+        return false;
+    }
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) {
+        if (err) *err = "cannot open deer_router JSON: " + path;
+        return false;
+    }
+    std::string raw;
+    char buf[4096];
+    while (true) {
+        size_t n = std::fread(buf, 1, sizeof(buf), f);
+        if (n == 0) break;
+        raw.append(buf, n);
+        if (raw.size() > 1024u * 1024u) {
+            std::fclose(f);
+            if (err) *err = "deer_router JSON too large";
+            return false;
+        }
+    }
+    std::fclose(f);
+
+    DeerRouterConfig cfg{};
+    for (int i = 0; i < v4::kProjDim; ++i) {
+        cfg.w[i] = 0.0f;
+        cfg.mean_x[i] = 0.0f;
+        cfg.std_x[i] = 1.0f;
+    }
+
+    auto parse_float_arr = [&](const char* key, float dst[v4::kProjDim], bool required) -> bool {
+        std::string arr_raw;
+        if (!json_find_top_key(raw, key, &arr_raw)) return !required;
+        auto elems = json_array_elements(arr_raw);
+        if (static_cast<int>(elems.size()) != v4::kProjDim) {
+            if (err) *err = std::string("deer_router '") + key + "' must have 64 elements";
+            return false;
+        }
+        for (int i = 0; i < v4::kProjDim; ++i) {
+            std::string s = trim_ws(elems[static_cast<size_t>(i)]);
+            char* endp = nullptr;
+            errno = 0;
+            double v = std::strtod(s.c_str(), &endp);
+            if (errno == ERANGE || !endp || endp == s.c_str() || !std::isfinite(v)) {
+                if (err) *err = std::string("deer_router invalid float in '") + key + "'";
+                return false;
+            }
+            dst[i] = static_cast<float>(v);
+        }
+        return true;
+    };
+
+    if (!parse_float_arr("w", cfg.w, true)) return false;
+    if (!parse_float_arr("mean_x", cfg.mean_x, false)) return false;
+    if (!parse_float_arr("std_x", cfg.std_x, false)) return false;
+    for (int i = 0; i < v4::kProjDim; ++i) {
+        if (!std::isfinite(cfg.std_x[i]) || std::fabs(cfg.std_x[i]) < 1e-8f) cfg.std_x[i] = 1.0f;
+    }
+    double dv = 0.0;
+    int iv = 0;
+    if (json_get_double(raw, "bias", &dv) && std::isfinite(dv)) cfg.bias = static_cast<float>(dv);
+    if (json_get_double(raw, "fast_max_log2_tok", &dv) && std::isfinite(dv)) cfg.fast_max_log2_tok = static_cast<float>(dv);
+    if (json_get_double(raw, "med_max_log2_tok", &dv) && std::isfinite(dv)) cfg.med_max_log2_tok = static_cast<float>(dv);
+    if (json_get_int(raw, "fast_min_think", &iv) && iv >= 16) cfg.fast_min_think = iv;
+    if (json_get_int(raw, "med_min_think", &iv) && iv >= 16) cfg.med_min_think = iv;
+    if (json_get_int(raw, "deep_min_think", &iv) && iv >= 16) cfg.deep_min_think = iv;
+    if (json_get_double(raw, "fast_conf_thr", &dv) && std::isfinite(dv)) cfg.fast_conf_thr = dv;
+    if (json_get_double(raw, "med_conf_thr", &dv) && std::isfinite(dv)) cfg.med_conf_thr = dv;
+    if (json_get_double(raw, "deep_conf_thr", &dv) && std::isfinite(dv)) cfg.deep_conf_thr = dv;
+    if (json_get_double(raw, "fast_eat_max_entropy", &dv) && std::isfinite(dv)) cfg.fast_eat_max_entropy = dv;
+    if (json_get_double(raw, "med_eat_max_entropy", &dv) && std::isfinite(dv)) cfg.med_eat_max_entropy = dv;
+    if (json_get_double(raw, "deep_eat_max_entropy", &dv) && std::isfinite(dv)) cfg.deep_eat_max_entropy = dv;
+    if (json_get_int(raw, "fast_max_probes", &iv) && iv >= 0 && iv <= 8) cfg.fast_max_probes = iv;
+    if (json_get_int(raw, "med_max_probes", &iv) && iv >= 0 && iv <= 8) cfg.med_max_probes = iv;
+    if (json_get_int(raw, "deep_max_probes", &iv) && iv >= 0 && iv <= 8) cfg.deep_max_probes = iv;
+    cfg.enabled = true;
+    *out = cfg;
+    return true;
+}
+
+DeerRouteDecision eval_deer_router(const DeerRouterConfig& cfg, const float p_last[v4::kProjDim]) {
+    DeerRouteDecision out{};
+    double norm2 = 0.0;
+    for (int i = 0; i < v4::kProjDim; ++i) {
+        const double v = std::isfinite(p_last[i]) ? static_cast<double>(p_last[i]) : 0.0;
+        norm2 += v * v;
+    }
+    const double inv_norm = (norm2 > 1e-12) ? (1.0 / std::sqrt(norm2)) : 0.0;
+    double pred = static_cast<double>(cfg.bias);
+    for (int i = 0; i < v4::kProjDim; ++i) {
+        const double u = (std::isfinite(p_last[i]) ? static_cast<double>(p_last[i]) : 0.0) * inv_norm;
+        const double z = (u - static_cast<double>(cfg.mean_x[i])) / static_cast<double>(cfg.std_x[i]);
+        pred += static_cast<double>(cfg.w[i]) * z;
+    }
+    out.pred_log2_tok = static_cast<float>(pred);
+    if (pred < static_cast<double>(cfg.fast_max_log2_tok)) {
+        out.tier            = 0;
+        out.min_think_tok   = cfg.fast_min_think;
+        out.conf_thr        = cfg.fast_conf_thr;
+        out.eat_max_entropy = cfg.fast_eat_max_entropy;
+        out.max_probes      = cfg.fast_max_probes;
+    } else if (pred < static_cast<double>(cfg.med_max_log2_tok)) {
+        out.tier            = 1;
+        out.min_think_tok   = cfg.med_min_think;
+        out.conf_thr        = cfg.med_conf_thr;
+        out.eat_max_entropy = cfg.med_eat_max_entropy;
+        out.max_probes      = cfg.med_max_probes;
+    } else {
+        out.tier            = 2;
+        out.min_think_tok   = cfg.deep_min_think;
+        out.conf_thr        = cfg.deep_conf_thr;
+        out.eat_max_entropy = cfg.deep_eat_max_entropy;
+        out.max_probes      = cfg.deep_max_probes;
+    }
+    return out;
+}
+
+bool lookup_prompt_p_last_by_tag(const std::string& telem_path, uint32_t req_tag, float out_p_last[v4::kProjDim]) {
+    if (telem_path.empty() || req_tag == 0u || !out_p_last) return false;
+    v4::LiveTelemBlock tb{};
+    if (!v4::load_live_telem_file(telem_path, &tb)) return false;
+    uint64_t best_seq = 0;
+    int best_idx = -1;
+    for (int i = 0; i < v4::kPromptRingCap; ++i) {
+        const auto& ent = tb.prompts[i];
+        if (ent.seq_id != 0ULL && ent.req_tag == req_tag && ent.seq_id >= best_seq) {
+            best_seq = ent.seq_id;
+            best_idx = i;
+        }
+    }
+    if (best_idx < 0) return false;
+    double norm2 = 0.0;
+    for (int j = 0; j < v4::kProjDim; ++j) {
+        const float v = tb.prompts[best_idx].p_last[j];
+        out_p_last[j] = std::isfinite(v) ? v : 0.0f;
+        norm2 += static_cast<double>(out_p_last[j]) * static_cast<double>(out_p_last[j]);
+    }
+    return norm2 > 1e-12;
 }
 
 V7PromptDecision classify_and_build_policy(
@@ -2105,16 +2259,22 @@ struct V7LiveGateway::Impl {
         send_all(fd, s.data(), s.size());
     }
 
-    bool enqueue_gpu_policy(const V7PromptDecision& dec) {
+    bool enqueue_gpu_policy(const V7PromptDecision& dec, bool gpu_master_override = false, bool use_override = false, uint32_t* out_req_tag = nullptr) {
         if (!has_live_ctrl || cfg.live_ctrl_path.empty()) return false;
         std::lock_guard<std::mutex> lk(ctrl_mu);
         std::string lerr;
+        uint64_t rseq = 0;
+        const bool eff_master = use_override ? gpu_master_override : dec.master_enable;
+        const bool pin_exact  = cfg.preserve_base_policy ? true : !eff_master;
+        const bool want_log   = cfg.deer_router.enabled;
         if (!enqueue_live_ctrl_locked(cfg.live_ctrl_path, &ctrl, dec.policy,
-                                      dec.master_enable, !dec.master_enable,
-                                      cfg.allow_alpha_head, dec.hint_route, &lerr)) {
+                                      eff_master, pin_exact,
+                                      cfg.allow_alpha_head && !cfg.preserve_base_policy,
+                                      dec.hint_route, &lerr, &rseq, want_log)) {
             std::fprintf(stderr, "ocast-v7-gateway: enqueue_gpu_policy failed: %s\n", lerr.c_str());
             return false;
         }
+        if (out_req_tag) *out_req_tag = static_cast<uint32_t>(rseq & 0xFFFFFFFFu);
         std::lock_guard<std::mutex> slk(stats_mu);
         stats.gpu_enqueues_total += 1;
         return true;
@@ -2235,7 +2395,12 @@ struct V7LiveGateway::Impl {
             std::ostringstream os;
             os << "{\"ok\":true,\"service\":\"opencast-v7-gateway\",\"requests_total\":" << st.requests_total
                << ",\"creative_bypass_total\":" << st.creative_bypass_total
+               << ",\"deer_probes_total\":" << st.deer_probes_total
                << ",\"deer_accepted_total\":" << st.deer_accepted_total
+               << ",\"deer_routed_fast_total\":" << st.deer_routed_fast_total
+               << ",\"deer_routed_med_total\":" << st.deer_routed_med_total
+               << ",\"deer_routed_deep_total\":" << st.deer_routed_deep_total
+               << ",\"deer_routed_miss_total\":" << st.deer_routed_miss_total
                << ",\"s1_forced_total\":" << st.s1_forced_total
                << ",\"deepconf_rewinds_total\":" << st.deepconf_rewinds_total
                << ",\"struct_guard_repairs_total\":" << st.struct_guard_repairs_total << "}";
@@ -2336,6 +2501,7 @@ struct V7LiveGateway::Impl {
         /* 1. Reload live_ctrl.bin from disk (flock shared) before classifying so external slider/flag updates apply immediately. */
         v4::RoutePolicy base_pol{};
         bool gpu_cond_abl = false;
+        bool gpu_base_master = true;
         if (has_live_ctrl && !cfg.live_ctrl_path.empty()) {
             v4::LiveCtrlBlock fresh{};
             if (reload_live_ctrl_locked(cfg.live_ctrl_path, &fresh)) {
@@ -2350,9 +2516,18 @@ struct V7LiveGateway::Impl {
             std::lock_guard<std::mutex> lk(ctrl_mu);
             base_pol = ctrl.policies[0];
             gpu_cond_abl = ((ctrl.flags & v4::kFlagConditionalAbl) != 0u);
+            gpu_base_master = ((ctrl.flags & v4::kFlagMasterEnable) != 0u);
         }
         const bool has_tools = !tools_raw.empty() || !extra.functions_raw.empty();
-        V7PromptDecision dec = classify_and_build_policy(prompt_txt, ctx_chars, base_pol, max_tokens, cfg, gpu_cond_abl, has_tools);
+        V7PromptDecision dec{};
+        if (cfg.preserve_base_policy) {
+            dec.task_type = "base_policy_preserved";
+            dec.master_enable = true;
+            dec.hint_route = 0;
+            dec.policy = base_pol;
+        } else {
+            dec = classify_and_build_policy(prompt_txt, ctx_chars, base_pol, max_tokens, cfg, gpu_cond_abl, has_tools);
+        }
         {
             std::lock_guard<std::mutex> lk(stats_mu);
             stats.requests_total += 1;
@@ -2450,6 +2625,13 @@ struct V7LiveGateway::Impl {
         int deepconf_rewinds_used = 0;
         int struct_guard_repairs_used = 0;
         bool backend_uses_reasoning_field = false;
+        int    eff_deer_min_think      = cfg.deer_min_think_tok;
+        double eff_deer_conf_thr       = cfg.deer_conf_thr;
+        double eff_deer_eat_max_ent    = cfg.deer_eat_max_entropy;
+        int    eff_deer_max_probes     = cfg.deer_max_probes;
+        bool   deer_router_resolved    = false;
+        int    deer_router_last_tok    = -1000;
+        int    deer_router_checks      = 0;
         std::string acc_reasoning;
         std::string final_content, final_reasoning, final_tool_calls;
         std::string final_fr = "stop";
@@ -2541,7 +2723,9 @@ struct V7LiveGateway::Impl {
                 pr.abort_reason = "s1_think_cap";
             } else {
                 /* Enqueue per-request GPU policy immediately before each upstream pass. */
-                if (!enqueue_gpu_policy(dec) && has_live_ctrl && !cfg.live_ctrl_path.empty()) {
+                uint32_t pass_req_tag = 0u;
+                if (!enqueue_gpu_policy(dec, gpu_base_master, cfg.preserve_base_policy, &pass_req_tag) &&
+                    has_live_ctrl && !cfg.live_ctrl_path.empty()) {
                     err_msg = "failed to update live_ctrl.bin GPU policy";
                     break;
                 }
@@ -2551,8 +2735,37 @@ struct V7LiveGateway::Impl {
                                             (rem_budget < 0 || rem_budget >= 2500);
                 /* Total-think-token upper bound: prior cum_think_tok + remaining pass budget above 2500 floor! */
                 const int dc_max_abort = (rem_budget >= 0) ? (cum_think_tok + std::max(0, rem_budget - 2500)) : -1;
-                const bool allow_deer = allow_deer_req && deer_probes_used < cfg.deer_max_probes;
+                const bool allow_deer = allow_deer_req && deer_probes_used < eff_deer_max_probes;
                 const bool pass_start_in_think = !acc_reasoning.empty();
+
+                std::function<void(int, int*)> deer_route_cb = nullptr;
+                if (cfg.deer_router.enabled && !cfg.live_telem_path.empty() && !deer_router_resolved &&
+                    pass_req_tag != 0u && acc_reasoning.empty()) {
+                    deer_route_cb = [&](int cur_think_tok, int* min_think_io) {
+                        if (deer_router_resolved) return;
+                        if (deer_router_checks >= 10) return;
+                        if ((cur_think_tok - deer_router_last_tok) < 64) return;
+                        deer_router_last_tok = cur_think_tok;
+                        ++deer_router_checks;
+                        float p_last[v4::kProjDim]{};
+                        if (lookup_prompt_p_last_by_tag(cfg.live_telem_path, pass_req_tag, p_last)) {
+                            DeerRouteDecision dr = eval_deer_router(cfg.deer_router, p_last);
+                            eff_deer_min_think   = dr.min_think_tok;
+                            eff_deer_conf_thr    = dr.conf_thr;
+                            eff_deer_eat_max_ent = dr.eat_max_entropy;
+                            eff_deer_max_probes  = dr.max_probes;
+                            if (min_think_io) *min_think_io = dr.min_think_tok;
+                            deer_router_resolved = true;
+                            std::lock_guard<std::mutex> slk(stats_mu);
+                            if (dr.tier == 0) stats.deer_routed_fast_total += 1;
+                            else if (dr.tier == 1) stats.deer_routed_med_total += 1;
+                            else stats.deer_routed_deep_total += 1;
+                        } else if (deer_router_checks == 10) {
+                            std::lock_guard<std::mutex> slk(stats_mu);
+                            stats.deer_routed_miss_total += 1;
+                        }
+                    };
+                }
 
                 std::string up_body = build_upstream_body(
                     model, messages_raw, acc_reasoning, tools_raw,
@@ -2561,10 +2774,11 @@ struct V7LiveGateway::Impl {
                 );
                 pr = stream_upstream_pass(
                     cfg.backend_host, cfg.backend_port, up_body, cfg.upstream_timeout_sec,
-                    think_abort, allow_deer, cfg.deer_min_think_tok, cum_think_tok,
+                    think_abort, allow_deer, eff_deer_min_think, cum_think_tok,
                     &client_disconnected, &stop_flag,
                     allow_deepconf ? &dc_cfg : nullptr, dc_max_abort,
-                    live_cb, pass_start_in_think, backend_uses_reasoning_field
+                    live_cb, pass_start_in_think, backend_uses_reasoning_field,
+                    deer_route_cb
                 );
                 if (!pr.ok) {
                     err_msg = pr.error;
@@ -2590,7 +2804,7 @@ struct V7LiveGateway::Impl {
                 continue;
             }
 
-            if (pr.abort_reason == "deer_probe" && deer_probes_used < cfg.deer_max_probes &&
+            if (pr.abort_reason == "deer_probe" && deer_probes_used < eff_deer_max_probes &&
                 (max_tokens < 0 || (max_tokens - total_ct) >= 1024)) {
                 ++deer_probes_used;
                 { std::lock_guard<std::mutex> lk(stats_mu); stats.deer_probes_total += 1; }
@@ -2598,7 +2812,8 @@ struct V7LiveGateway::Impl {
                 std::string probe_rc = acc_reasoning + "\nI have enough to give the final answer now.";
                 int probe_mt = (max_tokens < 0) ? cfg.deer_probe_max_tokens
                                                 : std::min(cfg.deer_probe_max_tokens, std::max(1, max_tokens - total_ct));
-                if (!enqueue_gpu_policy(dec) && has_live_ctrl && !cfg.live_ctrl_path.empty()) {
+                if (!enqueue_gpu_policy(dec, gpu_base_master, cfg.preserve_base_policy) &&
+                    has_live_ctrl && !cfg.live_ctrl_path.empty()) {
                     err_msg = "failed to update live_ctrl.bin GPU policy";
                     break;
                 }
@@ -2627,11 +2842,11 @@ struct V7LiveGateway::Impl {
                     std::tie(extra_rc, p_ans) = split_think_close(pres.content);
                 }
                 auto [p_conf, eat_ent] = compute_conf_and_eat_entropy(pres.ans_logprobs);
-                bool eat_ok = (!cfg.cost_aware_deer_eat) || (eat_ent <= cfg.deer_eat_max_entropy);
+                bool eat_ok = (!cfg.cost_aware_deer_eat) || (eat_ent <= eff_deer_eat_max_ent);
                 /* Require non-empty answer content and no unclosed thinking tag leaking into answer. */
                 bool clean_ans = !trim_ws(p_ans).empty() && !has_unclosed_think_tag(p_ans);
                 if (pres.ok && pres.finish_reason == "stop" && clean_ans &&
-                    p_conf >= cfg.deer_conf_thr && eat_ok) {
+                    p_conf >= eff_deer_conf_thr && eat_ok) {
                     { std::lock_guard<std::mutex> lk(stats_mu); stats.deer_accepted_total += 1; }
                     final_content   = p_ans;
                     final_reasoning = acc_reasoning + (pres.reasoning.empty() ? "" : "\n" + pres.reasoning)
@@ -2672,7 +2887,8 @@ struct V7LiveGateway::Impl {
                     err_msg = "request cancelled";
                     break;
                 }
-                if (!enqueue_gpu_policy(dec) && has_live_ctrl && !cfg.live_ctrl_path.empty()) {
+                if (!enqueue_gpu_policy(dec, gpu_base_master, cfg.preserve_base_policy) &&
+                    has_live_ctrl && !cfg.live_ctrl_path.empty()) {
                     err_msg = "failed to update live_ctrl.bin GPU policy";
                     break;
                 }

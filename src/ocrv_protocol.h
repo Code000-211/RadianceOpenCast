@@ -182,7 +182,7 @@ struct PromptLogEntry {
     float    p_last[kProjDim];
     uint32_t route_gen;
     uint32_t route_diag;
-    uint32_t pad[1];
+    uint32_t req_tag;
 };
 static_assert(sizeof(PromptLogEntry) == 448, "PromptLogEntry size mismatch");
 
@@ -333,6 +333,27 @@ inline bool load_live_ctrl_file(const std::string& path, LiveCtrlBlock* out, std
     }
     if (blk.magic != kCtrlMagic || blk.version != kProtoVer) {
         if (err) *err = "LiveCtrlBlock magic/version mismatch (expected OCLC v4): " + path;
+        return false;
+    }
+    if (out) *out = blk;
+    return true;
+}
+
+inline bool load_live_telem_file(const std::string& path, LiveTelemBlock* out, std::string* err = nullptr) {
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) {
+        if (err) *err = "cannot open LiveTelemBlock file: " + path;
+        return false;
+    }
+    LiveTelemBlock blk{};
+    const size_t n = std::fread(&blk, 1, sizeof(LiveTelemBlock), f);
+    std::fclose(f);
+    if (n != sizeof(LiveTelemBlock)) {
+        if (err) *err = "LiveTelemBlock file size != 32768 bytes: " + path;
+        return false;
+    }
+    if (blk.magic != kTelemMagic || blk.version != kProtoVer) {
+        if (err) *err = "LiveTelemBlock magic/version mismatch (expected OCLT v4): " + path;
         return false;
     }
     if (out) *out = blk;

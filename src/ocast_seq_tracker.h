@@ -207,6 +207,7 @@ OCAST_TRACK_INLINE bool claim_pinned_slot(
         copy_route_to_seq(sl.policy, out_rp);
         out_rp.pin_flags = kPinFlagPinned | extra_pin_flags | (sl.flags_override & 0x0FFFFFFFu);
         out_rp.req_epoch = req_epoch;
+        out_rp.req_tag   = static_cast<uint32_t>(sl.req_seq & 0xFFFFFFFFu);
         *dev_req_tail = tail + 1u;
         return true;
     }
@@ -269,6 +270,7 @@ OCAST_TRACK_INLINE bool claim_pinned_slot(
         copy_route_to_seq(sl_snap.policy, out_rp);
         out_rp.pin_flags = kPinFlagPinned | extra_pin_flags | (sl_snap.flags_override & 0x0FFFFFFFu);
         out_rp.req_epoch = req_epoch;
+        out_rp.req_tag   = static_cast<uint32_t>(sl_snap.req_seq & 0xFFFFFFFFu);
         *dev_req_tail = slot_tail + 1u;
         return true;
     }

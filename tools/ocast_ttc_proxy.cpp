@@ -35,6 +35,9 @@ void print_usage(const char* prog) {
                  "Zero-dependency C++17 OpenCAST v7.0 Gateway for Radiance.\n"
                  "Options:\n"
                  "  -c, --live-ctrl <path>      Protocol v4 32 KB live_ctrl.bin (enables v7 System-1 mode)\n"
+                 "      --live-telem <path>     Protocol v4 32 KB live_telem.bin (for p_last DeerRouter lookup)\n"
+                 "      --deer-router <path>    JSON weights for p_last-guided dynamic DEER routing\n"
+                 "      --preserve-base-policy  Keep live_ctrl.bin policy[0] & master flag without keyword overrides\n"
                  "      --v7-proxy-only         Enable v7 DEER+EAT / s1 mode without live_ctrl.bin IPC\n"
                  "  -m, --model     <name>      Default model name for /v1/models (v7 mode)\n"
                  "      --no-deer               Disable Cost-Aware DEER+EAT early exit (v7 mode)\n"
@@ -60,9 +63,12 @@ int main(int argc, char** argv) {
 #endif
     std::string bundle_path;
     std::string live_ctrl_path;
+    std::string live_telem_path;
+    std::string deer_router_path;
     bool explicit_bundle = false;
     bool explicit_live_ctrl = false;
     bool v7_proxy_only = false;
+    bool preserve_base_policy = false;
     bool deer_on = true, s1_on = true, creative_bypass_on = true;
     bool deepconf_on = true, struct_guard_on = true;
     int deer_probe_max_tokens = 1024;
@@ -93,6 +99,18 @@ int main(int argc, char** argv) {
         if ((std::strcmp(a, "-c") == 0 || std::strcmp(a, "--live-ctrl") == 0) && i + 1 < argc) {
             live_ctrl_path = argv[++i];
             explicit_live_ctrl = true;
+            continue;
+        }
+        if (std::strcmp(a, "--live-telem") == 0 && i + 1 < argc) {
+            live_telem_path = argv[++i];
+            continue;
+        }
+        if (std::strcmp(a, "--deer-router") == 0 && i + 1 < argc) {
+            deer_router_path = argv[++i];
+            continue;
+        }
+        if (std::strcmp(a, "--preserve-base-policy") == 0) {
+            preserve_base_policy = true;
             continue;
         }
         if (std::strcmp(a, "--v7-proxy-only") == 0) {
@@ -179,6 +197,16 @@ int main(int argc, char** argv) {
         if (backend_spec.empty()) backend_spec = "127.0.0.1:8098";
         ocast::v7::V7GatewayConfig cfg;
         cfg.live_ctrl_path        = live_ctrl_path;
+        cfg.live_telem_path       = live_telem_path;
+        cfg.deer_router_path      = deer_router_path;
+        cfg.preserve_base_policy  = preserve_base_policy;
+        if (!deer_router_path.empty()) {
+            std::string derr;
+            if (!ocast::v7::load_deer_router_json(deer_router_path, &cfg.deer_router, &derr)) {
+                std::fprintf(stderr, "ocast-ttc-proxy: failed loading --deer-router: %s\n", derr.c_str());
+                return 2;
+            }
+        }
         cfg.default_model         = model_name;
         cfg.deer_early_exit       = deer_on;
         cfg.cost_aware_deer_eat   = deer_on;

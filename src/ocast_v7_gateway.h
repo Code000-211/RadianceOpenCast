@@ -27,12 +27,47 @@ struct TokenLogprobInfo {
     std::vector<double> top_logprobs;
 };
 
+struct DeerRouterConfig {
+    bool   enabled              = false;
+    float  w[v4::kProjDim]      = {};
+    float  mean_x[v4::kProjDim] = {};
+    float  std_x[v4::kProjDim]  = {};
+    float  bias                 = 12.0f;
+    float  fast_max_log2_tok    = 11.5f;   /* < 2^11.5 (~2,900 tok) -> FAST */
+    float  med_max_log2_tok     = 13.2f;   /* < 2^13.2 (~9,400 tok) -> MED; >= -> DEEP */
+    int    fast_min_think       = 1200;
+    int    med_min_think        = 3000;
+    int    deep_min_think       = 6000;
+    double fast_conf_thr        = -0.22;
+    double med_conf_thr         = -0.18;
+    double deep_conf_thr        = -0.10;
+    double fast_eat_max_entropy = 0.16;
+    double med_eat_max_entropy  = 0.12;
+    double deep_eat_max_entropy = 0.08;
+    int    fast_max_probes      = 3;
+    int    med_max_probes       = 2;
+    int    deep_max_probes      = 2;
+};
+
+struct DeerRouteDecision {
+    int    tier            = 1;     /* 0 = FAST, 1 = MED, 2 = DEEP */
+    float  pred_log2_tok   = 12.0f;
+    int    min_think_tok   = 6000;
+    double conf_thr        = -0.18;
+    double eat_max_entropy = 0.12;
+    int    max_probes      = 2;
+};
+
 struct V7GatewayConfig {
     std::string listen_host           = "127.0.0.1";
     int         listen_port           = 8200;
     std::string backend_host          = "127.0.0.1";
     int         backend_port          = 8098;
     std::string live_ctrl_path;               /* Path to 32 KB `live_ctrl.bin` (optional if proxy-only) */
+    std::string live_telem_path;              /* Path to 32 KB `live_telem.bin` (for p_last DeerRouter lookup) */
+    std::string deer_router_path;             /* Optional JSON weights for p_last-guided dynamic DEER routing */
+    DeerRouterConfig deer_router{};           /* Loaded DeerRouterConfig (populated from deer_router_path or directly) */
+    bool        preserve_base_policy  = false;/* Preserve ctrl.policies[0] & master flag without keyword overrides */
     std::string default_model         = "nemochonk-nano-95b-v1-next";
 
     bool        creative_stock_bypass = true;
@@ -144,6 +179,10 @@ struct V7GatewayStats {
     uint64_t creative_bypass_total      = 0;
     uint64_t deer_probes_total          = 0;
     uint64_t deer_accepted_total        = 0;
+    uint64_t deer_routed_fast_total     = 0;
+    uint64_t deer_routed_med_total      = 0;
+    uint64_t deer_routed_deep_total     = 0;
+    uint64_t deer_routed_miss_total     = 0;
     uint64_t s1_forced_total            = 0;
     uint64_t deepconf_rewinds_total     = 0;
     uint64_t struct_guard_repairs_total = 0;
@@ -151,6 +190,9 @@ struct V7GatewayStats {
 };
 
 /* Pure, unit-testable v7 helpers. */
+bool load_deer_router_json(const std::string& path, DeerRouterConfig* out, std::string* err = nullptr);
+DeerRouteDecision eval_deer_router(const DeerRouterConfig& cfg, const float p_last[v4::kProjDim]);
+bool lookup_prompt_p_last_by_tag(const std::string& telem_path, uint32_t req_tag, float out_p_last[v4::kProjDim]);
 std::pair<std::string, std::string> split_think_close(const std::string& text);
 std::string snap_to_line_boundary(const std::string& text, size_t max_trim = 240);
 std::string utf8_snap_back_public(const std::string& s, size_t pos);
@@ -167,7 +209,9 @@ bool enqueue_live_ctrl_locked(
     bool pin_exact_policy,
     bool allow_alpha_head,
     int32_t hint_route,
-    std::string* err = nullptr
+    std::string* err = nullptr,
+    uint64_t* out_req_seq = nullptr,
+    bool ensure_log_think_proj = false
 );
 V7PromptDecision classify_and_build_policy(
     const std::string& prompt_text,
