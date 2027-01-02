@@ -44,6 +44,7 @@ void print_usage(const char* prog) {
                  "      --deer-probe-max-tokens <n>  Max tokens for DEER probe pass (default: 1024)\n"
                  "      --deer-min-think <n>    Min thinking tokens before DEER triggers (default: 6000)\n"
                  "      --no-s1                 Disable s1 Budget Forcing on capped requests (v7 mode)\n"
+                 "      --s1-min-answer <n>     Min answer reserve tokens for s1 wrap-up (default: 2048)\n"
                  "      --no-deepconf           Disable DeepConf 1x rewind on reasoning collapse (v7 mode)\n"
                  "      --deepconf-thr <f>      DeepConf window mean logprob threshold (default: -1.15)\n"
                  "      --no-struct-guard       Disable deterministic Structural Guard repair (v7 mode)\n"
@@ -73,6 +74,7 @@ int main(int argc, char** argv) {
     bool deepconf_on = true, struct_guard_on = true;
     int deer_probe_max_tokens = 1024;
     int deer_min_think = 6000;
+    int s1_min_answer = 2048;
     double deepconf_thr = -1.15;
     std::string model_name = "nemochonk-nano-95b-v1-next";
     if (const char* env_b = std::getenv("OPENCAST_BUNDLE"); env_b && *env_b) {
@@ -147,6 +149,18 @@ int main(int argc, char** argv) {
             continue;
         }
         if (std::strcmp(a, "--no-s1") == 0) { s1_on = false; continue; }
+        if (std::strcmp(a, "--s1-min-answer") == 0 && i + 1 < argc) {
+            const char* vs = argv[++i];
+            char* endp = nullptr;
+            errno = 0;
+            long v = std::strtol(vs, &endp, 10);
+            if (errno != 0 || !endp || endp == vs || *endp != '\0' || v < 256 || v > 32768) {
+                std::fprintf(stderr, "ocast-ttc-proxy: invalid --s1-min-answer value '%s' (expected 256..32768)\n", vs);
+                return 2;
+            }
+            s1_min_answer = static_cast<int>(v);
+            continue;
+        }
         if (std::strcmp(a, "--no-deepconf") == 0) { deepconf_on = false; continue; }
         if (std::strcmp(a, "--deepconf-thr") == 0 && i + 1 < argc) {
             const char* vs = argv[++i];
@@ -213,6 +227,7 @@ int main(int argc, char** argv) {
         cfg.deer_probe_max_tokens = deer_probe_max_tokens;
         cfg.deer_min_think_tok    = deer_min_think;
         cfg.s1_budget_forcing     = s1_on;
+        cfg.s1_min_answer_tokens  = s1_min_answer;
         cfg.deepconf_backtrack    = deepconf_on;
         cfg.deepconf_conf_thr     = deepconf_thr;
         cfg.struct_guard          = struct_guard_on;
