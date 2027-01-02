@@ -1731,6 +1731,7 @@ std::string g_telem_path;
 std::string g_pack_swap_path;
 
 bool g_pack_loaded = false;
+bool g_explicitly_configured = false;  // any OPENCAST_* steering env set: failures are fatal, not declines
 uint32_t g_R = 0, g_R_dom = 0, g_L = 0, g_D = 0, g_rl = 0, g_dp = 0, g_dh = 0, g_or = 0;
 uint32_t g_hc_streams = 3, g_stream_dim = 3072;
 uint32_t g_hc_streams_env = 0;
@@ -2764,6 +2765,15 @@ static void ensure_loaded() {
     g_wrapped_info.description = "OpenCAST v7.0 (Protocol v4) Universal OCRV + Dynamic Mid-Decode GPU Steering";
     g_wrapped_info.build_target = "";
 
+    // Opt-in is explicit: the tap only serves models whose launcher set a
+    // steering env. Captured before the dlopen search so that, below, a
+    // missing underlying library can be told apart from "auto-discovered
+    // in a shared kernels/ directory but never configured" (rad_plugin_open).
+    auto env_set = [](const char* name) { const char* v = std::getenv(name); return v && *v; };
+    g_explicitly_configured = env_set("OPENCAST_REAL_NEMO_SO") || env_set("OPENCAST_ROUTER_PACK") ||
+                              env_set("OPENCAST_LIVE_CTRL") || env_set("OPENCAST_LIVE_TELEM") ||
+                              env_set("OPENCAST_PACK_SWAP_PATH");
+
     std::vector<std::string> candidates;
     auto push_unique = [&](const std::string& p) {
         if (p.empty()) return;
@@ -2816,7 +2826,11 @@ static void ensure_loaded() {
         for (const auto& cand : candidates) {
             std::fprintf(stderr, "  tried: %s\n", cand.c_str());
         }
-        std::fprintf(stderr, "  Hint: set OPENCAST_REAL_NEMO_SO=/path/to/libr4d_nemochonk.so\n");
+        if (g_explicitly_configured) {
+            std::fprintf(stderr, "  Hint: set OPENCAST_REAL_NEMO_SO=/path/to/libr4d_nemochonk.so\n");
+        } else {
+            std::fprintf(stderr, "  Not configured (no OPENCAST_* steering env): declining, the rest of the installation carries on\n");
+        }
         return;
     }
     std::fprintf(stderr, "opencast_tap v7.0: wrapping %s\n", loaded_path.c_str());
@@ -2890,7 +2904,15 @@ RAD_PLUGIN_ABI_LAYOUT_EXPORT
 const RadPluginInfo* rad_plugin_info(void) { ensure_loaded(); return &g_wrapped_info; }
 int rad_plugin_open(void) {
     ensure_loaded();
-    int rc = g_real ? (g_open ? g_open() : 0) : -1;
+    // Radiance loads every library it finds in kernels/ by default, so an
+    // unconfigured tap must decline (RAD_E_UNSUPPORTED: unloaded, the rest
+    // carries on) rather than refuse the whole plugin set for models it
+    // was never configured to steer. Explicitly configured setups keep
+    // the hard failure: steering that was asked for must not silently
+    // degrade to unsteered serving.
+    if (!g_explicitly_configured) return RAD_E_UNSUPPORTED;
+    if (!g_pack_path.empty() && !g_pack_loaded) return RAD_E_SHAPE;
+    int rc = g_real ? (g_open ? g_open() : 0) : RAD_E_SHAPE;
     if (rc == 0) start_watcher_once();
     return rc;
 }
