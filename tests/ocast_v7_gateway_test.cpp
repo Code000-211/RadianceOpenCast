@@ -605,6 +605,10 @@ void test_round2_regressions() {
     std::atomic<int> r59_probes{ 0 };
     std::atomic<int> r66_forced_seen{ 0 };
     std::atomic<int> r66_probes{ 0 };
+    std::atomic<int> r66b_passes{ 0 };
+    std::atomic<int> r66b_probes{ 0 };
+    std::atomic<int> r66b_forced_seen{ 0 };
+    std::atomic<int> r66b_forced_max_tokens{ -1 };
     std::atomic<int> r68_pass{ 0 };
     mock.start([&](int cfd, const std::string& body) {
         /* #59: parser backend emits delta.reasoning_content then bare delta.content (NO [/think]) */
@@ -676,6 +680,40 @@ void test_round2_regressions() {
             send_sse_resp(cfd,
                 "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"" + pad + "\\nWait\"},\"finish_reason\":null}],"
                 "\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2100}}\n\n"
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"NEVER\"},\"finish_reason\":\"stop\"}]}\n\n"
+                "data: [DONE]\n\n");
+            return;
+        }
+        /* #66b (Codex boundary): max_tokens=4096, s1_min_answer_tokens=2048, Pass 1 uses 2047 (< 2048),
+         * rejected 384-tok DEER probe brings total_ct=2431 (rem=1665 <= 2048) -> must force immediate s1
+         * wrap-up with max_tokens=1665 and ZERO extra thinking pass. */
+        if (body.find("R2_S1_PROBE_RESERVE_66B") != std::string::npos) {
+            if (body.find("I have reached my thinking budget") != std::string::npos) {
+                r66b_forced_seen.fetch_add(1);
+                size_t mp = body.find("\"max_tokens\":");
+                if (mp != std::string::npos) {
+                    r66b_forced_max_tokens.store(std::atoi(body.c_str() + mp + 13));
+                }
+                send_sse_resp(cfd,
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"[/THINK] S1_RESERVE_OK\"},\"finish_reason\":\"stop\"}],"
+                    "\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":20}}\n\n"
+                    "data: [DONE]\n\n");
+                return;
+            }
+            if (body.find("I have enough to give the final answer now.") != std::string::npos) {
+                r66b_probes.fetch_add(1);
+                send_sse_resp(cfd,
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"[/THINK] bad\"},"
+                    "\"logprobs\":{\"content\":[{\"logprob\":-2.5,\"top_logprobs\":[{\"logprob\":-2.5}]}]},"
+                    "\"finish_reason\":\"length\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":384}}\n\n"
+                    "data: [DONE]\n\n");
+                return;
+            }
+            r66b_passes.fetch_add(1);
+            std::string pad(80, 'd');
+            send_sse_resp(cfd,
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"" + pad + "\\nWait\"},\"finish_reason\":null}],"
+                "\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2047}}\n\n"
                 "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"NEVER\"},\"finish_reason\":\"stop\"}]}\n\n"
                 "data: [DONE]\n\n");
             return;
@@ -797,6 +835,15 @@ void test_round2_regressions() {
     CHECK(r66_probes.load() == 1);
     CHECK(r66_forced_seen.load() == 1);
     CHECK(r66.find("S1_FORCED_OK") != std::string::npos);
+
+    /* #66b (Codex boundary): 2047 Pass-1 + 384 rejected probe breaches 2048 min_answer reserve -> immediate s1 */
+    std::string r66b = http_post_json(port, "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"Solve R2_S1_PROBE_RESERVE_66B\"}],\"max_tokens\":4096,\"stream\":false}");
+    CHECK(r66b.find("200 OK") != std::string::npos);
+    CHECK(r66b_passes.load() == 1);
+    CHECK(r66b_probes.load() == 1);
+    CHECK(r66b_forced_seen.load() == 1);
+    CHECK(r66b_forced_max_tokens.load() == 1665);
+    CHECK(r66b.find("S1_RESERVE_OK") != std::string::npos);
 
     /* #68: completed [/THINK] + answer in same chunk with low reasoning logprobs is preserved (no abort/rewind) */
     uint64_t dc_before = gw.stats().deepconf_rewinds_total;

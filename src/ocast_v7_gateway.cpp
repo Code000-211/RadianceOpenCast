@@ -2519,11 +2519,20 @@ struct V7LiveGateway::Impl {
                 final_fr = "length";
                 break;
             }
-            const bool s1_budget_exhausted = (s1_cap_total >= 0 && s1_used_ct >= s1_cap_total);
+            const int rem_budget = (max_tokens >= 0) ? (max_tokens - total_ct) : -1;
+            const int s1_rem_by_think = (s1_cap_total >= 0) ? (s1_cap_total - s1_used_ct) : -1;
+            const int s1_rem_by_reserve = (s1_cap_total >= 0 && max_tokens >= 0)
+                ? ((max_tokens - cfg.s1_min_answer_tokens) - total_ct)
+                : -1;
+            const int think_abort = (s1_cap_total >= 0)
+                ? ((max_tokens >= 0) ? std::min(s1_rem_by_think, s1_rem_by_reserve) : s1_rem_by_think)
+                : -1;
+            const bool s1_budget_exhausted = (s1_cap_total >= 0 && think_abort <= 0);
             PassResult pr;
             if (s1_budget_exhausted) {
-                /* s1 thinking budget already hit/exceeded on a prior pass (e.g. rejected DEER probe
-                 * or SpecDec overshoot): force immediate wrap-up instead of disabling s1. */
+                /* s1 thinking budget or minimum answer reserve already hit/exceeded on a prior pass
+                 * (e.g. rejected DEER probe or SpecDec overshoot): force immediate wrap-up instead of
+                 * starting another thinking pass or disabling s1. */
                 pr.ok = true;
                 pr.abort_reason = "s1_think_cap";
             } else {
@@ -2533,8 +2542,6 @@ struct V7LiveGateway::Impl {
                     break;
                 }
 
-                const int rem_budget = (max_tokens >= 0) ? (max_tokens - total_ct) : -1;
-                const int think_abort = (s1_cap_total >= 0) ? (s1_cap_total - s1_used_ct) : -1;
                 const bool allow_deepconf = allow_deepconf_req &&
                                             deepconf_rewinds_used < cfg.deepconf_max_rewinds &&
                                             (rem_budget < 0 || rem_budget >= 2500);
