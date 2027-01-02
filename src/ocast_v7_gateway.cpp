@@ -634,6 +634,7 @@ struct ExtraUpstreamParams {
     std::string repetition_penalty_raw;
     std::string min_p_raw;
     std::string n_raw;
+    std::string chat_template_kwargs_raw;
 };
 
 /* Build an OpenAI chat/completions JSON body preserving raw `messages`, `tools`, sampling params,
@@ -692,6 +693,9 @@ std::string build_upstream_body(
         if (!extra->repetition_penalty_raw.empty()) os << ",\"repetition_penalty\":" << extra->repetition_penalty_raw;
         if (!extra->min_p_raw.empty()) os << ",\"min_p\":" << extra->min_p_raw;
         if (!extra->n_raw.empty()) os << ",\"n\":" << extra->n_raw;
+        if (!extra->chat_template_kwargs_raw.empty()) {
+            os << ",\"chat_template_kwargs\":" << extra->chat_template_kwargs_raw;
+        }
     }
     if (!response_format_raw.empty()) os << ",\"response_format\":" << response_format_raw;
     if (!reasoning_effort.empty()) os << ",\"reasoning_effort\":\"" << json_escape(reasoning_effort) << "\"";
@@ -733,6 +737,35 @@ std::string append_json_repair_turn(
     }
     msgs += "{\"role\":\"user\",\"content\":\"" + json_escape(cue) + "\"}]";
     return msgs;
+}
+
+/* Verify every tool call in a serialized JSON array has a non-empty function.name
+ * and valid RFC-8259 JSON in function.arguments (guards tool-safe DEER against truncated calls). */
+bool all_tool_call_args_valid_json(const std::string& tool_calls_raw) {
+    auto elems = json_array_elements(tool_calls_raw);
+    if (elems.empty()) return false;
+    for (const auto& el : elems) {
+        std::string fn_raw, fn_name, fn_args;
+        if (!json_find_top_key(el, "function", &fn_raw)) return false;
+        if (!json_get_string(fn_raw, "name", &fn_name) || trim_ws(fn_name).empty()) return false;
+        if (!json_get_string(fn_raw, "arguments", &fn_args)) return false;
+        if (!is_valid_json_document(fn_args, nullptr)) return false;
+    }
+    return true;
+}
+
+/* Strip redundant raw XML tool-call wrappers (<function=...>...</function> or <tool_call>...</tool_call>)
+ * that some chat templates emit in delta.content alongside parsed delta.tool_calls after force_close_think. */
+std::string strip_leaked_tool_xml(const std::string& content, const std::string& tool_calls_raw) {
+    if (tool_calls_raw.empty() || content.empty()) return content;
+    const std::string trimmed = trim_ws(content);
+    const std::string low = to_lower_ascii(trimmed);
+    const bool is_fn_xml = (low.rfind("<function=", 0) == 0 &&
+                            low.size() >= 11 && low.compare(low.size() - 11, 11, "</function>") == 0);
+    const bool is_tc_xml = (low.rfind("<tool_call>", 0) == 0 &&
+                            low.size() >= 12 && low.compare(low.size() - 12, 12, "</tool_call>") == 0);
+    if (is_fn_xml || is_tc_xml) return "";
+    return content;
 }
 
 bool has_unclosed_think_tag(const std::string& text) {
@@ -1140,7 +1173,8 @@ PassResult stream_upstream_pass(
             }
         }
 
-        if (enable_deer_trigger && (prior_think_tok + pr.think_tok_est) >= eff_deer_min_think && pure_reasoning_chunk) {
+        if (enable_deer_trigger && tc_accum.empty() &&
+            (prior_think_tok + pr.think_tok_est) >= eff_deer_min_think && pure_reasoning_chunk) {
             for (const char* m : kDeerMarkers) {
                 if (recent_tail.find(m) != std::string::npos) {
                     pr.abort_reason = "deer_probe";
@@ -1255,6 +1289,20 @@ PassResult stream_upstream_pass(
             if (aborted) return;
         }
 
+        std::string tc_arr;
+        const bool has_tc_delta = json_find_top_key(delta_raw, "tool_calls", &tc_arr);
+        if (has_tc_delta && think_filter.in_think()) {
+            std::string rem = think_filter.flush();
+            if (!rem.empty()) {
+                pr.reasoning += rem;
+                pr.think_tok_est += std::max(1, static_cast<int>((rem.size() + 3) / 4));
+            }
+            think_filter.force_exit_think();
+            pr.think_closed_by_filter = true;
+            for (auto& it : reclass_lps) pr.ans_logprobs.push_back(std::move(it));
+            reclass_lps.clear();
+        }
+
         if (!c_tok.empty()) {
             if (saw_reasoning_field && think_filter.in_think()) {
                 /* Upstream parser backend already separates reasoning_content from content;
@@ -1355,8 +1403,7 @@ PassResult stream_upstream_pass(
             }
         }
 
-        std::string tc_arr;
-        if (json_find_top_key(delta_raw, "tool_calls", &tc_arr)) {
+        if (has_tc_delta) {
             for (const auto& tc : json_array_elements(tc_arr)) {
                 int idx = 0;
                 if (!json_get_int(tc, "index", &idx)) idx = static_cast<int>(tc_accum.size());
@@ -1369,6 +1416,10 @@ PassResult stream_upstream_pass(
                     if (json_get_string(fn_raw, "name", &fn_name)) slot.name += fn_name;
                     if (json_get_string(fn_raw, "arguments", &fn_args)) slot.arguments += fn_args;
                 }
+            }
+            if (r_tok.empty() && c_tok.empty() && !lps.empty()) {
+                pr.ans_tok_est += static_cast<int>(lps.size());
+                for (auto& it : lps) pr.ans_logprobs.push_back(std::move(it));
             }
         }
     };
@@ -2452,6 +2503,7 @@ struct V7LiveGateway::Impl {
         load_non_null_raw("repetition_penalty", &extra.repetition_penalty_raw);
         load_non_null_raw("min_p", &extra.min_p_raw);
         load_non_null_raw("n", &extra.n_raw);
+        load_non_null_raw("chat_template_kwargs", &extra.chat_template_kwargs_raw);
         int64_t req_n = 1;
         if (!extra.n_raw.empty()) {
             if (!json_get_int64(body, "n", &req_n) || req_n < 1) {
@@ -2569,8 +2621,9 @@ struct V7LiveGateway::Impl {
 
         /* 3. Execute upstream completion with DeepConf 1x Rewind, DEER+EAT, s1 Budget Forcing,
          * and Deterministic Structural Guard (max 1x repair per request). */
+        const bool allow_tools_ttc = (!has_tools) || cfg.tool_ttc_enabled;
         const bool allow_s1 = cfg.s1_budget_forcing && dec.master_enable && max_tokens >= 4096 &&
-                              max_tokens > (cfg.s1_min_answer_tokens + 256) && !has_tools && !multi_choice;
+                              max_tokens > (cfg.s1_min_answer_tokens + 256) && allow_tools_ttc && !multi_choice;
         const int s1_cap_total = allow_s1
             ? std::min(max_tokens - cfg.s1_min_answer_tokens,
                        static_cast<int>(std::llround(static_cast<double>(max_tokens) * cfg.s1_think_cap_ratio)))
@@ -2579,7 +2632,7 @@ struct V7LiveGateway::Impl {
                                         !has_tools && !multi_choice && cfg.deepconf_max_rewinds > 0 &&
                                         (max_tokens < 0 || max_tokens >= 2500);
         const bool allow_deer_req = (cfg.deer_early_exit || cfg.cost_aware_deer_eat) &&
-                                    dec.master_enable && !has_tools && !multi_choice;
+                                    dec.master_enable && allow_tools_ttc && !multi_choice;
         const bool want_lp = (allow_deer_req || allow_s1 || allow_deepconf_req);
 
         /* Zero-latency live SSE passthrough when no mid-stream or post-stream proxy modification can fire
@@ -2809,7 +2862,9 @@ struct V7LiveGateway::Impl {
                 ++deer_probes_used;
                 { std::lock_guard<std::mutex> lk(stats_mu); stats.deer_probes_total += 1; }
                 acc_reasoning = snap_to_line_boundary(acc_reasoning + pr.reasoning);
-                std::string probe_rc = acc_reasoning + "\nI have enough to give the final answer now.";
+                std::string probe_rc = acc_reasoning + (has_tools
+                    ? "\nI have enough to give the final answer or call the next tool now."
+                    : "\nI have enough to give the final answer now.");
                 int probe_mt = (max_tokens < 0) ? cfg.deer_probe_max_tokens
                                                 : std::min(cfg.deer_probe_max_tokens, std::max(1, max_tokens - total_ct));
                 if (!enqueue_gpu_policy(dec, gpu_base_master, cfg.preserve_base_policy) &&
@@ -2843,15 +2898,20 @@ struct V7LiveGateway::Impl {
                 }
                 auto [p_conf, eat_ent] = compute_conf_and_eat_entropy(pres.ans_logprobs);
                 bool eat_ok = (!cfg.cost_aware_deer_eat) || (eat_ent <= eff_deer_eat_max_ent);
-                /* Require non-empty answer content and no unclosed thinking tag leaking into answer. */
-                bool clean_ans = !trim_ws(p_ans).empty() && !has_unclosed_think_tag(p_ans);
-                if (pres.ok && pres.finish_reason == "stop" && clean_ans &&
+                /* Require non-empty answer content (with no unclosed thinking tag) OR valid JSON tool_calls. */
+                bool clean_ans = (pres.finish_reason == "stop") &&
+                                 !trim_ws(p_ans).empty() && !has_unclosed_think_tag(p_ans);
+                bool clean_tc  = has_tools && (pres.finish_reason == "tool_calls") &&
+                                 !pres.tool_calls_raw.empty() &&
+                                 all_tool_call_args_valid_json(pres.tool_calls_raw);
+                if (pres.ok && (clean_ans || clean_tc) &&
                     p_conf >= eff_deer_conf_thr && eat_ok) {
                     { std::lock_guard<std::mutex> lk(stats_mu); stats.deer_accepted_total += 1; }
-                    final_content   = p_ans;
-                    final_reasoning = acc_reasoning + (pres.reasoning.empty() ? "" : "\n" + pres.reasoning)
-                                                    + (extra_rc.empty() ? "" : "\n" + extra_rc);
-                    final_fr        = "stop";
+                    final_tool_calls = pres.tool_calls_raw;
+                    final_content    = strip_leaked_tool_xml(p_ans, final_tool_calls);
+                    final_reasoning  = acc_reasoning + (pres.reasoning.empty() ? "" : "\n" + pres.reasoning)
+                                                     + (extra_rc.empty() ? "" : "\n" + extra_rc);
+                    final_fr         = pres.finish_reason;
                     break;
                 }
                 acc_reasoning += "\n";
@@ -2879,8 +2939,9 @@ struct V7LiveGateway::Impl {
                     std::lock_guard<std::mutex> lk(stats_mu);
                     stats.s1_forced_total += 1;
                 }
-                std::string forced_rc = acc_reasoning +
-                    "\nI have reached my thinking budget and must conclude immediately with the complete, exact final answer.";
+                std::string forced_rc = acc_reasoning + (has_tools
+                    ? "\nI have reached my thinking budget and must conclude immediately with the complete, exact final answer or tool call."
+                    : "\nI have reached my thinking budget and must conclude immediately with the complete, exact final answer.");
                 int cont_mt = (max_tokens < 0) ? -1 : std::max(32, max_tokens - total_ct);
                 if (client_disconnected.load(std::memory_order_acquire) ||
                     stop_flag.load(std::memory_order_acquire)) {
@@ -2917,10 +2978,10 @@ struct V7LiveGateway::Impl {
                 } else {
                     std::tie(extra_rc, c_ans) = split_think_close(cres.content);
                 }
-                final_content    = c_ans;
+                final_tool_calls = cres.tool_calls_raw;
+                final_content    = strip_leaked_tool_xml(c_ans, final_tool_calls);
                 final_reasoning  = forced_rc + (cres.reasoning.empty() ? "" : "\n" + cres.reasoning)
                                              + (extra_rc.empty() ? "" : "\n" + extra_rc);
-                final_tool_calls = cres.tool_calls_raw;
                 final_fr         = (cres.finish_reason == "loop_guard") ? "length" : cres.finish_reason;
                 break;
             }

@@ -72,6 +72,7 @@ struct V7GatewayConfig {
 
     bool        creative_stock_bypass = true;
     bool        allow_alpha_head      = true;
+    bool        tool_ttc_enabled      = false;/* Opt-in tool-safe s1/DEER on tool-calling turns (buffers SSE) */
     bool        deer_early_exit       = true;
     bool        cost_aware_deer_eat   = true;
     int         deer_min_think_tok    = 6000;

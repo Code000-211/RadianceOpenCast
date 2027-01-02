@@ -38,6 +38,7 @@ void print_usage(const char* prog) {
                  "      --live-telem <path>     Protocol v4 32 KB live_telem.bin (for p_last DeerRouter lookup)\n"
                  "      --deer-router <path>    JSON weights for p_last-guided dynamic DEER routing\n"
                  "      --preserve-base-policy  Keep live_ctrl.bin policy[0] & master flag without keyword overrides\n"
+                 "      --tool-ttc              Enable tool-safe s1 & DEER+EAT on tool-calling requests (buffers SSE)\n"
                  "      --v7-proxy-only         Enable v7 DEER+EAT / s1 mode without live_ctrl.bin IPC\n"
                  "  -m, --model     <name>      Default model name for /v1/models (v7 mode)\n"
                  "      --no-deer               Disable Cost-Aware DEER+EAT early exit (v7 mode)\n"
@@ -70,6 +71,7 @@ int main(int argc, char** argv) {
     bool explicit_live_ctrl = false;
     bool v7_proxy_only = false;
     bool preserve_base_policy = false;
+    bool tool_ttc_on = false;
     bool deer_on = true, s1_on = true, creative_bypass_on = true;
     bool deepconf_on = true, struct_guard_on = true;
     int deer_probe_max_tokens = 1024;
@@ -113,6 +115,10 @@ int main(int argc, char** argv) {
         }
         if (std::strcmp(a, "--preserve-base-policy") == 0) {
             preserve_base_policy = true;
+            continue;
+        }
+        if (std::strcmp(a, "--tool-ttc") == 0) {
+            tool_ttc_on = true;
             continue;
         }
         if (std::strcmp(a, "--v7-proxy-only") == 0) {
@@ -214,6 +220,7 @@ int main(int argc, char** argv) {
         cfg.live_telem_path       = live_telem_path;
         cfg.deer_router_path      = deer_router_path;
         cfg.preserve_base_policy  = preserve_base_policy;
+        cfg.tool_ttc_enabled      = tool_ttc_on;
         if (!deer_router_path.empty()) {
             std::string derr;
             if (!ocast::v7::load_deer_router_json(deer_router_path, &cfg.deer_router, &derr)) {
@@ -250,12 +257,13 @@ int main(int argc, char** argv) {
         std::signal(SIGTERM, on_signal);
         std::fprintf(stderr,
                      "ocast-ttc-proxy v7.0: listening on http://%s:%d/v1 -> backend http://%s:%d "
-                     "(live_ctrl=%s, deer_eat=%d[min=%d,probe_mt=%d], s1=%d, deepconf=%d[thr=%.2f], struct_guard=%d, creative_bypass=%d)\n",
+                     "(live_ctrl=%s, deer_eat=%d[min=%d,probe_mt=%d], s1=%d[min_ans=%d], tool_ttc=%d, deepconf=%d[thr=%.2f], struct_guard=%d, creative_bypass=%d)\n",
                      cfg.listen_host.c_str(), gw.bound_port(),
                      cfg.backend_host.c_str(), cfg.backend_port,
                      live_ctrl_path.empty() ? "<proxy-only>" : live_ctrl_path.c_str(),
                      (int)cfg.deer_early_exit, cfg.deer_min_think_tok, cfg.deer_probe_max_tokens,
-                     (int)cfg.s1_budget_forcing,
+                     (int)cfg.s1_budget_forcing, cfg.s1_min_answer_tokens,
+                     (int)cfg.tool_ttc_enabled,
                      (int)cfg.deepconf_backtrack, cfg.deepconf_conf_thr,
                      (int)cfg.struct_guard, (int)cfg.creative_stock_bypass);
         while (!g_quit.load(std::memory_order_acquire)) {

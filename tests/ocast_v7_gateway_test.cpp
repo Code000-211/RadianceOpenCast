@@ -2011,6 +2011,163 @@ void test_deer_router_p_last_end_to_end() {
     ::rmdir(dir.c_str());
 }
 
+void test_chat_template_kwargs_and_tool_safe_ttc() {
+    using namespace ocast::v7;
+    std::atomic<int> saw_ctk{ 0 };
+    std::atomic<int> saw_tool_deer_probe{ 0 };
+    std::atomic<int> saw_tool_s1_wrap{ 0 };
+    std::atomic<int> bad_probe_count{ 0 };
+
+    auto reply_sse = [](int cfd, const std::string& sse) {
+        std::string hdr =
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n" + sse;
+        size_t off = 0;
+        while (off < hdr.size()) {
+            ssize_t n = ::send(cfd, hdr.data() + off, hdr.size() - off, MSG_NOSIGNAL);
+            if (n <= 0) break;
+            off += static_cast<size_t>(n);
+        }
+    };
+
+    MockServer up;
+    up.start([&](int cfd, const std::string& body) {
+        if (body.find("\"chat_template_kwargs\":{\"enable_thinking\":true,\"interleave\":true}") != std::string::npos) {
+            saw_ctk.fetch_add(1);
+        }
+        /* Case 1: tool-safe DEER probe with valid JSON tool_calls + leaked XML content + cached_tokens */
+        if (body.find("TOOL_DEER_GOOD") != std::string::npos) {
+            if (body.find("call the next tool now.") != std::string::npos) {
+                saw_tool_deer_probe.fetch_add(1);
+                CHECK(body.find("\"content\":\"\\n\"") != std::string::npos);
+                reply_sse(cfd,
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"<function=read_file>\\n<parameter=path>Cargo.toml</parameter>\\n</function>\",\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"Cargo.toml\\\"}\"}}]},\"logprobs\":{\"content\":[{\"logprob\":-0.02,\"top_logprobs\":[{\"logprob\":-0.02},{\"logprob\":-5.0}]}]},\"finish_reason\":\"tool_calls\"}]}\n\n"
+                    "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1000,\"completion_tokens\":20,\"total_tokens\":1020,\"prompt_tokens_details\":{\"cached_tokens\":850}}}\n\n"
+                    "data: [DONE]\n\n");
+                return;
+            }
+            std::string sse;
+            for (int k = 0; k < 20; ++k) {
+                sse += "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"Analyzing rust crate dependencies carefully here.\"},\"finish_reason\":null}]}\n\n";
+            }
+            sse += "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"\\nWait, let me double-check.\"},\"finish_reason\":null}]}\n\n";
+            sse += "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"SHOULD_NOT_REACH\"},\"finish_reason\":\"stop\"}]}\n\n";
+            sse += "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1000,\"completion_tokens\":200,\"total_tokens\":1200,\"prompt_tokens_details\":{\"cached_tokens\":850}}}\n\n";
+            sse += "data: [DONE]\n\n";
+            reply_sse(cfd, sse);
+            return;
+        }
+        /* Case 2: tool-safe DEER rejects truncated/invalid JSON tool_calls and continues to valid completion */
+        if (body.find("TOOL_DEER_BADJSON") != std::string::npos) {
+            if (body.find("call the next tool now.") != std::string::npos) {
+                bad_probe_count.fetch_add(1);
+                reply_sse(cfd,
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_bad\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"TRUNC\"}}]},\"logprobs\":{\"content\":[{\"logprob\":-0.01,\"top_logprobs\":[{\"logprob\":-0.01},{\"logprob\":-6.0}]}]},\"finish_reason\":\"tool_calls\"}]}\n\n"
+                    "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":500,\"completion_tokens\":10,\"total_tokens\":510}}\n\n"
+                    "data: [DONE]\n\n");
+                return;
+            }
+            if (body.find("\"role\":\"assistant\"") != std::string::npos) {
+                reply_sse(cfd,
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_ok\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"src/lib.rs\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n"
+                    "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":520,\"completion_tokens\":15,\"total_tokens\":535}}\n\n"
+                    "data: [DONE]\n\n");
+                return;
+            }
+            std::string sse;
+            for (int k = 0; k < 20; ++k) {
+                sse += "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"Checking crate layout and module structure here.\"},\"finish_reason\":null}]}\n\n";
+            }
+            sse += "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"\\nWait, let me verify.\"},\"finish_reason\":null}]}\n\n";
+            sse += "data: [DONE]\n\n";
+            reply_sse(cfd, sse);
+            return;
+        }
+        /* Case 3: tool-safe s1 budget forcing concludes with valid tool_calls */
+        if (body.find("TOOL_S1_WRAP") != std::string::npos) {
+            if (body.find("final answer or tool call.") != std::string::npos) {
+                saw_tool_s1_wrap.fetch_add(1);
+                CHECK(body.find("\"content\":\"\\n\"") != std::string::npos);
+                reply_sse(cfd,
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_s1\",\"type\":\"function\",\"function\":{\"name\":\"run_tests\",\"arguments\":\"{\\\"pkg\\\":\\\"core\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n"
+                    "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":600,\"completion_tokens\":12,\"total_tokens\":612}}\n\n"
+                    "data: [DONE]\n\n");
+                return;
+            }
+            std::string sse;
+            for (int k = 0; k < 500; ++k) {
+                sse += "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"0123456789abcdef0123456789abcdef\"},\"finish_reason\":null}]}\n\n";
+            }
+            sse += "data: [DONE]\n\n";
+            reply_sse(cfd, sse);
+            return;
+        }
+        reply_sse(cfd,
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"OK\"},\"finish_reason\":\"stop\"}]}\n\n"
+            "data: [DONE]\n\n");
+    });
+
+    V7GatewayConfig cfg;
+    cfg.listen_host = "127.0.0.1";
+    cfg.listen_port = 0;
+    cfg.backend_host = "127.0.0.1";
+    cfg.backend_port = up.port;
+    cfg.tool_ttc_enabled = true;
+    cfg.deer_early_exit = true;
+    cfg.cost_aware_deer_eat = true;
+    cfg.deer_min_think_tok = 40;
+    cfg.deer_max_probes = 1;
+    cfg.s1_budget_forcing = true;
+    cfg.s1_think_cap_ratio = 0.50;
+    cfg.s1_min_answer_tokens = 1024;
+    cfg.deepconf_backtrack = false;
+    cfg.struct_guard = false;
+    cfg.creative_stock_bypass = false;
+
+    V7LiveGateway gw;
+    std::string gerr;
+    CHECK(gw.start(cfg, &gerr));
+    int port = gw.bound_port();
+    CHECK(port > 0);
+
+    const std::string tool_def = "[{\"type\":\"function\",\"function\":{\"name\":\"read_file\"}}]";
+
+    /* 1. Good tool-safe DEER + chat_template_kwargs + leaked XML stripped + cached_tokens preserved */
+    std::string r1 = http_post_json(port,
+        "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"TOOL_DEER_GOOD\"}],"
+        "\"tools\":" + tool_def + ",\"max_tokens\":4096,\"stream\":false,"
+        "\"chat_template_kwargs\":{\"enable_thinking\":true,\"interleave\":true}}");
+    CHECK(r1.find("\"finish_reason\":\"tool_calls\"") != std::string::npos);
+    CHECK(r1.find("Cargo.toml") != std::string::npos);
+    CHECK(r1.find("<function=read_file>") == std::string::npos);
+    CHECK(r1.find("\"cached_tokens\":850") != std::string::npos);
+    CHECK(saw_ctk.load() >= 2);
+    CHECK(saw_tool_deer_probe.load() == 1);
+
+    /* 2. Bad JSON tool-call DEER probe rejected -> continues to clean valid tool_call */
+    std::string r2 = http_post_json(port,
+        "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"TOOL_DEER_BADJSON\"}],"
+        "\"tools\":" + tool_def + ",\"max_tokens\":4096,\"stream\":false}");
+    CHECK(bad_probe_count.load() == 1);
+    CHECK(r2.find("\"finish_reason\":\"tool_calls\"") != std::string::npos);
+    CHECK(r2.find("src/lib.rs") != std::string::npos);
+    CHECK(r2.find("TRUNC") == std::string::npos);
+
+    /* 3. Tool-safe s1 wrap-up emits valid tool_calls */
+    std::string r3 = http_post_json(port,
+        "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"TOOL_S1_WRAP\"}],"
+        "\"tools\":" + tool_def + ",\"max_tokens\":4096,\"stream\":false}");
+    CHECK(saw_tool_s1_wrap.load() == 1);
+    CHECK(r3.find("\"finish_reason\":\"tool_calls\"") != std::string::npos);
+    CHECK(r3.find("run_tests") != std::string::npos);
+
+    auto st = gw.stats();
+    CHECK(st.deer_probes_total == 2);
+    CHECK(st.deer_accepted_total == 1);
+    CHECK(st.s1_forced_total == 1);
+
+    gw.stop();
+}
+
 }  /* namespace */
 
 int main() {
@@ -2026,6 +2183,7 @@ int main() {
     test_proxy_cli_flags();
     test_force_close_think_prefill();
     test_deer_router_p_last_end_to_end();
+    test_chat_template_kwargs_and_tool_safe_ttc();
     std::printf("ocast_v7_gateway_test: %d checks, %d failed\n", g_checks, g_fails);
     return g_fails == 0 ? 0 : 1;
 }
