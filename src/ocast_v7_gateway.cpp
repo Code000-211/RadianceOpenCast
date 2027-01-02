@@ -654,7 +654,8 @@ std::string build_upstream_body(
     bool want_logprobs,
     int top_logprobs,
     const std::string& response_format_raw = "",
-    const ExtraUpstreamParams* extra = nullptr
+    const ExtraUpstreamParams* extra = nullptr,
+    bool force_close_think = false
 ) {
     if (!std::isfinite(temperature)) temperature = 1.0;
     if (!std::isfinite(top_p)) top_p = 0.95;
@@ -665,7 +666,10 @@ std::string build_upstream_body(
         if (msgs.size() > 1 && msgs.back() != '[') msgs += ",";
         msgs += "{\"role\":\"assistant\",\"reasoning_content\":\"";
         msgs += json_escape(assistant_prefill_rc);
-        msgs += "\",\"content\":\"\"}]";
+        /* Non-empty content ("\n") instructs OpenAI/Jinja chat templates (Nemochonk, Qwen3, DeepSeek-R1)
+         * to close [THINK]/<think> deterministically before generating the final answer, whereas empty
+         * content ("") keeps thinking open for continuation passes. */
+        msgs += force_close_think ? "\",\"content\":\"\\n\"}]" : "\",\"content\":\"\"}]";
     }
     std::ostringstream os;
     os << "{\"model\":\"" << json_escape(model) << "\""
@@ -2601,7 +2605,8 @@ struct V7LiveGateway::Impl {
                 std::string p_body = build_upstream_body(
                     model, messages_raw, probe_rc, tools_raw,
                     temperature, top_p, top_k, seed, has_seed,
-                    probe_mt, reasoning_effort, true, cfg.top_logprobs, response_format_raw, &extra
+                    probe_mt, reasoning_effort, true, cfg.top_logprobs, response_format_raw, &extra,
+                    /*force_close_think=*/true
                 );
                 PassResult pres = stream_upstream_pass(
                     cfg.backend_host, cfg.backend_port, p_body, cfg.upstream_timeout_sec,
@@ -2674,7 +2679,8 @@ struct V7LiveGateway::Impl {
                 std::string c_body = build_upstream_body(
                     model, messages_raw, forced_rc, tools_raw,
                     temperature, top_p, top_k, seed, has_seed,
-                    cont_mt, reasoning_effort, false, cfg.top_logprobs, response_format_raw, &extra
+                    cont_mt, reasoning_effort, false, cfg.top_logprobs, response_format_raw, &extra,
+                    /*force_close_think=*/true
                 );
                 PassResult cres = stream_upstream_pass(
                     cfg.backend_host, cfg.backend_port, c_body, cfg.upstream_timeout_sec,

@@ -1762,6 +1762,101 @@ void test_proxy_cli_flags() {
     CHECK(std::system(cmd2.c_str()) == 0);
 }
 
+void test_force_close_think_prefill() {
+    using namespace ocast::v7;
+    std::atomic<int> seen_probe_closed{ 0 };
+    std::atomic<int> seen_cont_open{ 0 };
+    std::atomic<int> seen_s1_closed{ 0 };
+
+    auto reply_sse = [](int cfd, const std::string& sse) {
+        std::string hdr =
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Type: text/event-stream\r\n"
+            "Connection: close\r\n\r\n" + sse;
+        size_t off = 0;
+        while (off < hdr.size()) {
+            ssize_t n = ::send(cfd, hdr.data() + off, hdr.size() - off, MSG_NOSIGNAL);
+            if (n <= 0) break;
+            off += static_cast<size_t>(n);
+        }
+    };
+
+    MockServer up;
+    up.start([&](int cfd, const std::string& body) {
+        const bool is_probe = body.find("I have enough to give the final answer now.") != std::string::npos;
+        const bool is_s1    = body.find("I have reached my thinking budget") != std::string::npos;
+        const bool has_prefill = body.find("\"reasoning_content\":\"") != std::string::npos;
+        const bool has_close_nl = body.find("\"content\":\"\\n\"") != std::string::npos;
+        const bool has_open_empty = body.find("\"content\":\"\"") != std::string::npos;
+
+        if (is_probe) {
+            if (has_close_nl) seen_probe_closed.fetch_add(1);
+            reply_sse(cfd,
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial\"},\"finish_reason\":\"length\"}]}\n\n"
+                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":384,\"total_tokens\":394}}\n\n"
+                "data: [DONE]\n\n");
+            return;
+        }
+        if (is_s1) {
+            if (has_close_nl) seen_s1_closed.fetch_add(1);
+            reply_sse(cfd,
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"FINAL_FORCED_42\"},\"finish_reason\":\"stop\"}]}\n\n"
+                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":8,\"total_tokens\":20}}\n\n"
+                "data: [DONE]\n\n");
+            return;
+        }
+        if (has_prefill) {
+            if (has_open_empty) seen_cont_open.fetch_add(1);
+            std::string body_sse;
+            for (int i = 0; i < 60; ++i) {
+                body_sse += "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"still thinking hard about edge case...\"},\"finish_reason\":null}]}\n\n";
+            }
+            body_sse += "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"
+                        "data: [DONE]\n\n";
+            reply_sse(cfd, body_sse);
+            return;
+        }
+        reply_sse(cfd,
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"Step one reasoning analysis.\"},\"finish_reason\":null}]}\n\n"
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"\\nWait, let me verify.\"},\"finish_reason\":null}]}\n\n"
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"
+            "data: [DONE]\n\n");
+    });
+
+    V7GatewayConfig cfg;
+    cfg.listen_host = "127.0.0.1";
+    cfg.listen_port = 0;
+    cfg.backend_host = "127.0.0.1";
+    cfg.backend_port = up.port;
+    cfg.deer_early_exit = true;
+    cfg.cost_aware_deer_eat = false;
+    cfg.deer_min_think_tok = 4;
+    cfg.deer_max_probes = 1;
+    cfg.deer_probe_max_tokens = 384;
+    cfg.s1_budget_forcing = true;
+    cfg.s1_think_cap_ratio = 0.08;
+    cfg.s1_min_answer_tokens = 512;
+    cfg.deepconf_backtrack = false;
+    cfg.struct_guard = false;
+    cfg.creative_stock_bypass = false;
+
+    V7LiveGateway gw;
+    std::string err;
+    CHECK(gw.start(cfg, &err));
+    int port = gw.bound_port();
+    CHECK(port > 0);
+
+    std::string req = "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"Solve x\"}],\"max_tokens\":4096,\"stream\":false}";
+    std::string resp = http_post_json(port, req);
+    CHECK(resp.find("FINAL_FORCED_42") != std::string::npos);
+    CHECK(resp.find("\"finish_reason\":\"stop\"") != std::string::npos);
+    CHECK(seen_probe_closed.load() == 1);
+    CHECK(seen_cont_open.load() == 1);
+    CHECK(seen_s1_closed.load() == 1);
+
+    gw.stop();
+}
+
 }  /* namespace */
 
 int main() {
@@ -1775,6 +1870,7 @@ int main() {
     test_round4_regressions();
     test_round5_regressions();
     test_proxy_cli_flags();
+    test_force_close_think_prefill();
     std::printf("ocast_v7_gateway_test: %d checks, %d failed\n", g_checks, g_fails);
     return g_fails == 0 ? 0 : 1;
 }
